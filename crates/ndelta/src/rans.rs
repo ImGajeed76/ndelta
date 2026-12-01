@@ -212,7 +212,7 @@ pub(crate) fn decode_block(data: &[u8], pos: &mut usize, len: usize, out: &mut V
             Ok(())
         }
         MODE_RANS => {
-            #[cfg(feature = "knobs")]
+            #[cfg(ndelta_knobs)]
             crate::tune::work::add("rans", &[("coded", len as u64)]);
             decode_rans(data, pos, len, out)
         }

@@ -181,7 +181,7 @@ pub(crate) mod malloc {
     #[allow(unsafe_code)]
     pub(super) fn release(part: &[u8]) {
         // Research (`NDT_RELEASE=0`): nothing given back.
-        #[cfg(feature = "knobs")]
+        #[cfg(ndelta_knobs)]
         if std::env::var_os("NDT_RELEASE").is_some_and(|v| v == "0") {
             return;
         }
@@ -217,7 +217,7 @@ pub(crate) mod malloc {
     #[allow(unsafe_code)]
     fn edges(room: &mut [MaybeUninit<u8>]) {
         // Research (`NDT_THPEDGE=0`): huge pages wherever the system puts them.
-        #[cfg(feature = "knobs")]
+        #[cfg(ndelta_knobs)]
         if std::env::var_os("NDT_THPEDGE").is_some_and(|v| v == "0") {
             return;
         }

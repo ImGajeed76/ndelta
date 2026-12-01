@@ -1,16 +1,17 @@
-//! Research knobs read from `NDT_<NAME>` environment variables (with the `knobs` feature). Not
-//! part of the format.
+//! Research knobs read from `NDT_<NAME>` environment variables (in builds with
+//! `RUSTFLAGS="--cfg ndelta_knobs"`, not a Cargo feature). Not part of the format.
 
 /// The knob `NDT_<name>`, or `default` if it is not set (always without `knobs`).
 pub(crate) fn get(name: &str, default: usize) -> usize {
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     {
         use crate::prelude::*;
         use alloc::collections::BTreeMap;
         static VALUES: crate::sync::Once<BTreeMap<String, usize>> = crate::sync::Once::new();
         let values = VALUES.get_or_init(|| {
-            std::env::vars()
-                .filter_map(|(k, v)| Some((k.strip_prefix("NDT_")?.to_owned(), v.parse().ok()?)))
+            // `vars_os`: an entry that is not UTF-8 (not a knob) is skipped, where `vars` panics.
+            std::env::vars_os()
+                .filter_map(|(k, v)| Some((k.to_str()?.strip_prefix("NDT_")?.to_owned(), v.to_str()?.parse().ok()?)))
                 .collect()
         });
         if values.is_empty() {
@@ -18,7 +19,7 @@ pub(crate) fn get(name: &str, default: usize) -> usize {
         }
         values.get(name).copied().unwrap_or(default)
     }
-    #[cfg(not(feature = "knobs"))]
+    #[cfg(not(ndelta_knobs))]
     {
         let _ = name;
         default
@@ -29,19 +30,19 @@ pub(crate) fn get(name: &str, default: usize) -> usize {
 /// its runs of literals: how many, and their bytes beyond each of `RUN_TAILS`.
 #[derive(Default)]
 pub(crate) struct Tally {
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     counts: [u64; 3 + RUN_TAILS.len()],
 }
 
 /// Run lengths beyond which [`Tally`] counts literals.
-#[cfg(feature = "knobs")]
+#[cfg(ndelta_knobs)]
 const RUN_TAILS: [usize; 6] = [4, 8, 16, 32, 64, 128];
 
-#[cfg_attr(not(feature = "knobs"), allow(clippy::unused_self))]
+#[cfg_attr(not(ndelta_knobs), allow(clippy::unused_self))]
 impl Tally {
     #[inline(always)]
     pub(crate) fn copy(&mut self) {
-        #[cfg(feature = "knobs")]
+        #[cfg(ndelta_knobs)]
         {
             self.counts[0] += 1;
         }
@@ -57,7 +58,7 @@ impl Tally {
     /// `n` literals, not as a run of them.
     #[inline(always)]
     pub(crate) fn literal_bytes(&mut self, n: usize) {
-        #[cfg(feature = "knobs")]
+        #[cfg(ndelta_knobs)]
         {
             self.counts[1] += n as u64;
         }
@@ -67,7 +68,7 @@ impl Tally {
     /// A run of `n` literals counted apart ([`Tally::literal_bytes`]).
     #[inline(always)]
     pub(crate) fn run(&mut self, n: usize) {
-        #[cfg(feature = "knobs")]
+        #[cfg(ndelta_knobs)]
         if n > 0 {
             self.counts[2] += 1;
             for (k, &t) in RUN_TAILS.iter().enumerate() {
@@ -79,7 +80,7 @@ impl Tally {
 
     /// Reports a segment of `layout` that decoded `out` bytes from `bytes`.
     pub(crate) fn report(&self, layout: &str, out: usize, bytes: usize) {
-        #[cfg(feature = "knobs")]
+        #[cfg(ndelta_knobs)]
         {
             let mut values = alloc::vec![
                 ("segs", 1),
@@ -101,7 +102,7 @@ impl Tally {
 
 /// Decode work counted by layout (with `knobs`, when `NDT_DSTAT` is set): what the encoder's
 /// decode-time estimate is fitted to. Not part of the format.
-#[cfg(feature = "knobs")]
+#[cfg(ndelta_knobs)]
 pub(crate) mod work {
     use crate::prelude::*;
     use alloc::collections::BTreeMap;

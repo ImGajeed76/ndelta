@@ -3,6 +3,7 @@
 
 #![allow(clippy::print_stdout, clippy::unwrap_used)]
 
+#[cfg(ndelta_research)]
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let base = std::fs::read(&a[1]).unwrap();
@@ -19,4 +20,10 @@ fn main() {
         }
     }
     println!("{n}");
+}
+
+/// Without the research build: says how to make one.
+#[cfg(not(ndelta_research))]
+fn main() {
+    eprintln!("wordsdec needs a research build: RUSTFLAGS=\"--cfg ndelta_knobs --cfg ndelta_research\"");
 }

@@ -135,15 +135,15 @@ fn zlib_header(cmf: u8, flg: u8) -> bool {
     cmf & 0x0f == 8 && cmf >> 4 <= 7 && header % 31 == 0 && flg & 0x20 == 0
 }
 
-#[cfg(any(all(test, feature = "std"), feature = "research"))]
+#[cfg(any(all(test, feature = "std"), ndelta_research))]
 static IDAT_STEPS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// The data whose PNG chunk reads [`IDAT_STEPS`] counts, by address (0: any data), so that a
 /// test counts its own scan's steps while other tests scan theirs.
-#[cfg(any(all(test, feature = "std"), feature = "research"))]
+#[cfg(any(all(test, feature = "std"), ndelta_research))]
 static IDAT_WATCH: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-#[cfg(any(all(test, feature = "std"), feature = "research"))]
+#[cfg(any(all(test, feature = "std"), ndelta_research))]
 fn count_idat_step(data: &[u8]) {
     let watch = IDAT_WATCH.load(core::sync::atomic::Ordering::Relaxed);
     if watch == 0 || watch == data.as_ptr() as usize {
@@ -153,19 +153,19 @@ fn count_idat_step(data: &[u8]) {
 
 /// Resets the PNG chunk read counter (a step-count oracle for fuzzing: each read of an `IDAT`
 /// chunk's length while scanning a base counts one).
-#[cfg(feature = "research")]
+#[cfg(ndelta_research)]
 pub fn reset_idat_steps() {
     IDAT_STEPS.store(0, core::sync::atomic::Ordering::Relaxed);
 }
 
 /// The PNG chunk reads counted since [`reset_idat_steps`].
-#[cfg(feature = "research")]
+#[cfg(ndelta_research)]
 pub fn take_idat_steps() -> usize {
     IDAT_STEPS.swap(0, core::sync::atomic::Ordering::Relaxed)
 }
 
 fn u32_be(data: &[u8], i: usize) -> Option<usize> {
-    #[cfg(any(all(test, feature = "std"), feature = "research"))]
+    #[cfg(any(all(test, feature = "std"), ndelta_research))]
     count_idat_step(data);
     usize::try_from(u32::from_be_bytes(*data.get(i..)?.first_chunk()?)).ok()
 }
@@ -303,7 +303,7 @@ impl Joined {
             let mut bytes = Vec::with_capacity(chunks[k].total);
             let mut m = k;
             while m != NO_CHUNK {
-                #[cfg(any(all(test, feature = "std"), feature = "research"))]
+                #[cfg(any(all(test, feature = "std"), ndelta_research))]
                 count_idat_step(data);
                 while kept < m {
                     kept = chunks[kept].next;
@@ -569,7 +569,7 @@ const MAX_PLAIN_XZ: usize = if usize::BITS > 32 { 4 << 30 } else { isize::MAX as
 
 /// How a stream is compressed.
 #[derive(Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "knobs", derive(Debug))]
+#[cfg_attr(ndelta_knobs, derive(Debug))]
 enum Kind {
     Deflate = 0,
     Xz = 1,
@@ -938,7 +938,7 @@ fn may_start(data: &[u8], i: usize, scan: Scan) -> bool {
         return true;
     }
     if scan.png && rest.starts_with(b"IDAT") {
-        #[cfg(any(all(test, feature = "std"), feature = "research"))]
+        #[cfg(any(all(test, feature = "std"), ndelta_research))]
         count_idat_step(data);
         return rest.get(4..6).is_some_and(|h| zlib_header(h[0], h[1]));
     }
@@ -1817,7 +1817,7 @@ fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, b
     scan.skips = !skips.is_empty();
     let budget = budget.filter(|_| options.tuned().level == 2);
     let Ok((changed, least)) = crate::phases::during("probes", crate::phases::key(&[], &[changed.len() as u64, changed.first().map_or(0, |&k| found[k].start as u64)]), || weigh_early(budget, (base, &base_streams), (new, &found, changed), options)) else { return Err(Failed::Png(scan.png)) };
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     let residual: usize = changed.iter().map(|&k| found[k].len).sum();
     let analysed = parallel_map(&changed, threads, |&k| analyse(&found[k], (base, &base_streams), new, (options, budget), threads));
     let mut body = Vec::with_capacity(new.len());
@@ -1841,7 +1841,7 @@ fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, b
         append_plain(&mut body, core::mem::take(&mut s.plain), usize::MAX);
         plain_ranges.push(at..body.len());
         manifest.push((s.start - raw_from, s.kind, body.len() - at, these.len()));
-        #[cfg(feature = "knobs")]
+        #[cfg(ndelta_knobs)]
         research::print_piece(s.start);
         corrections.extend_from_slice(&these);
         raw_from = s.start + s.len;
@@ -1884,13 +1884,13 @@ fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, b
     // before (a slide deck's delta came to 1,108 bytes instead of 582).
     let options = options.containers(false).outer_work((layer + skipped_work * u64::from(crate::tune::get("SKIPCAP", 1) == 1)) * 9 / 2000).expanded_from(base.len() + new.len());
     let inner = crate::phases::during("inner", crate::phases::key(&[&base_plain, &body], &[]), || crate::encode_mut(&mut base_plain, &mut body, options));
-    #[cfg(feature = "research")]
+    #[cfg(ndelta_research)]
     if crate::sync::env("NDREBUILD") {
         eprintln!("rebuild: base {} delta {} layer {layer}", base_plain.len(), inner.len());
     }
     let time = layer / 1000 + crate::delta_work(&inner, base_plain.len(), body.len());
     write_header(&mut out, new.len(), &manifest, scan, &skips);
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     research::print_residual((png, scan.skips), (residual, changed.len()), (out.len(), inner.len()));
     out.extend_from_slice(&inner);
     if let Some((_, plain_time)) = budget.filter(|_| scan.skips)
@@ -1934,7 +1934,7 @@ fn skips_pay((len, ranges): (usize, usize), (time, plain_time): (u64, u64), save
     let other = len.saturating_sub(ranges);
     let with = len + crate::rebuild_charge(len, time.saturating_sub(plain_time), plain_time);
     let without = other + crate::rebuild_charge(other, (time + saved / 1000).saturating_sub(plain_time), plain_time);
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     if crate::tune::get("SKIPPRINT", 0) == 1 {
         std::eprintln!("SKIPPAY len {len} ranges {ranges} time {time} saved {saved} plain {plain_time}: {with} against {without}");
     }
@@ -2257,7 +2257,7 @@ fn corrections(s: &Stream, compressed: &[u8], other: Option<(usize, &[u8], &Stre
     // Its modelled time, deflating as zlib's settings say where it does.
     let timed = |(kind, data, deflating): (Kind, Vec<u8>, Deflating)| {
         let time = rebuild_time(kind, deflating, s.plain.len(), data.len());
-        #[cfg(feature = "knobs")]
+        #[cfg(ndelta_knobs)]
         research::note_piece(s.start, kind, deflating, s.plain.len(), data.len(), time);
         (kind, data, time)
     };
@@ -2351,7 +2351,7 @@ fn deflate_rebuild(deflate: &[u8], plain: &[u8], source: Source<'_>, threads: us
     // Following is tried only where the text the base's tokens could cover pays for it (by
     // `Following::followable`, from the plain texts) and level 2's charge on its least modelled
     // time (`charged`) leaves it something to save.
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     let follow = follow.filter(|_| crate::tune::get("FOLLOWRULE", 0) != 1);
     // The base's tokens are moved into the following and taken back for the corrections where
     // they are needed after (a copy of them was 134 MB of a 165 MB tar stream's analysis).
@@ -2412,9 +2412,9 @@ fn deflate_rebuild(deflate: &[u8], plain: &[u8], source: Source<'_>, threads: us
         let saved = plain.len().saturating_sub(following_work(followed.deflated, plain.len()));
         let extra = data.len() - 3;
         let pays = saved > 0 && extra.saturating_mul(FOLLOW_SAVE) <= saved;
-        #[cfg(feature = "knobs")]
+        #[cfg(ndelta_knobs)]
         research::set_deflated(followed.deflated);
-        #[cfg(feature = "knobs")]
+        #[cfg(ndelta_knobs)]
         let pays = pays || crate::tune::get("FOLLOWRULE", 0) == 2;
         if pays && (follow != Follow::Exact || followed.exceptions.is_empty()) {
             let deflating = (settings.level, Some(followed.steps));
@@ -2423,7 +2423,7 @@ fn deflate_rebuild(deflate: &[u8], plain: &[u8], source: Source<'_>, threads: us
             let full_steps = u64::try_from(u128::from(followed.steps) * plain.len() as u128 / followed.deflated.max(1) as u128).unwrap_or(u64::MAX);
             let faster = followed.deflated == 0
                 || rebuild_time(Kind::ZlibFollowed, deflating, plain.len(), data.len()) < rebuild_time(Kind::Zlib, (settings.level, Some(full_steps)), plain.len(), 2);
-            #[cfg(feature = "knobs")]
+            #[cfg(ndelta_knobs)]
             let faster = faster || crate::tune::get("FOLLOWRULE", 0) == 2;
             let rebuilt = Rebuilt::Following { base: k, data, deflating };
             if faster {
@@ -2597,7 +2597,7 @@ fn rebuild_stream(
     (base, places): (&[u8], &[Place<'_>]),
     tables: &crate::sync::Hold<'_>,
 ) -> Result<Vec<u8>, Error> {
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     crate::tune::work::add(
         "cont",
         &[
@@ -2664,7 +2664,7 @@ fn zlib_following(plain: &[u8], these: &[u8], (base_plain, tokens): (alloc::borr
         return None;
     }
     let following = ndelta_deflate::zlib::Following::new(&base_plain, tokens)?;
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     {
         count_deflate("zf", settings.level, plain.len());
         // The bytes deflated (the rest takes the base's tokens): following again, counted apart.
@@ -2682,9 +2682,9 @@ fn zlib_following(plain: &[u8], these: &[u8], (base_plain, tokens): (alloc::borr
 /// stream written in pieces, or a large one cut into pieces ([`ndelta_deflate::zlib::deflate_parallel`]);
 /// on one thread `None` once past `max_out` bytes.
 fn zlib_rebuild(plain: &[u8], recipe: Recipe, (max_out, threads): (usize, usize)) -> Option<Vec<u8>> {
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     count_deflate("zl", recipe.settings.level, plain.len());
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     if crate::tune::get("DSTAT", 0) == 1 {
         let steps = ndelta_deflate::zlib::chain_steps(plain, recipe.settings);
         count_deflate("zls", recipe.settings.level, usize::try_from(steps).unwrap_or(usize::MAX));
@@ -2964,7 +2964,7 @@ fn decode_body(
         corrections_at = these.end;
         pieces.push((raw, kind, plain, these));
     }
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     count_decode((base.len(), new_len), &places, (&ranges, remaps), &pieces);
     if pieces.iter().any(|p| reserved(p.1, &body[p.3.clone()], new_len)) {
         return Err(Error::UnsupportedVersion);
@@ -3119,14 +3119,14 @@ fn rebuild_piece(
     (threads, xz_memory): (usize, usize),
     tables: &crate::sync::Hold<'_>,
 ) -> Result<Vec<u8>, Error> {
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     let start = std::time::Instant::now();
     let out = match kind {
         Kind::Xz => XzParams::read(these).ok().and_then(|p| xz_deflate(plain, p, threads, (xz_memory, new_len))).ok_or(Error::Corrupt),
         Kind::Zstd => zstd_deflate(plain, these, (threads, new_len)).ok_or(Error::Corrupt),
         _ => rebuild_stream(kind, plain, these, (new_len, threads), (base, places), tables),
     };
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     time_piece(kind, plain, these, start);
     out
 }
@@ -3193,7 +3193,7 @@ fn followed_memory(kind: Kind, (plain, tokens): &(alloc::borrow::Cow<'_, [u8]>, 
 }
 
 /// Research: a piece's rebuild time, for `piecetime` ([`research::take_pieces`]).
-#[cfg(feature = "knobs")]
+#[cfg(ndelta_knobs)]
 fn time_piece(kind: Kind, plain: &[u8], these: &[u8], start: std::time::Instant) {
     let ns = start.elapsed().as_nanos();
     research::PIECES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(alloc::format!("{kind:?} {} {} {ns}", plain.len(), these.len()));
@@ -3202,7 +3202,7 @@ fn time_piece(kind: Kind, plain: &[u8], these: &[u8], start: std::time::Instant)
 /// Research (`NDT_DSTAT`): plain bytes deflated again by zlib's method at `level`, as `how`
 /// (`zl` from the settings alone, `zf` following a base stream's tokens, `zfd` of those the
 /// bytes deflated), or the match candidates deflating tried (`zls`, `zfs`).
-#[cfg(feature = "knobs")]
+#[cfg(ndelta_knobs)]
 fn count_deflate(how: &str, level: u8, plain: usize) {
     const LEVELS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
     crate::tune::work::add(how, &[(LEVELS[usize::from(level.min(9))], plain as u64)]);
@@ -3211,7 +3211,7 @@ fn count_deflate(how: &str, level: u8, plain: usize) {
 /// Research (`NDT_DSTAT`): a container decode's own work: the base's streams inflated (where
 /// they are and their plain text), the new data's rebuilt, by kind, and the base's DEX and class
 /// files renumbered.
-#[cfg(feature = "knobs")]
+#[cfg(ndelta_knobs)]
 fn count_decode((base, new_len): (usize, usize), places: &[(usize, usize, bool, usize)], (ranges, remaps): (&[core::ops::Range<usize>], &[RemapTable<'_>]), pieces: &[Piece]) {
     let png: usize = places.iter().zip(ranges).filter(|(p, _)| p.2).map(|(_, r)| r.len()).sum();
     let mut counts = vec![
@@ -4507,7 +4507,7 @@ mod tests {
 
 /// Research (`knobs`): each rebuilt piece's model inputs as the encoder priced them (printed in
 /// the manifest's order with `NDT_PIECEPRINT=1`), and each decoded piece's time.
-#[cfg(feature = "knobs")]
+#[cfg(ndelta_knobs)]
 pub(crate) mod research {
     use super::{Deflating, Kind};
 

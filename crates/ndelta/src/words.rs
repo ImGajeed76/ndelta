@@ -874,7 +874,7 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], lim: crate::Lim<'_>, spare: &mut
 }
 
 /// Research: the layer's delta, whatever its size.
-#[cfg(feature = "research")]
+#[cfg(ndelta_research)]
 #[must_use]
 pub fn research_encode(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
     let (dict, rewritten_base) = Dict::new(base)?;
@@ -885,7 +885,7 @@ pub fn research_encode(base: &[u8], new: &[u8], options: Options) -> Option<Vec<
 }
 
 /// Research: builds the dictionary of `base` (`what` 0), and restores the rewritten base (1).
-#[cfg(feature = "research")]
+#[cfg(ndelta_research)]
 #[must_use]
 pub fn research_dict(base: &[u8], what: u8) -> usize {
     let Some((dict, rewritten)) = Dict::new(base) else { return 0 };
@@ -897,7 +897,7 @@ pub fn research_dict(base: &[u8], what: u8) -> usize {
 
 /// Research: the test's counts for a pair (fresh words, escapes, code bytes, words with a
 /// code), empty without a dictionary.
-#[cfg(feature = "research")]
+#[cfg(ndelta_research)]
 #[must_use]
 #[allow(clippy::cast_precision_loss)]
 pub fn research_features(base: &[u8], new: &[u8]) -> Vec<f64> {

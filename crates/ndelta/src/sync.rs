@@ -683,7 +683,7 @@ impl Drop for Working {
 }
 
 /// Whether the environment variable `name` is set (research switches).
-#[cfg(feature = "research")]
+#[cfg(ndelta_research)]
 pub(crate) fn env(name: &str) -> bool {
     std::env::var_os(name).is_some()
 }

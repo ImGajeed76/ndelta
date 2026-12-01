@@ -294,7 +294,7 @@ fn encode(a: &Args, base_path: &Path, new_path: &Path) -> Result<(), Failure> {
     debug(|| format!("output: {}", out.how()));
     // Research (knobs builds): a panic with the temporary output open and partly written, to check that
     // the panic hook removes it (under the dist profile's panic = "abort", nothing unwinds).
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     if std::env::var_os("NDT_CLI_PANIC").is_some() {
         let _ = out.write_all(b"partial");
         let _ = out.flush();
@@ -402,7 +402,7 @@ fn decode(a: &Args, base_path: &Path, delta_path: &Path) -> Result<(), Failure> 
     let name = out.name.clone();
     out.finish()?;
     progress.finish();
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     if std::env::var_os("NDT_DSTAT").is_some() {
         say(&format!("NDTWORK {}", ndelta::research_decode_work()));
     }

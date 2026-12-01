@@ -13,9 +13,6 @@ rust-version.workspace = true
 
 [features]
 default = ["correct"]
-# Research only: a switch read from the environment (NDCHOOSE) that prints the corrections'
-# choices. Off by default, as ndelta's knobs: a library that reads the environment would surprise.
-knobs = []
 # Corrections that rebuild deflate streams zlib did not write (`correct`).
 correct = []
 

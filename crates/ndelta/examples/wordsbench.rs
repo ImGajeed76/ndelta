@@ -4,8 +4,10 @@
 
 #![allow(clippy::print_stdout, clippy::unwrap_used)]
 
+#[cfg(ndelta_research)]
 use std::io::BufRead;
 
+#[cfg(ndelta_research)]
 fn main() {
     let level = std::env::var("LEVEL").ok().and_then(|l| l.parse().ok()).unwrap_or(5);
     let options = ndelta::Options::level(level).words(false);
@@ -41,4 +43,10 @@ fn main() {
         let feats: Vec<String> = feats.iter().map(ToString::to_string).collect();
         println!("{}\t{}\t{}\t{}\t{tp}\t{tw}\t{}", f[0], f[2], plain.len(), wl, feats.join("\t"));
     }
+}
+
+/// Without the research build: says how to make one.
+#[cfg(not(ndelta_research))]
+fn main() {
+    eprintln!("wordsbench needs a research build: RUSTFLAGS=\"--cfg ndelta_knobs --cfg ndelta_research\"");
 }

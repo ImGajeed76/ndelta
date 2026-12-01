@@ -3425,7 +3425,7 @@ impl Parser<'_> {
             }
             let i = start + j;
             self.prefetch(i);
-            #[cfg(feature = "research")]
+            #[cfg(ndelta_research)]
             stats::add(20, 1 << crate::rc::PRICE_FRAC);
             if self.costs[j] == INF {
                 self.states.push(self.st);
@@ -3481,7 +3481,7 @@ impl Parser<'_> {
                     }
                     return self.take(start, j, c);
                 }
-                #[cfg(feature = "research")]
+                #[cfg(ndelta_research)]
                 stats::add(
                     21,
                     u32::try_from(cands.len()).unwrap_or(0) << crate::rc::PRICE_FRAC,
@@ -4065,9 +4065,9 @@ impl Parser<'_> {
             let (src, len) = self.path[k];
             match src {
                 None => {
-                    #[cfg(feature = "research")]
+                    #[cfg(ndelta_research)]
                     stats::literal_byte(self.new[i]);
-                    #[cfg(feature = "research")]
+                    #[cfg(ndelta_research)]
                     if let Some(c) = self.coder.as_deref_mut() {
                         let matched = self.st.match_byte(self.base, &self.new[..i]);
                         let ctx = Self::literal_context(&c.model, self.new, i);
@@ -4077,7 +4077,7 @@ impl Parser<'_> {
                         stats::add(3, u32::from(matched.is_some()) << crate::rc::PRICE_FRAC);
                         stats::add(1, 1 << crate::rc::PRICE_FRAC);
                     }
-                    #[cfg(feature = "research")]
+                    #[cfg(ndelta_research)]
                     if crate::sync::env("NDTRACE") {
                         eprintln!("{i} lit {:?}", self.new[i] as char);
                     }
@@ -4117,7 +4117,7 @@ impl Parser<'_> {
                     }
                     // A dictionary word's source is no distance (`WORD_MARK + rank * 16 + form`):
                     // its price is the word's, not a copy's, and stays out of the copy statistics.
-                    #[cfg(feature = "research")]
+                    #[cfg(ndelta_research)]
                     if let Some(c) = self.coder.as_deref().filter(|_| crate::codec::word_ref(src).is_none()) {
                         let parts = c.model.copy_price_parts(&self.st, src, len, (self.base, &self.new[..i]));
                         let kind = match src {
@@ -4131,7 +4131,7 @@ impl Parser<'_> {
                         stats::add(kind * 3 + 4, parts[2]);
                         stats::add(24 + kind, 1 << crate::rc::PRICE_FRAC);
                     }
-                    #[cfg(feature = "research")]
+                    #[cfg(ndelta_research)]
                     if crate::sync::env("NDTRACE") {
                         eprintln!("{i} copy {src:?} len {len} reps {:?}", self.st.reps);
                     }
@@ -4716,7 +4716,7 @@ impl Parser<'_> {
         }
         let mut i = self.begin;
         while i < self.new.len() {
-            #[cfg(feature = "research")]
+            #[cfg(ndelta_research)]
             stats::add(22, 1 << crate::rc::PRICE_FRAC);
             if let Some(flag) = self.abandon {
                 let literals: usize =
@@ -4733,7 +4733,7 @@ impl Parser<'_> {
             }
             i = self.optimal_block(i);
         }
-        #[cfg(feature = "research")]
+        #[cfg(ndelta_research)]
         if crate::sync::env("NDTIME") {
             let t = stats::take();
             eprintln!(
@@ -5136,7 +5136,7 @@ impl<'a> Shared<'a> {
         if reaches {
             self.sa = suffix_array(self.base, new, (self.prefix, self.suffix), cell, self.cfg.sa_max());
         }
-        #[cfg(feature = "knobs")]
+        #[cfg(ndelta_knobs)]
         if crate::tune::get("SHAREPRINT", 0) == 4 {
             std::eprintln!("NDTSAMISS {} {}", new.len(), self.sa.is_some());
         }
@@ -5290,7 +5290,7 @@ impl<'a> Shared<'a> {
             return share(still.len());
         }
         let repeated = repeats_before(new, &still, repeat);
-        #[cfg(feature = "knobs")]
+        #[cfg(ndelta_knobs)]
         if crate::tune::get("SHAREPRINT", 0) == 3 {
             std::eprintln!("NDTREPEAT {} {} {}", new.len(), share(still.len()), share(repeated));
         }
@@ -5324,11 +5324,6 @@ impl<'a> Shared<'a> {
         if threads < 2 || fixed == 0 || crate::tune::get("WORKTHREADS", 1) == 0 {
             return (threads, 0);
         }
-        #[cfg(feature = "knobs")]
-        if crate::tune::get("SHAREPRINT", 0) == 2 {
-            std::eprintln!("NDTSHARE {} {}", new.len(), self.missing_share(new, |_| true));
-            std::process::exit(0);
-        }
         // Text below two of the smallest windows or segments is parsed as one stream anyway.
         let least = match self.parse_window() {
             0 => 1 << self.cfg.text_segment_log,
@@ -5346,7 +5341,7 @@ impl<'a> Shared<'a> {
         // has no prefixed windows).
         let share = self.missing_share(new, |share| wanted(share) > 1);
         let wanted = wanted(share);
-        #[cfg(feature = "knobs")]
+        #[cfg(ndelta_knobs)]
         if matches!(crate::tune::get("SHAREPRINT", 0), 1 | 3) {
             std::eprintln!("NDTSHARE {} {share} {wanted}", new.len());
         }
@@ -5367,7 +5362,7 @@ impl<'a> Shared<'a> {
             ((len / 2).min(WINDOW_PREFIX), PREFILL_WORK)
         };
         let pays = parse >= 2 * per * positions as u64;
-        #[cfg(feature = "knobs")]
+        #[cfg(ndelta_knobs)]
         if crate::tune::get("SHAREPRINT", 0) == 3 {
             std::eprintln!("NDTPREFIX {len} {window} {share} {parse} {positions} {pays}");
         }
@@ -5784,7 +5779,7 @@ impl<'a> Shared<'a> {
     /// that). Positions are those of `upto`.
     fn parse_after(&self, upto: &[u8], begin: usize, cursor: usize) -> (Ops, Config) {
         let cfg = self.config_for(&upto[begin..]);
-        #[cfg(feature = "research")]
+        #[cfg(ndelta_research)]
         if crate::sync::env("NDPREFIX") {
             eprintln!("parse_after: {begin}..{} scan {} greedy {}", upto.len(), cfg.scan, cfg.greedy);
         }
@@ -5879,10 +5874,10 @@ impl<'a> Shared<'a> {
         if self.approximate_runs(new, cfg) {
             parser.approx_min = cfg.approximate_runs;
         }
-        #[cfg(feature = "research")]
+        #[cfg(ndelta_research)]
         let _ = crate::rc::cost::take();
         parser.run();
-        #[cfg(feature = "research")]
+        #[cfg(ndelta_research)]
         if crate::sync::env("NDCOST") {
             let b = crate::rc::cost::take();
             eprintln!(
@@ -5892,7 +5887,7 @@ impl<'a> Shared<'a> {
         }
         cfg.approx_parse = parser.inexact;
         cfg.approx_copies = parser.followed;
-        #[cfg(feature = "research")]
+        #[cfg(ndelta_research)]
         if crate::sync::env("NDTRAIN") {
             let mut probs = Vec::new();
             if let Some(c) = parser.coder.as_deref_mut() {
@@ -5901,7 +5896,7 @@ impl<'a> Shared<'a> {
             stats::record_probs(&probs);
         }
         let ops = core::mem::take(&mut parser.ops);
-        #[cfg(feature = "research")]
+        #[cfg(ndelta_research)]
         if crate::sync::env("NDOPS") {
             stats::dump_ops(new, &ops, cursor);
         }
@@ -5913,7 +5908,7 @@ impl<'a> Shared<'a> {
             }
             (!cfg.greedy && !cfg.approx_parse).then(|| c.enc.finish(header))
         });
-        #[cfg(feature = "research")]
+        #[cfg(ndelta_research)]
         if crate::sync::env("NDSPLIT") && !cfg.approx_parse {
             let (a, b) = split_sizes(self.base, new, &ops, cursor, self.parse_models(cfg, new));
             eprintln!("split: inline {} ops {a} literals {b} = {}", inline.as_ref().map_or(0, Vec::len), a + b);
@@ -5958,7 +5953,7 @@ impl<'a> Shared<'a> {
                 times: (None, None),
             };
         };
-        #[cfg(feature = "research")]
+        #[cfg(ndelta_research)]
         if crate::sync::env("NDPREFIX") {
             eprintln!("prefix: apart {apart} with prefix {}", joined.0.len());
         }
@@ -5982,10 +5977,10 @@ impl<'a> Shared<'a> {
     /// `1 + (s - 1) / slowdown_price`, `s` its slowdown over the faster one; else (or without
     /// both times) the sizes alone. Segments that decode on several threads (`parallel`) are
     /// not charged for their time: only a joined stream decoding more slowly pays.
-    #[cfg_attr(feature = "knobs", track_caller)]
+    #[cfg_attr(ndelta_knobs, track_caller)]
     pub(crate) fn join_weights(&self, new: &[u8], joined: Option<u64>, segments: Option<u64>, parallel: bool) -> (u128, u128) {
         // Research (`NDT_NOJOIN=1`): the segments wherever a joined stream is weighed.
-        #[cfg(feature = "knobs")]
+        #[cfg(ndelta_knobs)]
         if crate::tune::get("NOJOIN", 0) == 1 {
             return (1, 0);
         }
@@ -6009,7 +6004,7 @@ impl<'a> Shared<'a> {
         if !capped_at(6, cfg.slowdown_cap, true, segments, fastest) {
             return (0, 1);
         }
-        #[cfg(feature = "knobs")]
+        #[cfg(ndelta_knobs)]
         if crate::tune::get("JOINPRINT", 0) == 1 {
             std::eprintln!("NDTJOIN {} {} joined {joined} segments {segments}", core::panic::Location::caller().line(), new.len());
         }
@@ -7180,7 +7175,7 @@ fn inline_header(models: InlineModels, capacity: usize) -> Vec<u8> {
 /// printable ASCII or line breaks.
 pub(crate) fn looks_textual(data: &[u8]) -> bool {
     // Research: `NDT_FORCETEXT=1` takes everything as text.
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     if crate::tune::get("FORCETEXT", 0) == 1 {
         return true;
     }
@@ -7488,7 +7483,7 @@ fn approximate(
     if source.least_refused.is_some_and(|r| r < coding.0.len()) {
         over_cap.store(true, core::sync::atomic::Ordering::Relaxed);
     }
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     if crate::tune::get("APXPRINT", 0) == 1 {
         std::eprintln!("NDTAPX {} {} {} {} {}", new.len(), coding.0.len(), work.cost(coding.0.len()), fastest, passed.is_some());
     }
@@ -7887,7 +7882,7 @@ fn clearly_smaller(
     candidate: Option<Approximate>,
     margin: usize,
 ) -> Chosen {
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     if crate::tune::get("ESTPRINT", 0) == 1 {
         let c = candidate.as_ref().map(|c| (c.coded.len(), c.work.cost(c.coded.len()), c.work));
         std::eprintln!(
@@ -8026,7 +8021,7 @@ fn price_segments(codings: &mut [(Vec<u8>, Layout)], timed: Vec<Option<Timed>>, 
             (best, keep) = (value(size, time), n + 1);
         }
     }
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     if crate::tune::get("SEGPRINT", 0) == 1 {
         let g: Vec<_> = order.iter().map(|&g| gains[g]).collect();
         std::eprintln!("NDTSEG segments {} fastest {fastest} size {size} time {time} keep {keep} of {g:?}", codings.len());
@@ -8198,11 +8193,11 @@ fn within_cap(time: u64, fastest: u64, cap: u16) -> bool {
 /// of another level).
 pub(crate) fn capped_at(site: u8, cap: u16, pays: bool, time: u64, fastest: u64) -> bool {
     let within = within_cap(time, fastest, cap) || crate::tune::get("CAP", 1) == 0;
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     if pays && !within_cap(time, fastest, cap) && crate::tune::get("CAPPRINT", 0) == 1 {
         std::eprintln!("NDTCAP {site} {time} {fastest}");
     }
-    #[cfg(not(feature = "knobs"))]
+    #[cfg(not(ndelta_knobs))]
     let _ = site;
     pays && within
 }
@@ -8731,15 +8726,15 @@ fn write_inline(
     model.predict_lengths(approx.is_none());
     let mut st = State::at(cursor);
     let mut i = 0;
-    #[cfg(feature = "research")]
+    #[cfg(ndelta_research)]
     stats::op_log(u32::MAX, new.len() as u32, 0.0);
     for &(src, len) in ops {
-        #[cfg(feature = "research")]
+        #[cfg(ndelta_research)]
         let before = enc.bits();
         match src {
             None => {
                 for p in i..i + len {
-                    #[cfg(feature = "research")]
+                    #[cfg(ndelta_research)]
                     let lit_before = enc.bits();
                     let matched = st.match_byte(base, &new[..p]);
                     model.encode_literal(
@@ -8753,7 +8748,7 @@ fn write_inline(
                         new[p],
                         matched,
                     );
-                    #[cfg(feature = "research")]
+                    #[cfg(ndelta_research)]
                     stats::op_log(p as u32, 0, enc.bits() - lit_before);
                 }
             }
@@ -8764,7 +8759,7 @@ fn write_inline(
                 if let (Some(approx), Some(offset)) = (approx.as_mut(), offset) {
                     approx.encode(&mut enc, base, offset, &new[i..i + len], i);
                 }
-                #[cfg(feature = "research")]
+                #[cfg(ndelta_research)]
                 stats::op_log(i as u32, len as u32, enc.bits() - before);
             }
         }
@@ -8784,7 +8779,7 @@ fn write_inline(
 
 /// Sizes of `ops` coded as two streams: literal runs and copies, and the literals with the
 /// inline models.
-#[cfg(feature = "research")]
+#[cfg(ndelta_research)]
 fn split_sizes(
     base: &[u8],
     new: &[u8],
@@ -9045,7 +9040,7 @@ fn write_separated(
     Some((enc.finish(start), work))
 }
 
-#[cfg(feature = "research")]
+#[cfg(ndelta_research)]
 #[doc(hidden)]
 #[allow(clippy::format_collect, clippy::cast_possible_wrap)]
 pub mod stats {

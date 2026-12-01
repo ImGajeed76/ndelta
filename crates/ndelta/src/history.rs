@@ -855,7 +855,7 @@ fn picks(window: &[&[u8]], before: &[u8], new: &[u8], history_refs: usize) -> Pi
 
 /// Research: how far back each version is that `encode` would join (1 first, then the picked
 /// earlier versions increasing), given the last versions whole (oldest first).
-#[cfg(feature = "research")]
+#[cfg(ndelta_research)]
 #[doc(hidden)]
 #[must_use]
 pub fn research_backs(window: &[&[u8]], new: &[u8]) -> (Vec<usize>, usize, usize) {
@@ -900,9 +900,9 @@ fn pick(missing: &[u64], candidates: impl Iterator<Item = (usize, Vec<u32>)>, hi
 /// before lacks and how many of them they hold.
 struct Picks {
     others: Vec<usize>,
-    #[cfg_attr(not(feature = "research"), allow(dead_code))]
+    #[cfg_attr(not(ndelta_research), allow(dead_code))]
     missing: usize,
-    #[cfg_attr(not(feature = "research"), allow(dead_code))]
+    #[cfg_attr(not(ndelta_research), allow(dead_code))]
     supplied: usize,
 }
 

@@ -107,7 +107,7 @@ pub(crate) const DIFF_CONTEXTS: usize = 7;
 /// What the scan and the reference maps know, the same for encoder and decoder.
 pub(crate) struct Model {
     /// Decode work counted for [`crate::tune::work`]: inexact copies and their bytes.
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     work: core::cell::Cell<[u64; 4]>,
     hot: [bool; 256],
     /// Context index of each byte: its rank among the hot bytes, the number of hot bytes for
@@ -259,7 +259,7 @@ fn next_context(prev: u8, before: u8) -> usize {
 }
 
 /// Adds the counted decode work to [`crate::tune::work`].
-#[cfg(feature = "knobs")]
+#[cfg(ndelta_knobs)]
 impl Drop for Model {
     fn drop(&mut self) {
         let [n, bytes, cands, fields] = self.work.get();
@@ -290,7 +290,7 @@ impl Model {
             }
         }
         Self {
-            #[cfg(feature = "knobs")]
+            #[cfg(ndelta_knobs)]
             work: core::cell::Cell::new([0; 4]),
             hot,
             hot_index,
@@ -1015,7 +1015,7 @@ impl Model {
         fields: &mut impl Symbols,
     ) -> Result<(), Error> {
         let len = out.len();
-        #[cfg(feature = "knobs")]
+        #[cfg(ndelta_knobs)]
         {
             let [n, bytes, cands, fields] = self.work.get();
             self.work.set([n + 1, bytes + len as u64, cands, fields]);
@@ -1083,7 +1083,7 @@ impl Model {
                     #[allow(clippy::cast_possible_truncation)]
                     break (from + u as usize, 0);
                 }
-                #[cfg(feature = "knobs")]
+                #[cfg(ndelta_knobs)]
                 {
                     let w = self.work.get();
                     self.work.set([w[0], w[1], w[2] + 1, w[3]]);
@@ -1131,7 +1131,7 @@ impl Model {
     ) -> Result<usize, Error> {
         let len = out.len();
         let shift = diagonal_shift(src, at);
-        #[cfg(feature = "knobs")]
+        #[cfg(ndelta_knobs)]
         {
             let w = self.work.get();
             self.work.set([w[0], w[1], w[2], w[3] + 1]);

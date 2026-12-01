@@ -1129,7 +1129,7 @@ impl LitCoder {
     }
 
     /// Whether the second model is the context-mixing one (research counters).
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     pub(crate) fn mixes_cm(&self) -> bool {
         self.mix.as_ref().is_some_and(|m| m.cm.is_some())
     }

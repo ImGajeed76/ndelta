@@ -1740,7 +1740,7 @@ fn choose(stream: &Stream, pays: &dyn Fn(usize) -> bool, full_try_max: usize) ->
         }
     }
     sort_by_first(&mut finalists);
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     if crate::research_switch("NDCHOOSE") {
         for f in &finalists {
             research_print!("final {:?}: {}", f.1, f.0);

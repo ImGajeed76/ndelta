@@ -9,19 +9,19 @@
 
 /// A phase, counted while it lives.
 pub(crate) struct Guard {
-    #[cfg(all(feature = "knobs", target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(ndelta_knobs, target_os = "linux", target_arch = "x86_64"))]
     on: bool,
 }
 
 /// Enters phase `name` with inputs `key` (0: none; see [`key`]).
 #[inline(always)]
-#[cfg_attr(not(all(feature = "knobs", target_os = "linux", target_arch = "x86_64")), allow(unused_variables))]
+#[cfg_attr(not(all(ndelta_knobs, target_os = "linux", target_arch = "x86_64")), allow(unused_variables))]
 pub(crate) fn enter(name: &'static str, key: u64) -> Guard {
-    #[cfg(all(feature = "knobs", target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(ndelta_knobs, target_os = "linux", target_arch = "x86_64"))]
     {
         Guard { on: imp::enter(name, key) }
     }
-    #[cfg(not(all(feature = "knobs", target_os = "linux", target_arch = "x86_64")))]
+    #[cfg(not(all(ndelta_knobs, target_os = "linux", target_arch = "x86_64")))]
     {
         Guard {}
     }
@@ -30,10 +30,10 @@ pub(crate) fn enter(name: &'static str, key: u64) -> Guard {
 /// A key for [`enter`] from the bytes and numbers that make a phase's inputs (0 where phases
 /// are not counted, without hashing anything).
 #[inline(always)]
-#[cfg_attr(not(all(feature = "knobs", target_os = "linux", target_arch = "x86_64")), allow(unused_variables))]
+#[cfg_attr(not(all(ndelta_knobs, target_os = "linux", target_arch = "x86_64")), allow(unused_variables))]
 #[cfg_attr(not(feature = "containers"), allow(dead_code))]
 pub(crate) fn key(bytes: &[&[u8]], numbers: &[u64]) -> u64 {
-    #[cfg(all(feature = "knobs", target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(ndelta_knobs, target_os = "linux", target_arch = "x86_64"))]
     if imp::enabled() {
         // FNV-1a, 64 bits, over the lengths and bytes of every part, then the numbers.
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -66,14 +66,14 @@ pub(crate) fn during<T>(name: &'static str, key: u64, f: impl FnOnce() -> T) -> 
 impl Drop for Guard {
     #[inline(always)]
     fn drop(&mut self) {
-        #[cfg(all(feature = "knobs", target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(ndelta_knobs, target_os = "linux", target_arch = "x86_64"))]
         if self.on {
             imp::leave();
         }
     }
 }
 
-#[cfg(all(feature = "knobs", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(ndelta_knobs, target_os = "linux", target_arch = "x86_64"))]
 mod imp {
     use crate::prelude::*;
     use alloc::collections::{BTreeMap, BTreeSet};

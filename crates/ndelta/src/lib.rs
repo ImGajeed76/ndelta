@@ -14,11 +14,17 @@
 
 extern crate alloc;
 // Research code and tests print and keep per-thread counts with `std`'s macros.
-#[cfg(any(feature = "research", test))]
+#[cfg(any(ndelta_research, test))]
 #[macro_use]
 extern crate std;
-#[cfg(all(not(feature = "research"), not(test), feature = "std"))]
+#[cfg(all(not(ndelta_research), not(test), feature = "std"))]
 extern crate std;
+// Research builds are compiler switches, not Cargo features (`RUSTFLAGS="--cfg ndelta_knobs
+// --cfg ndelta_research"`): the research code needs the knobs, and the knobs need `std`.
+#[cfg(all(ndelta_research, not(ndelta_knobs)))]
+compile_error!("`--cfg ndelta_research` needs `--cfg ndelta_knobs` as well");
+#[cfg(all(ndelta_knobs, not(feature = "std")))]
+compile_error!("`--cfg ndelta_knobs` needs the `std` feature");
 
 /// Test builds: notes a format value a decode read, for the frozen corpus's coverage
 /// ([`trace`]); nothing in other builds.
@@ -70,24 +76,24 @@ mod fast_approx;
 mod fast_tables;
 mod filter;
 mod fse;
-#[cfg(feature = "research")]
+#[cfg(ndelta_research)]
 #[doc(hidden)]
 pub use approx::stats as approx_stats;
 /// The container pieces rebuilt so far (`kind plain these ns`, research builds), then cleared.
-#[cfg(all(feature = "knobs", feature = "containers"))]
+#[cfg(all(ndelta_knobs, feature = "containers"))]
 #[doc(hidden)]
 #[must_use]
 pub fn research_pieces() -> Vec<String> {
     container::research::take_pieces()
 }
 /// Decode work counted so far by layout (research builds, `NDT_DSTAT=1`).
-#[cfg(feature = "knobs")]
+#[cfg(ndelta_knobs)]
 #[doc(hidden)]
 #[must_use]
 pub fn research_decode_work() -> String {
     tune::work::report()
 }
-#[cfg(feature = "research")]
+#[cfg(ndelta_research)]
 #[doc(hidden)]
 pub use encode::stats;
 #[cfg(feature = "std")]
@@ -102,7 +108,7 @@ mod lit_prior;
 mod model;
 mod history;
 pub use history::{Chain, Version};
-#[cfg(feature = "research")]
+#[cfg(ndelta_research)]
 #[doc(hidden)]
 pub use history::research_backs;
 mod raw;
@@ -142,10 +148,10 @@ mod words;
 mod words {
     pub(crate) const WORDS_BYTE: u8 = 0xA0;
 }
-#[cfg(all(feature = "research", feature = "words"))]
+#[cfg(all(ndelta_research, feature = "words"))]
 #[doc(hidden)]
 pub use words::{research_dict as words_dict, research_encode as words_encode, research_features as words_features};
-#[cfg(all(feature = "research", feature = "containers"))]
+#[cfg(all(ndelta_research, feature = "containers"))]
 #[doc(hidden)]
 pub use container::{reset_idat_steps, take_idat_steps};
 
@@ -2545,7 +2551,7 @@ fn level_below_own(options: Options, new: &[u8]) -> Option<(Options, Options)> {
 fn own_or_below(deltas: Vec<Timed>, (base_len, options): (usize, Options)) -> Timed {
     let times: Option<Vec<(usize, u64)>> = deltas.iter().map(|(d, t)| t.map(|t| (d.len(), t))).collect();
     let chosen = times.as_ref().and_then(|times| options.tuned().config().chosen_body(times, base_len));
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     if tune::get("WEIGHPRINT", 0) == 1 {
         let all: Vec<String> = deltas.iter().map(|(d, t)| alloc::format!("{}:{}", d.len(), t.map_or(-1, i128::from))).collect();
         std::eprintln!("NDTWEIGH {chosen:?} {}", all.join(","));
@@ -2599,7 +2605,7 @@ fn with_call_sites((base_rows, side, _): callsite::Plan, (inner, inner_time): Ti
     delta.extend_from_slice(&rows);
     delta.extend_from_slice(&inner);
     let time = inner_time.zip(rows_time).map(|(a, b)| a + b);
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     if tune::get("LAYERPRINT", 0) == 1 {
         std::eprintln!("NDTCS {} {} {}", side.len(), rows.len(), delta.len());
     }
@@ -2814,7 +2820,7 @@ impl Signed {
         let pays = (price == 0 || delta.len() as u128 * hashing < self.saved as u128 * u128::from(price) * time)
             && options.tuned().config().capped(7, true, u64::try_from(time + hashing).unwrap_or(u64::MAX), u64::try_from(time).unwrap_or(u64::MAX))
             || tune::get("CODESIGN", 1) == 3;
-        #[cfg(feature = "knobs")]
+        #[cfg(ndelta_knobs)]
         if tune::get("LAYERPRINT", 0) == 1 {
             std::eprintln!("NDTSIGN {} {} {} {} {pays}", new.len(), delta.len(), time, hashing);
         }
@@ -2839,7 +2845,7 @@ enum Unfiltered {
 /// modelled (no container delta), as [`takes_layer`] weighs them.
 fn with_filtered(((delta, delta_time), priced): (Timed, Option<(u64, usize)>), choice: filter::Choice, (inner, inner_time): Timed, (base_len, new_len, options): (usize, usize, Options)) -> Timed {
     let charge = priced.map_or(0, |(time, price)| slowdown_charge(delta.len(), time, decode_time(delta_work(&inner, base_len, new_len)), price));
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     if tune::get("LAYERPRINT", 0) == 1 {
         std::eprintln!("NDTFILT {} {new_len} {} {} {charge}", choice.filter, delta.len(), inner.len());
     }
@@ -3021,7 +3027,7 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
                     (a, b) => a.or(b),
                 };
                 let pays = |c: &(Vec<u8>, u64)| charged(c) < delta.len();
-                #[cfg(feature = "knobs")]
+                #[cfg(ndelta_knobs)]
                 container_print(best.as_ref(), (delta.len(), plain_time));
                 match best.filter(pays).or_else(|| later().filter(pays)) {
                     Some((expanded, time)) => ((expanded, None), priced(time)),
@@ -3045,7 +3051,7 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
 
 /// Research (`NDT_CONTPRINT=1`): a container delta's size and modelled decoding time against the
 /// plain delta's, where the level weighs them.
-#[cfg(feature = "knobs")]
+#[cfg(ndelta_knobs)]
 fn container_print(container: Option<&(Vec<u8>, u64)>, (plain, plain_time): (usize, u64)) {
     if tune::get("CONTPRINT", 0) == 1 {
         std::eprintln!("NDTCONT {} {} {plain} {plain_time}", container.map_or(0, |c| c.0.len()), container.map_or(0, |c| c.1));
@@ -3356,7 +3362,7 @@ fn encode_chain(base: &[u8], new: &[u8], options: Options, lent: Option<(&encode
     let mut default: Vec<bool> = chain.iter().zip(&unpriced).map(|(o, u)| o.level == DEFAULT_LEVEL && !u.load(core::sync::atomic::Ordering::Relaxed)).collect();
     let small = bodies[0].0.len() <= tune::get("L4LOWER", 0);
     if chain.len() == 1 && level > DEFAULT_LEVEL && (over_cap[0].load(core::sync::atomic::Ordering::Relaxed) || small) {
-        #[cfg(feature = "knobs")]
+        #[cfg(ndelta_knobs)]
         if tune::get("LOWERPRINT", 0) == 1 {
             std::eprintln!("NDTLOWER {} {}", new.len(), bodies[0].0.len());
         }
@@ -3380,7 +3386,7 @@ fn encode_chain(base: &[u8], new: &[u8], options: Options, lent: Option<(&encode
     // and its level 3 body is level 5's.
     if four {
         let level4 = encode_chain(base, new, level4_options(options), Some((sa, memo.unwrap_or(&own.1))));
-        #[cfg(feature = "knobs")]
+        #[cfg(ndelta_knobs)]
         if tune::get("L5L4CHECK", 0) == 1 {
             // Research check: the same delta as level 4 coded on its own.
             let alone = encode_at_least_as_small_timed(base, new, level4_options(options));
@@ -3403,7 +3409,7 @@ fn encode_chain(base: &[u8], new: &[u8], options: Options, lent: Option<(&encode
     let chosen = times
         .filter(|_| level > DEFAULT_LEVEL)
         .and_then(|times| options.tuned().config().chosen_body_with(&times, base.len(), default.iter().position(|&d| d)));
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     if tune::get("LAYERPRINT", 0) == 1 {
         let all: Vec<String> = bodies.iter().map(|(b, t)| alloc::format!("{}:{}", b.len(), t.map_or(-1, i128::from))).collect();
         std::eprintln!("NDTBODY {level} {} {} {chosen:?} {}", base.len(), new.len(), all.join(","));
@@ -3903,7 +3909,7 @@ fn binary_segments(
             let mut joined = Vec::with_capacity(16 + body.len());
             coded_header(&mut joined, base, new, layout_code(layout));
             joined.extend_from_slice(&body);
-            #[cfg(feature = "research")]
+            #[cfg(ndelta_research)]
             if every {
                 let (whole, _) = shared.encode_segment(new, 0, 0);
                 eprintln!("binwin: {count} segments {} prefixed windows joined {} one stream {}", coded.len(), joined.len(), whole.len());
@@ -4152,14 +4158,14 @@ pub(crate) fn decode_segment_output(
     holes: bool,
     lim: Lim<'_>,
 ) -> Result<codec::Output, Error> {
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     let t0 = std::time::Instant::now();
     let mut output = codec::Output::reusing(buffer, holes);
     codec::decode_in(&mut output, len, |out| decode_segment_into(base, body, (layout, len, cursor), out, lim))?;
     // Research (`NDT_SEGTIME=1`): each segment's layout, body and output bytes, decoding time
     // in nanoseconds and literal mode (8: none), what `segment_work` is fitted to, and with
     // `NDT_DSTAT=1` its decode counters (on one thread).
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     if tune::get("SEGTIME", 0) == 1 {
         let mode = if layout == LAYOUT_SEPARATED { read_varint(body).map_or(9, |(h, _)| h & 7) } else { 8 };
         std::eprintln!("SEGTIME {layout} {} {len} {} {mode} {}", body.len(), t0.elapsed().as_nanos(), tune::work::take());
@@ -4308,7 +4314,7 @@ pub(crate) fn decode_one_mut(base: &mut [u8], delta: &[u8], lim: Lim<'_>) -> Res
             return Ok(out);
         }
         if filter::in_place(choice.filter) && inner.first().is_some_and(|&b| is_core(b)) {
-            #[cfg(feature = "knobs")]
+            #[cfg(ndelta_knobs)]
             let base_len = base.len();
             // The filter's scratch, held while the base is filtered: it is undone (and its scratch
             // made again) once the inner delta is decoded.
@@ -4320,7 +4326,7 @@ pub(crate) fn decode_one_mut(base: &mut [u8], delta: &[u8], lim: Lim<'_>) -> Res
             drop(held);
             let mut out = out?;
             choice.apply_limited(&mut out, 1, false, lim)?;
-            #[cfg(feature = "knobs")]
+            #[cfg(ndelta_knobs)]
             tune::work::add("filter", &[("bytes", (2 * base_len + out.len()) as u64)]);
             return Ok(out);
         }
@@ -4433,7 +4439,7 @@ pub(crate) fn decode_one_into(
             decode_one_into(&filtered, inner, hold.lim(lim.out), out, spare)?;
         }
         filtering.apply_limited(&mut out.buf, 1, false, lim)?;
-        #[cfg(feature = "knobs")]
+        #[cfg(ndelta_knobs)]
         tune::work::add("filter", &[("bytes", (base.len() + out.buf.len()) as u64)]);
         return Ok(());
     }
@@ -4461,7 +4467,7 @@ pub(crate) fn decode_one_into(
     trace!("layout", layout);
     let new_len = len_after(base.len(), zigzag)?;
     lim.output(new_len)?;
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     let t0 = std::time::Instant::now();
     let body = &delta[used..];
     let _literals = if layout == LAYOUT_SEPARATED { Some(literals(body, new_len, lim)?) } else { None };
@@ -4478,7 +4484,7 @@ pub(crate) fn decode_one_into(
     };
     // Research (`NDT_SEGTIME=1`): a delta coded as one stream, as `decode_segment_output` prints its
     // segments (`SEGTIME1`).
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     if tune::get("SEGTIME", 0) == 1 && layout != LAYOUT_SEGMENTED {
         let body = &delta[used..];
         let mode = if layout == LAYOUT_SEPARATED { read_varint(body).map_or(9, |(h, _)| h & 7) } else { 8 };

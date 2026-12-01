@@ -564,8 +564,8 @@ gzipped).
 A decoder built without a feature refuses deltas that need it with `Error::MissingFeature`. To
 write deltas for such a decoder, switch the feature off in the encoder: `Options::containers`,
 `::corrections`, `::xz`, `::zstd`, `::jvm`, `::base64`, `::cm`, `::fonts` and `::words`, or
-the matching `--no-…` switch on the command line (`--no-containers` … `--no-words`, one for each). `knobs`, off by default, reads research
-switches from `NDT_*` environment variables.
+the matching `--no-…` switch on the command line (`--no-containers` … `--no-words`, one for each). Research builds
+(the compiler switch `ndelta_knobs`, not a Cargo feature) read switches from `NDT_*` environment variables.
 
 ### Platforms
 
@@ -827,7 +827,7 @@ not yet frozen.
   `alloc_zeroed` for zero-filled tables) in `ndelta`'s decoder;
 - without `std`: an atomic once-cell and a spin lock in `ndelta`, and the fixed Huffman tables
   of `ndelta-deflate`, built once through an atomic pointer;
-- `knobs` feature only (off by default): Linux `perf_event_open` counters in `phases.rs`;
+- research builds only (the compiler switch `ndelta_knobs`): Linux `perf_event_open` counters in `phases.rs`;
 - the CLI's OS integration in `ndelta-cli/src/sys.rs` (copy-on-write memory maps, signal and
   Windows exception handling, terminal queries, and `madvise`).
 

@@ -30,9 +30,5 @@ ndelta-deflate = { path = "../ndelta-deflate", version = "0.1.0" }
 ndelta-xz = { path = "../ndelta-xz", version = "0.1.0" }
 ndelta-zstd = { path = "../ndelta-zstd", version = "0.1.0" }
 
-[features]
-# The library's `NDT_*` research switches (experiment builds only).
-knobs = ["ndelta/knobs"]
-
 [lints]
 workspace = true

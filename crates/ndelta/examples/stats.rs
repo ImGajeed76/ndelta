@@ -2,6 +2,7 @@
 
 #![allow(clippy::print_stdout, clippy::unwrap_used, clippy::cast_precision_loss)]
 
+#[cfg(ndelta_research)]
 fn main() {
     let mut total = [0u64; 32];
     let mut bytes = 0;
@@ -70,4 +71,10 @@ fn main() {
         approx[3].0 / 1024.0,
         approx[3].1
     );
+}
+
+/// Without the research build: says how to make one.
+#[cfg(not(ndelta_research))]
+fn main() {
+    eprintln!("stats needs a research build: RUSTFLAGS=\"--cfg ndelta_knobs --cfg ndelta_research\"");
 }

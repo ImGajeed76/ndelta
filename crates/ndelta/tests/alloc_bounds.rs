@@ -1064,7 +1064,7 @@ fn contract_holds_for_converging_idat_threads() {
     }
     assert!(base.len() >= 1 << 16, "must exceed PARALLEL_SCAN");
     let delta = [0x40u8, 12, 64, 1, 0, 3, 0, 0, 0x50];
-    #[cfg(feature = "research")]
+    #[cfg(ndelta_research)]
     {
         let limit = 2 * base.len() + 16;
         for threads in [1, 2, 4, 8] {

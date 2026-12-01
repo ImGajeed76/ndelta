@@ -15,21 +15,21 @@
 //! assert_eq!(ndelta_deflate::inflate::inflate(&stream, 1 << 20).map(|s| s.plain.into_owned()), Ok(plain));
 //! ```
 //!
-//! The crate is `no_std` (it needs `alloc`). The `knobs` feature (off by default, for research
-//! only) adds a switch read from the environment, `NDCHOOSE`, which prints the corrections'
-//! choices to standard error: a library that reads the environment would surprise.
+//! The crate is `no_std` (it needs `alloc`). Research builds (`RUSTFLAGS="--cfg ndelta_knobs"`,
+//! not a Cargo feature) add a switch read from the environment, `NDCHOOSE`, which prints the
+//! corrections' choices to standard error: a library that reads the environment would surprise.
 
 #![no_std]
 
 extern crate alloc;
-#[cfg(any(feature = "knobs", test))]
+#[cfg(any(ndelta_knobs, test))]
 extern crate std;
 
 /// Prints research output (`NDCHOOSE`) to standard error; nothing without `knobs`.
 #[cfg(feature = "correct")]
 macro_rules! research_print {
     ($($arg:tt)*) => {
-        #[cfg(feature = "knobs")]
+        #[cfg(ndelta_knobs)]
         std::eprintln!($($arg)*);
     };
 }
@@ -38,9 +38,9 @@ macro_rules! research_print {
 /// it is a constant and the research code folds away).
 #[cfg(feature = "correct")]
 pub(crate) fn research_switch(name: &str) -> bool {
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     return std::env::var_os(name).is_some();
-    #[cfg(not(feature = "knobs"))]
+    #[cfg(not(ndelta_knobs))]
     return {
         let _ = name;
         false
@@ -86,6 +86,6 @@ mod tests {
     /// The environment is read only with `knobs` (PATH is set wherever tests run).
     #[test]
     fn research_switches_read_the_environment_only_with_knobs() {
-        assert_eq!(super::research_switch("PATH"), cfg!(feature = "knobs"));
+        assert_eq!(super::research_switch("PATH"), cfg!(ndelta_knobs));
     }
 }

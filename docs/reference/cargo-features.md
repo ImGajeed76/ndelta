@@ -44,10 +44,10 @@ Pure Rust (MSRV 1.92, edition 2024); zero third-party/C dependencies. Internal w
 | `base64` | — | yes | `base64(false)` / `--no-base64` | Pre-diff decoding of long base64 runs (notebooks, HTML, attachments) | ~8 KB |
 | `cm` | — | yes | `cm(false)` / `--no-cm` | Level 6 context-mixing literal coder (off: level 6 uses level 5's literal coder) | ~17 KB |
 | `words` | — | yes | `words(false)` / `--no-words` | Base-vocabulary text rewriting (default at levels 5–6; any level with `--words` / `Options::words(true)`) | ~9 KB |
-| `knobs` | `std` | no | — | Research `NDT_*` env switches (also on `ndelta-cli`) | ~10 KB |
-| `research` | `knobs` | no | — | Internal benchmark/diagnostic helpers (`#[doc(hidden)]`) | — |
 
 Core (always compiled): levels 0–6 (except `cm` and `words`) and executable filters.
+
+The repository's research builds are compiler switches, not Cargo features, and not part of the API: `RUSTFLAGS="--cfg ndelta_knobs"` reads `NDT_*` environment switches (it needs `std`), and `--cfg ndelta_research` (with `ndelta_knobs`) adds internal benchmark and diagnostic helpers.
 
 ### Decoder binary sizes
 

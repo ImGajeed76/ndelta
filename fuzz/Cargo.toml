@@ -9,8 +9,9 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-# `research`: the IDAT step counter the container target checks.
-ndelta = { path = "../crates/ndelta", features = ["research"] }
+# The IDAT step counter the container target checks needs a research build:
+# RUSTFLAGS="--cfg ndelta_knobs --cfg ndelta_research" cargo fuzz ...
+ndelta = { path = "../crates/ndelta" }
 ndelta-deflate = { path = "../crates/ndelta-deflate" }
 miniz_oxide = "0.9"
 ndelta-xz = { path = "../crates/ndelta-xz" }

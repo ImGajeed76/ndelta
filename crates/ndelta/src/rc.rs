@@ -259,7 +259,7 @@ impl Encoder {
 
     #[inline(always)]
     pub(crate) fn bit(&mut self, prob: &mut Prob, bit: bool) {
-        #[cfg(feature = "research")]
+        #[cfg(ndelta_research)]
         cost::add(-crate::math::log2(f64::from(if bit { PROB_ONE - get(*prob) } else { get(*prob) }) / f64::from(PROB_ONE)));
         let bound = (self.range >> PROB_BITS) * get(*prob);
         if bit {
@@ -339,7 +339,7 @@ impl Encoder {
     /// Codes the symbol whose frequency is `freq` of `total` (at most `1 << 16`), after
     /// symbols of `cum` in all.
     pub(crate) fn frequency(&mut self, cum: u32, freq: u32, total: u32) {
-        #[cfg(feature = "research")]
+        #[cfg(ndelta_research)]
         cost::add(f64::from(total).log2() - f64::from(freq).log2());
         let r = self.range / total;
         self.low += u64::from(r * cum);
@@ -368,7 +368,7 @@ impl Encoder {
 
     /// Writes the low `count` bits of `value`, most significant first, at probability 1/2.
     pub(crate) fn direct(&mut self, value: u64, count: u32) {
-        #[cfg(feature = "research")]
+        #[cfg(ndelta_research)]
         cost::add(f64::from(count));
         let mut left = count;
         while left > 0 {
@@ -404,7 +404,7 @@ impl Encoder {
     }
 
     /// Research: information coded so far in bits (differences are exact).
-    #[cfg(feature = "research")]
+    #[cfg(ndelta_research)]
     #[allow(clippy::cast_precision_loss)]
     pub(crate) fn bits(&self) -> f64 {
         (self.out.len() as f64 + self.cache_size as f64) * 8.0 - crate::math::log2(f64::from(self.range))
@@ -580,7 +580,7 @@ impl<'a> Decoder<'a> {
                 return Some(k);
             }
             range = bound;
-            #[cfg(feature = "knobs")]
+            #[cfg(ndelta_knobs)]
             if crate::tune::get("DSTAT", 0) == 1 {
                 let c = if settled { &crate::tune::work::FLAGS_SETTLED } else { &crate::tune::work::FLAGS_UNSETTLED };
                 c.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -622,7 +622,7 @@ impl<'a> Decoder<'a> {
                 return Some(k);
             }
             range = bound;
-            #[cfg(feature = "knobs")]
+            #[cfg(ndelta_knobs)]
             if crate::tune::get("DSTAT", 0) == 1 {
                 let c = if settled { &crate::tune::work::FLAGS_SETTLED } else { &crate::tune::work::FLAGS_UNSETTLED };
                 c.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -818,14 +818,14 @@ pub(crate) mod kani_access {
 }
 
 /// Cost in bits of coding `bit` with `prob`, for research statistics.
-#[cfg(feature = "research")]
+#[cfg(ndelta_research)]
 pub(crate) fn fine_cost(prob: FineProb, bit: bool) -> f64 {
     let p0 = f64::from(fine_get(prob)) / 65536.0;
     -crate::math::log2(if bit { 1.0 - p0 } else { p0 })
 }
 
 /// Research: coded bits by category ([`cat`]), from the encoder's probabilities.
-#[cfg(feature = "research")]
+#[cfg(ndelta_research)]
 pub(crate) mod cost {
     use core::cell::{Cell, RefCell};
 
@@ -855,7 +855,7 @@ pub(crate) mod cost {
 #[inline(always)]
 #[allow(unused_variables)]
 pub(crate) fn cost_cat(c: usize) {
-    #[cfg(feature = "research")]
+    #[cfg(ndelta_research)]
     cost::set(c);
 }
 

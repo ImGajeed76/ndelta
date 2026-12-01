@@ -184,7 +184,7 @@ impl Table {
     /// A table that can only decode, from its symbols' frequencies `(symbol, frequency)` in
     /// ascending symbol order (none zero; they sum to `SIZE`). It knows no frequencies.
     pub(crate) fn for_decoding_pairs(pairs: &[(u16, u16)]) -> Self {
-        #[cfg(feature = "knobs")]
+        #[cfg(ndelta_knobs)]
         crate::tune::work::add("tables", &[("fitted", 1)]);
         let (last, front) = pairs.split_last().map_or(((0, 0), &[][..]), |(l, f)| (*l, f));
         Self {
@@ -238,7 +238,7 @@ impl Table {
         }
         (self.last.1 > 0).then(|| {
             &**self.built.0.get_or_init(|| {
-                #[cfg(feature = "knobs")]
+                #[cfg(ndelta_knobs)]
                 crate::tune::work::add("tables", &[("fbuilt", 1)]);
                 decoding_states(self.pairs.iter().copied().chain(core::iter::once(self.last)))
             })
@@ -564,7 +564,7 @@ fn entry_from<P: Pairs + ?Sized>(
     u: usize,
     place: usize,
 ) -> u32 {
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     crate::tune::work::SLOW.fetch_add(1, Ordering::Relaxed);
     loop {
         let f = match pairs.freq(i) {

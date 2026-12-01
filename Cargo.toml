@@ -18,7 +18,7 @@ missing_debug_implementations = "warn"
 unreachable_pub = "warn"
 missing_docs = "warn"
 unused_qualifications = "warn"
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(ndelta_knobs)", "cfg(ndelta_research)"] }
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }

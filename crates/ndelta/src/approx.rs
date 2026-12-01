@@ -326,7 +326,7 @@ impl Approx {
 
     /// Adds the counted decode work to [`crate::tune::work`] (`binary`: in the loop with binary
     /// contexts, counted apart; all by flag kind: predicted from the maps, look-ahead).
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     pub(crate) fn report_work(&self, binary: bool) {
         let w = self.work;
         crate::tune::work::add(
@@ -712,7 +712,7 @@ impl Approx {
                 c
             };
             let diff = new[k].wrapping_sub(source[k]);
-            #[cfg(feature = "research")]
+            #[cfg(ndelta_research)]
             stats::add(usize::from(diff != 0), || {
                 crate::rc::fine_cost(self.changed[c], diff != 0)
             });
@@ -721,7 +721,7 @@ impl Approx {
                 let hit = self
                     .find_word(base, src, at, new, k)
                     .filter(|&hit| self.hit_pays(base, (src, at), new, k, hit, classes));
-                #[cfg(feature = "research")]
+                #[cfg(ndelta_research)]
                 stats::add(3, || {
                     f64::from(self.word_price(base, (src, at), k, hit))
                         / f64::from(1u32 << crate::rc::PRICE_FRAC)
@@ -749,7 +749,7 @@ impl Approx {
                 let mut node = 1;
                 for i in (0..8).rev() {
                     let bit = (diff >> i) & 1;
-                    #[cfg(feature = "research")]
+                    #[cfg(ndelta_research)]
                     stats::add(2, || crate::rc::fine_cost(tree[node], bit != 0));
                     enc.fine_bit(&mut tree[node], bit != 0);
                     node = (node << 1) | usize::from(bit);
@@ -1225,9 +1225,9 @@ impl Approx {
         (k, end): (usize, usize),
         classes: &mut Classes<'_>,
     ) {
-        #[cfg(feature = "research")]
+        #[cfg(ndelta_research)]
         let counting = stats::enabled();
-        #[cfg(not(feature = "research"))]
+        #[cfg(not(ndelta_research))]
         let counting = false;
         // Predicted flags go block by block as the decoder's do, also outside code.
         if classes.code.is_some() || (self.predicting && !counting) {
@@ -1241,7 +1241,7 @@ impl Approx {
         {
             let context = self.run_context(&maps, base, src, at);
             if counting {
-                #[cfg(feature = "research")]
+                #[cfg(ndelta_research)]
                 for k in k..end {
                     let c = context(k);
                     stats::add(0, || crate::rc::fine_cost(self.changed[c], false));
@@ -3078,7 +3078,7 @@ mod tests {
 }
 
 /// Bits spent on unchanged flags, changed flags and differences, for research.
-#[cfg(feature = "research")]
+#[cfg(ndelta_research)]
 #[doc(hidden)]
 pub mod stats {
     use core::cell::RefCell;

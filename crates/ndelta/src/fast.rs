@@ -199,7 +199,7 @@ impl Static {
     fn decoding(&self) -> &[u32; crate::fse::SIZE] {
         let escape = self.escape();
         self.decoding.get_or_init(|| {
-            #[cfg(feature = "knobs")]
+            #[cfg(ndelta_knobs)]
             crate::tune::work::add("tables", &[("built", 1)]);
             crate::fse::decoding_states(self.trained.iter().chain(core::iter::once(escape)))
         })
@@ -1265,7 +1265,7 @@ fn write(
     let mut sources: [Option<&Table>; CONTEXTS[SOURCES_GROUP]] = [None; CONTEXTS[SOURCES_GROUP]];
     let mut lengths: [Option<&Table>; CONTEXTS[LENGTHS_GROUP]] = [None; CONTEXTS[LENGTHS_GROUP]];
     let mut literals: [Option<&Table>; CONTEXTS[LITERALS_GROUP]] = [None; CONTEXTS[LITERALS_GROUP]];
-    #[cfg(feature = "research")]
+    #[cfg(ndelta_research)]
     if crate::tune::get("FASTSTATS", 0) == 1 {
         let mut bits = [0f64; 6];
         let mut n = [0u64; 6];
@@ -1440,7 +1440,7 @@ fn encode_with(
     });
     let words = written.iter().any(|w| w.words);
     let mut items: Vec<Vec<Item>> = written.into_iter().map(|w| w.items).collect();
-    #[cfg(feature = "research")]
+    #[cfg(ndelta_research)]
     if words && crate::tune::get("WORDDUMP", 0) == 1 {
         dump_words(&items.concat());
     }
@@ -1452,7 +1452,7 @@ fn encode_with(
 
 /// Research: the literals and words per literal-context value and the rank codes of `items`,
 /// as a JSON line (`research/tools/dict/gen_word_tables.py` reads them).
-#[cfg(feature = "research")]
+#[cfg(ndelta_research)]
 fn dump_words(items: &[Item]) {
     let mut lits = std::collections::BTreeMap::<u16, u64>::new();
     let mut words = std::collections::BTreeMap::<u16, [u64; crate::dict::FORMS]>::new();
@@ -2962,9 +2962,9 @@ pub(crate) fn decode_output(
         return Err(Error::Corrupt);
     }
     tally.report(if approx_layout { "fapx" } else { "fast" }, out.len(), data.len());
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     crate::tune::work::add(if approx_layout { "fapx" } else { "fast" }, &[("words", u64::from(words)), ("fitted", fitted.count() as u64)]);
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     if let Some((literals, coded)) = approx_literals(data) {
         crate::tune::work::add("fapx", &[("aplits", literals as u64), ("apcoded", coded as u64)]);
     }

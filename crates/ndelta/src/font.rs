@@ -1510,7 +1510,7 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], lim: crate::Lim<'_>, spare: &mut
     if base_run >= V2_MODE {
         return decode_v2(base, inner, (len, base_run - V2_MODE + 2), spare, &hold, threads);
     }
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     let base_original = base;
     // The transformed base is let go before the font is rebuilt: one copy of the font less at
     // the decode's peak.
@@ -1526,11 +1526,11 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], lim: crate::Lim<'_>, spare: &mut
         let keep = hold.keeper().base_kept(base_run == 0);
         (crate::decode_one_with(base, inner, keep.lim(transformed_limit(len)), spare)?, base.len())
     };
-    #[cfg(not(feature = "knobs"))]
+    #[cfg(not(ndelta_knobs))]
     let _ = t_base_len;
     // The declared length is the font's, as in version 2 (not only a bound on it).
     let font = rebuild(&t, len, None, threads).and_then(|font| if font.len() == len { Ok(font) } else { Err(Error::Corrupt) });
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     {
         let glyf = |d: &[u8]| sfnt(d).map_or((0, 0), |s| (s.glyf.1 as u64, s.glyphs as u64));
         let (bglyf, bglyphs) = if base_run == 0 { (0, 0) } else { glyf(base_original) };

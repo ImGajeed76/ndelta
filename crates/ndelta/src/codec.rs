@@ -987,7 +987,7 @@ impl Model {
     }
 
     /// Every operation probability in a fixed order, for training priors.
-    #[cfg(feature = "research")]
+    #[cfg(ndelta_research)]
     pub(crate) fn visit(&mut self, f: &mut dyn FnMut(&mut Prob)) {
         self.p.visit(&mut |run| run.iter_mut().for_each(&mut *f));
     }
@@ -1021,7 +1021,7 @@ impl Model {
     }
 
     /// A literal without the flag that says it is one.
-    #[cfg(feature = "research")]
+    #[cfg(ndelta_research)]
     pub(crate) fn encode_split_literal(&mut self, enc: &mut Encoder, (ctx, slot, older): (u16, u8, u64), byte: u8, matched: Option<u8>) {
         let key = literal_key(ctx, slot);
         if self.lit.mixes() {
@@ -1049,7 +1049,7 @@ impl Model {
         self.lit.prepare(literal_key(ctx, slot));
     }
 
-    #[cfg(feature = "research")]
+    #[cfg(ndelta_research)]
     pub(crate) fn literal_flag_price(&self, st: &State) -> u32 {
         price(self.p.is_copy[st.ctx()], false)
     }
@@ -1406,7 +1406,7 @@ impl PricedModel {
     }
 
     /// Price split into (flags, distance, length) for research statistics.
-    #[cfg(feature = "research")]
+    #[cfg(ndelta_research)]
     pub(crate) fn copy_price_parts(&self, st: &State, copy: Src, len: usize, data: (&[u8], &[u8])) -> [u32; 3] {
         let (dist, length) = match copy {
             Src::Rep(0) => (0, self.p.len[0].price(len as u64 - 1)),
@@ -1480,7 +1480,7 @@ impl PricedModel {
     }
 
     /// Price of announcing a copy and its source, without the length.
-    #[cfg(feature = "research")]
+    #[cfg(ndelta_research)]
     pub(crate) fn src_price(&self, st: &State, copy: Src, ctx: u16, data: (&[u8], &[u8])) -> u32 {
         self.src_price_after(&self.kind_prices(st, ctx), st, copy, data)
     }
@@ -1563,7 +1563,7 @@ impl PricedModel {
         total
     }
     /// Price of a copy length.
-    #[cfg(feature = "research")]
+    #[cfg(ndelta_research)]
     pub(crate) fn len_price(&self, st: &State, copy: Src, len: usize) -> u32 {
         let (coder, min) = Model::len_coder(st, copy);
         self.coded_len_price(coder, len - min)
@@ -2973,7 +2973,7 @@ fn decode_inline_with<const BINARY: bool>(
             tally.literal_bytes(1);
         }
     }
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     {
         let layout = match (&approx, BINARY, model.lit.mixes()) {
             (Some(_), true, _) => "iapb",
@@ -3261,7 +3261,7 @@ fn decode_separated_ops(
     if next != literals.len() {
         return Err(Error::Corrupt);
     }
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     {
         let layout = match (&approx, mode) {
             (Some(_), _) => "sapx",

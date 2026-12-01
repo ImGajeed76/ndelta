@@ -13,12 +13,14 @@
 
 #![allow(clippy::print_stdout, clippy::unwrap_used, clippy::format_push_string, clippy::cast_possible_truncation)]
 
+#[cfg(ndelta_research)]
 fn run(base: &[u8], new: &[u8], options: ndelta::Options) -> (usize, [u64; 32]) {
     let _ = ndelta::stats::take();
     let len = ndelta::encode_with(base, new, options).len();
     (len, ndelta::stats::take())
 }
 
+#[cfg(ndelta_research)]
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let level: u8 = args[0].parse().unwrap();
@@ -122,4 +124,10 @@ fn main() {
             println!("{out}}}");
         }
     }
+}
+
+/// Without the research build: says how to make one.
+#[cfg(not(ndelta_research))]
+fn main() {
+    eprintln!("histdiag needs a research build: RUSTFLAGS=\"--cfg ndelta_knobs --cfg ndelta_research\"");
 }

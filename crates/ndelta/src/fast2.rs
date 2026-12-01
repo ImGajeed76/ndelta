@@ -272,7 +272,7 @@ fn write_ops(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)], start: &Star
         k += 1;
         let ctx = if run > 0 { 0 } else { 1 + st.kind() };
         let (code, value, extra) = source_code(&st, src);
-        #[cfg(feature = "research")]
+        #[cfg(ndelta_research)]
         if crate::tune::get("SRCDUMP", 0) == 1 {
             eprintln!("src {ctx} {code} {value} {extra}");
         }
@@ -381,7 +381,7 @@ fn fit(items: &[Vec<Item>], header: &mut Vec<Item>, (cluster, words): (bool, boo
         }
         raw += chunk_raw;
     }
-    #[cfg(feature = "research")]
+    #[cfg(ndelta_research)]
     if crate::tune::get("FITDUMP", 0) == 1 {
         eprintln!("fit");
         for (g, rows) in counts.iter().enumerate() {
@@ -401,7 +401,7 @@ fn fit(items: &[Vec<Item>], header: &mut Vec<Item>, (cluster, words): (bool, boo
         if g == LITERALS && cluster && crate::tune::get("CLUSTER", 1) == 1
             && let Some(clustered) = fit_clustered(rows, sums, alphabet(g, words))
         {
-            #[cfg(feature = "research")]
+            #[cfg(ndelta_research)]
             #[allow(clippy::cast_precision_loss)]
             if crate::tune::get("CLUSTERSTATS", 0) == 1 {
                 let head = |f: &Fit| f.header.iter().map(|i| if let Kind::Bits(_, n) = i.get() { u64::from(n) } else { 0 }).sum::<u64>();
@@ -759,13 +759,13 @@ fn encode_in(
     #[allow(clippy::cast_possible_truncation)]
     let estimate = (((size >> 16) + head + 1) / 8) as usize;
     // Research: `NDT_F2SKIP=0` codes it anyway.
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     let limit = limit.filter(|_| crate::tune::get("F2SKIP", 1) == 1);
     if limit.is_some_and(|limit| estimate >= limit) {
         return None;
     }
     let tables: Tables = fits.into_iter().map(Fit::group).collect();
-    #[cfg(feature = "research")]
+    #[cfg(ndelta_research)]
     if crate::tune::get("FASTSTATS", 0) == 1 {
         stats(&items, &tables, &header);
     }
@@ -931,7 +931,7 @@ fn code_into<'i>(
     }
 }
 
-#[cfg(feature = "research")]
+#[cfg(ndelta_research)]
 fn stats(items: &[Vec<Item>], tables: &Tables, header: &[Item]) {
     let log2 = crate::fast::log2_of();
     let (mut bits, mut n, mut raw) = ([0f64; GROUPS], [0u64; GROUPS], 0f64);
@@ -956,7 +956,7 @@ fn stats(items: &[Vec<Item>], tables: &Tables, header: &[Item]) {
 /// Decoding states per group and context (no table: states that decode as invalid).
 /// Research: the decoded symbols, appended to the file `NDT_SYMDUMP_OUT` names (u32 records
 /// group << 28 | ctx << 16 | symbol; a stream starts with `u32::MAX`).
-#[cfg(feature = "research")]
+#[cfg(ndelta_research)]
 mod dump {
     use crate::prelude::*;
     use std::cell::{Cell, RefCell};
@@ -1082,7 +1082,7 @@ fn read_source(
     st: &FastState,
 ) -> Result<Src, Error> {
     let code = slot.symbol(r);
-    #[cfg(feature = "research")]
+    #[cfg(ndelta_research)]
     dump::set_last(code);
     let recent = recent(st);
     Ok(match code {
@@ -1165,7 +1165,7 @@ pub(crate) fn decode(
     cursor: usize,
     out: &mut crate::codec::Buf<'_>,
 ) -> Result<(), Error> {
-    #[cfg(feature = "knobs")]
+    #[cfg(ndelta_knobs)]
     crate::tune::work::add("fast2", &[("bytes", r.remaining_bytes() as u64)]);
     let (tables, words) = read_tables(&mut r)?;
     let s = states(&tables, crate::fast::build_after(r.remaining_bytes()));
@@ -1280,7 +1280,7 @@ fn decode_ops<'a>(
         }
         let before = out.last().copied().unwrap_or(0);
         let run = read_length(r.get(RUNS), &mut s[RUNS][run_context(&st, before)])?;
-        #[cfg(feature = "research")]
+        #[cfg(ndelta_research)]
         dump::push(RUNS, run_context(&st, before), len_code(run).0);
         let run = usize::try_from(run).map_err(|_| Error::Corrupt)?;
         if run > new_len - out.len() {
@@ -1297,7 +1297,7 @@ fn decode_ops<'a>(
             let lr = r.get(LITERALS);
             for k in 0..run {
                 let byte = s[LITERALS][literal_context(k, before, m)].symbol(lr);
-                #[cfg(feature = "research")]
+                #[cfg(ndelta_research)]
                 dump::push(LITERALS, literal_context(k, before, m), byte);
                 let byte = u8::try_from(byte).map_err(|_| Error::Corrupt)?;
                 out.push(byte);
@@ -1312,11 +1312,11 @@ fn decode_ops<'a>(
         tally.copy();
         let ctx = if run > 0 { 0 } else { 1 + st.kind() };
         let src = read_source(r.get(SOURCES), &mut s[SOURCES][ctx], &st)?;
-        #[cfg(feature = "research")]
+        #[cfg(ndelta_research)]
         dump::push(SOURCES, ctx, dump::last());
         let len = read_length(r.get(LENGTHS), &mut s[LENGTHS][length_context(&st, src)])?
             .saturating_add(1);
-        #[cfg(feature = "research")]
+        #[cfg(ndelta_research)]
         dump::push(LENGTHS, length_context(&st, src), len_code(len - 1).0);
         let len = usize::try_from(len).map_err(|_| Error::Corrupt)?;
         if len > new_len - out.len() {
@@ -1335,7 +1335,7 @@ fn decode_ops<'a>(
         return Err(Error::Corrupt);
     }
     tally.report("fast2", out.len(), 0);
-    #[cfg(feature = "research")]
+    #[cfg(ndelta_research)]
     dump::flush();
     Ok(())
 }

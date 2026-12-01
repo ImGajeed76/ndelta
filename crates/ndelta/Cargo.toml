@@ -60,38 +60,24 @@ base64 = []
 # Text rewritten with the base's own vocabulary before the delta (levels 5 and 6; about 9 KB of
 # the decoder).
 words = []
-# Research switches read from `NDT_*` environment variables (off by default: a library that
-# reads the environment would surprise; the decoder budget, about 10 KB).
-knobs = ["std", "ndelta-deflate?/knobs"]
-research = ["knobs"]
 
 [[example]]
 name = "stream"
 required-features = ["std"]
 
+# Research examples (piecetime, stats, histdiag, train, wordsbench, wordsdec) need a research
+# build, `RUSTFLAGS="--cfg ndelta_knobs --cfg ndelta_research"`; without it they only say so.
 [[example]]
 name = "piecetime"
-required-features = ["knobs", "containers"]
-
-[[example]]
-name = "stats"
-required-features = ["research"]
-
-[[example]]
-name = "histdiag"
-required-features = ["research"]
-
-[[example]]
-name = "train"
-required-features = ["research"]
+required-features = ["containers"]
 
 [[example]]
 name = "wordsbench"
-required-features = ["research", "words"]
+required-features = ["words"]
 
 [[example]]
 name = "wordsdec"
-required-features = ["research", "words"]
+required-features = ["words"]
 
 [dev-dependencies]
 miniz_oxide = "0.9"

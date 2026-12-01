@@ -2,6 +2,7 @@
 
 #![allow(clippy::print_stdout, clippy::unwrap_used)]
 
+#[cfg(ndelta_research)]
 fn main() {
     let list = std::fs::read_to_string(std::env::args().nth(1).unwrap()).unwrap();
     for p in list.lines() {
@@ -22,4 +23,10 @@ fn main() {
         println!("    {},", row.join(", "));
     }
     println!("];");
+}
+
+/// Without the research build: says how to make one.
+#[cfg(not(ndelta_research))]
+fn main() {
+    eprintln!("train needs a research build: RUSTFLAGS=\"--cfg ndelta_knobs --cfg ndelta_research\"");
 }

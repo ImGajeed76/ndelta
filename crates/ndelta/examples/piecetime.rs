@@ -5,8 +5,10 @@
 //! `GLIBC_TUNABLES=glibc.malloc.mmap_threshold=65536` for fresh buffers as decloop.
 #![allow(clippy::unwrap_used, missing_docs, clippy::print_stdout)]
 
+#[cfg(ndelta_knobs)]
 use std::time::Instant;
 
+#[cfg(ndelta_knobs)]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let rounds: usize = args.get(2).and_then(|r| r.parse().ok()).unwrap_or(3);
@@ -45,4 +47,10 @@ fn main() {
             println!("PIECE {head} {ns}");
         }
     }
+}
+
+/// Without the research build: says how to make one.
+#[cfg(not(ndelta_knobs))]
+fn main() {
+    eprintln!("piecetime needs a research build: RUSTFLAGS=\"--cfg ndelta_knobs\"");
 }
