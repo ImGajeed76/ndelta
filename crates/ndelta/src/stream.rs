@@ -1786,12 +1786,12 @@ fn decode_in_order<'a>(
                                         .lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                                         .recv();
-                                    let Ok(job) = job else {
+                                    let Ok((k, at, segment)) = job else {
                                         break;
                                     };
                                     #[cfg(test)]
-                                    assert_ne!(panic_on, Some(job.0), "injected decode worker panic on segment {}", job.0);
-                                    if results.send(Some(decode_job(job))).is_err() {
+                                    assert_ne!(panic_on, Some(k), "injected decode worker panic on segment {k}");
+                                    if results.send(Some(decode_job((k, at, segment)))).is_err() {
                                         break;
                                     }
                                 }
