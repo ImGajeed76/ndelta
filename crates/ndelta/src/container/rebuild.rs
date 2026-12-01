@@ -504,7 +504,7 @@ fn zlib_following(plain: &[u8], these: &[u8], (base_plain, tokens): (alloc::borr
             count_deflate("zfs", settings.level, usize::try_from(followed.steps).unwrap_or(usize::MAX));
         }
     }
-    let width = crate::tune::get("FOLLOW_WIDTH", 2) * threads;
+    let width = crate::tune::get("FOLLOW_WIDTH", 2).saturating_mul(threads);
     ndelta_deflate::zlib::deflate_following(plain, settings, (&following, &exceptions), (width, threads == 1, max_out), |n, f| crate::parallel(n, threads, f))
 }
 
@@ -527,7 +527,7 @@ fn zlib_rebuild(plain: &[u8], recipe: Recipe, (max_out, threads): (usize, usize)
     }
     // Four pieces a thread: pieces deflate at different speeds, and the last to finish
     // decided (a 1.7 GB tar: 10.6 -> 10.2 s with one a thread).
-    let piece = plain.len().div_ceil(threads * crate::tune::get("DEFLATE_PIECES", 4)).max(PARALLEL_DEFLATE / 2);
+    let piece = plain.len().div_ceil(threads.saturating_mul(crate::tune::get("DEFLATE_PIECES", 4))).max(PARALLEL_DEFLATE / 2);
     Some(ndelta_deflate::zlib::deflate_parallel(plain, recipe.settings, piece, |n, f| crate::parallel(n, threads, f)))
 }
 

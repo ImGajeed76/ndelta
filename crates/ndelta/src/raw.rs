@@ -413,7 +413,10 @@ pub(crate) fn decode_segmented(base: &[u8], delta: &[u8], lim: crate::Lim<'_>) -
         pos += body;
         rest = tail;
     }
-    let per = count.div_ceil(crate::decode_cores()).max(1);
+    // A thread per segment of at least the smallest the encoder writes: a delta of many tiny
+    // segments starts no more threads than one of large segments would.
+    let threads = crate::sync::threads_for(crate::decode_cores(), new_len.div_ceil(1 << crate::MIN_BINARY_SEGMENT_LOG), 1);
+    let per = count.div_ceil(threads).max(1);
     let jobs: Vec<_> = parts
         .chunks_mut(per)
         .map(|group| move || group.iter_mut().try_for_each(|(part, body)| decode_into(base, body, part)))

@@ -142,6 +142,10 @@ const LOCATE_CHECK: usize = 256;
 /// Fewer distinct byte values than this make a block too common to place anything.
 const LOCATE_DISTINCT: u32 = 8;
 
+/// Blocks a thread of [`Locator::new`] hashes at least (64 MiB of base at the densest sampling):
+/// bounds its threads by the base, whatever count was asked for.
+const LOCATE_PER_THREAD: usize = 1 << 10;
+
 fn block_hash(data: &[u8]) -> u64 {
     data.as_chunks::<8>().0.iter().fold(0x9e37_79b9_7f4a_7c15u64, |h, w| {
         (h ^ u64::from_le_bytes(*w)).wrapping_mul(0x2545_f491_4f6c_dd1d).rotate_left(29)
@@ -174,7 +178,7 @@ impl<'a> Locator<'a> {
         let step = (base.len() / LOCATE_SAMPLES).max(LOCATE_STEP);
         let count = base.len().saturating_sub(LOCATE_LEN) / step + 1;
         let size = (2 * count).next_power_of_two();
-        let chunk = count.div_ceil(threads.max(1)).max(1);
+        let chunk = count.div_ceil(crate::sync::threads_for(threads, count, LOCATE_PER_THREAD));
         let hashed = parallel(count.div_ceil(chunk), threads, |t| {
             (t * chunk..((t + 1) * chunk).min(count))
                 .filter_map(|k| {
@@ -958,11 +962,14 @@ fn encode_stream_from(
     std::thread::scope(|scope| -> io::Result<u64> {
         // Owned here, so that leaving (also early, on an error) lets the workers finish.
         let (jobs, results) = (jobs, results);
-        let workers = threads.max(1);
+        // A round codes at most `plan` segments, and the stream has `total.div_ceil(segment)`:
+        // more workers would wait for nothing. A thread the system cannot start is an error
+        // here, not a panic.
+        let workers = threads.min(plan).min(total.div_ceil(segment)).max(1);
         if crate::sync::THREADS {
             for _ in 0..workers {
                 let (job_queue, done) = (&job_queue, done.clone());
-                scope.spawn(move || work(job_queue, &done));
+                std::thread::Builder::new().spawn_scoped(scope, move || work(job_queue, &done))?;
             }
         }
         // Without threads this one codes the round's jobs, as the workers would, once it has

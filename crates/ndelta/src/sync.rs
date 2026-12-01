@@ -705,6 +705,14 @@ pub(crate) fn threads_available() -> usize {
     1
 }
 
+/// Threads worth starting for `work` units of which each should take `least` at least: at
+/// most `threads` (any count a caller asked for) and one per `least` units, at least one. For
+/// the sites that cut shares or size buffers by the thread count: there the work, not the
+/// count asked for, bounds the threads.
+pub(crate) fn threads_for(threads: usize, work: usize, least: usize) -> usize {
+    threads.min(work / least.max(1)).max(1)
+}
+
 /// Runs `work` for every index below `count` on up to `threads` threads, in any order; returns
 /// the results by index.
 pub(crate) fn parallel<T: Send>(count: usize, threads: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
@@ -956,5 +964,22 @@ mod tests {
                 first.join().expect("thread 1 ok");
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod threads_for_tests {
+    use super::threads_for;
+
+    /// Any count asked for is bounded by the work, never below one thread.
+    #[test]
+    fn work_bounds_the_threads() {
+        assert_eq!(threads_for(usize::MAX, 48, 1 << 10), 1);
+        assert_eq!(threads_for(usize::MAX, 1 << 24, 1 << 16), 256);
+        assert_eq!(threads_for(100_000, 1 << 23, 1 << 10), 8192);
+        assert_eq!(threads_for(8, 1 << 24, 1 << 16), 8);
+        assert_eq!(threads_for(0, 1 << 24, 1 << 16), 1);
+        assert_eq!(threads_for(usize::MAX, usize::MAX, 1), usize::MAX);
+        assert_eq!(threads_for(3, 0, 0), 1);
     }
 }

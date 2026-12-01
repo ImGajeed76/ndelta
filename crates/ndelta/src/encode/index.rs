@@ -76,6 +76,11 @@ const PARALLEL_INDEX_MIN: usize = 1 << 25;
 /// Positions an index takes in one round of [`Index::fill`] (8 bytes each while buffered).
 const FILL_ROUND: usize = 1 << 24;
 
+/// Positions a thread of a parallel [`Index::fill`] round hashes at least: hashing one takes a
+/// few nanoseconds, starting a thread and its share's buffers tens of microseconds. Bounds the
+/// threads of a round by its positions, whatever count was asked for (a full round: 256).
+const FILL_SHARE_MIN: usize = 1 << 16;
+
 /// The positions one thread of [`Index::fill`] hashed in a round, by the range of buckets they
 /// go to: (bucket within the range, value).
 type Sorted = Vec<Vec<Vec<(u32, u32)>>>;
@@ -710,6 +715,7 @@ impl<const LEN: usize, const TAG_MIN: usize> Index<LEN, TAG_MIN> {
     /// [`Index::fill_round`], with tags or without.
     fn fill_round_with<const TAGGED: bool>(&mut self, data: &[u8], runs: &[Run], threads: usize, buffers: &mut Sorted) {
         let total: usize = runs.iter().map(|r| r.2).sum();
+        let threads = crate::sync::threads_for(threads, total, FILL_SHARE_MIN);
         let parts = threads.next_power_of_two().min(1 << self.bits);
         let (ways, bits, floor, shift) = (self.ways, self.bits, self.floor, self.shift);
         let tag_mask = self.tag_mask;
