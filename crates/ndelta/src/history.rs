@@ -954,8 +954,8 @@ fn encode_window(window: &[&[u8]], new: &[u8], options: Options, pick: impl FnOn
 /// looks back at (by default every one, within 1 GiB beyond the latest: [`Options::history_window`],
 /// [`Options::history_bytes`]) and their fingerprints, so
 /// each step costs one delta, not a rebuild of the history. Its deltas are those
-/// [`crate::encode`] makes after the same history. `Chain` is `Send` (not `Sync`: keep one per
-/// thread or wrap it in a `Mutex` to share).
+/// [`crate::encode`] makes after the same history. `Chain` is `Send` and `Sync`: pushes and
+/// reads take `&mut self`, its accessors `&self`.
 ///
 /// ```
 /// let mut writer = ndelta::Chain::new(ndelta::Options::default());
@@ -965,7 +965,7 @@ fn encode_window(window: &[&[u8]], new: &[u8], options: Options, pick: impl FnOn
 ///     assert_eq!(reader.read(delta, ndelta::DecodeOptions::default()).unwrap(), v.as_bytes());
 /// }
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Chain {
     options: Options,
     versions: alloc::collections::VecDeque<Vec<u8>>,
@@ -974,6 +974,13 @@ pub struct Chain {
     prints: Option<Window>,
     /// What one read keeps for the next ([`crate::Decoder`]).
     spare: Spare,
+}
+
+/// Its options and how many versions it keeps: not their bytes.
+impl core::fmt::Debug for Chain {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Chain").field("options", &self.options).field("versions", &self.versions.len()).finish_non_exhaustive()
+    }
 }
 
 impl Chain {
@@ -985,7 +992,7 @@ impl Chain {
 
     /// The history `history` continued: its last versions are rebuilt once, the deltas among
     /// them decoded with `decode` (for histories from untrusted sources:
-    /// [`crate::DecodeOptions::max_output`]).
+    /// [`crate::DecodeOptions::max_output`] and [`crate::DecodeOptions::max_memory`]).
     ///
     /// # Panics
     ///
@@ -1042,8 +1049,8 @@ impl Chain {
     }
 
     /// The version `delta` (made after the versions so far) rebuilds, decoded with `options`
-    /// (for deltas from untrusted sources: [`crate::DecodeOptions::max_output`]); it becomes the
-    /// latest.
+    /// (for deltas from untrusted sources: [`crate::DecodeOptions::max_output`] and
+    /// [`crate::DecodeOptions::max_memory`]); it becomes the latest.
     ///
     /// # Errors
     ///

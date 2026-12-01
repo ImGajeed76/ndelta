@@ -126,7 +126,13 @@ mod spin {
         }
     }
 
-    pub(crate) struct Guard<'a, T>(&'a Spin<T>);
+    /// The lock, held. Not `Sync` by its marker (`Cell` is `Send`, not `Sync`) but where `T` is:
+    /// a shared `&Guard` hands out `&T` on any thread that holds it.
+    pub(crate) struct Guard<'a, T>(&'a Spin<T>, core::marker::PhantomData<core::cell::Cell<()>>);
+
+    // SAFETY: `&Guard` reaches the value only as `&T` (`Deref`), which may be shared across
+    // threads where `T: Sync`, as `std`'s `MutexGuard`.
+    unsafe impl<T: Sync> Sync for Guard<'_, T> {}
 
     impl<T> Spin<T> {
         pub(crate) const fn new(value: T) -> Self {
@@ -137,7 +143,7 @@ mod spin {
             while self.held.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
                 core::hint::spin_loop();
             }
-            Guard(self)
+            Guard(self, core::marker::PhantomData)
         }
     }
 
@@ -981,5 +987,30 @@ mod threads_for_tests {
         assert_eq!(threads_for(0, 1 << 24, 1 << 16), 1);
         assert_eq!(threads_for(usize::MAX, usize::MAX, 1), usize::MAX);
         assert_eq!(threads_for(3, 0, 0), 1);
+    }
+}
+
+#[cfg(all(test, not(feature = "std")))]
+mod guard_tests {
+    use super::spin::Guard;
+    use core::cell::Cell;
+    use core::marker::PhantomData;
+
+    /// `Probe::<T>::SYNC`: whether `T` is `Sync` (the inherent constant where it is, else the
+    /// trait's).
+    struct Probe<T>(PhantomData<T>);
+    trait NotSync {
+        const SYNC: bool = false;
+    }
+    impl<T> NotSync for Probe<T> {}
+    impl<T: Sync> Probe<T> {
+        const SYNC: bool = true;
+    }
+
+    /// A guard is shared across threads only where its value may be.
+    #[test]
+    fn guard_is_sync_only_for_sync_values() {
+        assert!(Probe::<Guard<'static, u32>>::SYNC);
+        assert!(!Probe::<Guard<'static, Cell<u32>>>::SYNC);
     }
 }

@@ -782,8 +782,11 @@ fn read_window(reader: &mut impl Read, limit: usize) -> io::Result<Vec<u8>> {
 /// Encodes the `new_len` bytes read from `new` as a delta against `base`, writing it to
 /// `out`, with bounded memory. Returns the delta's size. Inputs small enough to be worth
 /// comparing as a whole are encoded in memory, exactly as [`crate::encode_with`] would; larger
-/// ones window by window, without the archive and executable layers (level 0 writes segmented
-/// level-1 deltas without container expansion).
+/// ones window by window, without the whole-file archive and executable layers: a changed entry
+/// of a zip archive among them is still expanded and coded on its own (up to
+/// [`crate::Limits::archive_max_plain`]; from level 2, or level 1 with
+/// [`Options::containers`]). Level 0 writes segmented level-1 deltas without container
+/// expansion.
 ///
 /// # Errors
 ///
@@ -1482,8 +1485,8 @@ fn undo_in_order(
 /// delta made after a history needs [`crate::decode`] with the history), and [`crate::decode`]
 /// decodes every delta [`encode_stream`] writes.
 ///
-/// `options` sets the most output to accept (for deltas from untrusted sources:
-/// [`DecodeOptions::max_output`]) and the threads to use.
+/// `options` sets the most output and memory to accept (for deltas from untrusted sources:
+/// [`DecodeOptions::max_output`] and [`DecodeOptions::max_memory`]) and the threads to use.
 ///
 /// # Errors
 ///

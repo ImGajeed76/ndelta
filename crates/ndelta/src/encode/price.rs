@@ -894,6 +894,18 @@ pub(crate) fn capped_at(site: u8, cap: u16, pays: bool, time: u64, fastest: u64)
     pays && within
 }
 
+/// The [`Config::slowdown_cap`] a level has by default, by [`crate::Options`]' own level (level 4:
+/// 5 and 8, its `single` bit): what [`crate::Options::max_slowdown`] packs as not asked.
+pub(crate) const fn level_slowdown_cap(own_level: u8) -> u16 {
+    match own_level {
+        0..=3 => SLOWDOWN_CAP,
+        5 => SIZE_SLOWDOWN_CAP,
+        6 => SMALLEST_SLOWDOWN_CAP,
+        // 5 | 8: level 4.
+        _ => LEVEL4_SLOWDOWN_CAP,
+    }
+}
+
 /// Level 4's [`Config::slowdown_cap`]: the level between the default and the size-first ones
 /// may decode half again as slowly as the fastest candidate for a smaller delta.
 pub(super) const LEVEL4_SLOWDOWN_CAP: u16 = 150;

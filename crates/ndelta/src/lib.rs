@@ -364,8 +364,9 @@ pub(crate) fn sort_descending(v: &mut [usize]) {
     }
 }
 
-/// Decoder settings: the most output to accept and the threads to use. The default accepts any
-/// size and picks the threads by the work.
+/// Decoder settings: the most output and memory to accept and the threads to use. The default
+/// accepts any size and picks the threads by the work; for deltas from untrusted sources set
+/// [`DecodeOptions::max_output`] and [`DecodeOptions::max_memory`].
 ///
 /// ```
 /// let base = b"hello";
@@ -879,7 +880,8 @@ impl Options {
     /// smaller on repetitive data, and decode as fast.
     #[must_use]
     pub const fn search_depth(self, depth: u8) -> Self {
-        let depth = if depth == 0 { 1 } else if depth > 16 { 16 } else { depth };
+        // 1, the default, packed as the default is (0): options that do the same compare equal.
+        let depth = if depth <= 1 { 0 } else if depth > 16 { 16 } else { depth };
         Self { tuning: self.tuning & 0x00ff_ffff | (depth as u32) << 24, ..self }
     }
 
@@ -918,6 +920,11 @@ impl Options {
             Some(p) => p,
             None => 0,
         };
+        // The level's own cap packed as none asked (it does the same): options that do the same
+        // compare equal.
+        if cap == encode::level_slowdown_cap(self.own_level()) {
+            return Self { tuning: self.tuning & 0xff00_0000, ..self };
+        }
         Self { tuning: self.tuning & 0xff00_0000 | 1 << 23 | (self.own_level() as u32) << 16 | cap as u32, ..self }
     }
 
@@ -1330,7 +1337,9 @@ pub fn describe(base_len: usize, delta: &[u8]) -> Result<(Vec<String>, Vec<&'sta
 
 /// What a delta is made against: one earlier version (`&[u8]`, `Vec<u8>`, a byte string), or
 /// a history of them (`&[Version]`: oldest first, each given whole or as the delta that rebuilds
-/// it after those before it). Implemented for those types only.
+/// it after those before it). Implemented for `[u8]`, `Vec<u8>` and `[u8; N]`, for `[Version]`,
+/// `Vec<Version>` and `[Version; N]`, and for `&T`, `&mut T` and `Box<T>` of any of them; sealed:
+/// no others.
 pub trait Base: history::Sealed {
     /// What [`encode`] returns: the delta for one version; for a history a `Result`, as a delta
     /// in it may not decode.
@@ -1515,7 +1524,7 @@ pub fn encode_with<B: Base + ?Sized>(base: &B, new: &[u8], options: Options) -> 
 /// next, so a repacker, archiver or backup that encodes many small deltas does not allocate,
 /// map and clear that memory each time. Deltas are those of [`encode_with`].
 ///
-/// Keep one per thread (encodes take `&mut self`; `Encoder` is `Send`, not `Sync`); with
+/// Keep one per thread (encodes take `&mut self`; `Encoder` is `Send` and `Sync`); with
 /// [`Options::threads`] above 1 the work on other threads sets up its own memory, as plain
 /// encodes do. It holds on to the memory of the largest encodes it did until it is dropped.
 ///
@@ -1533,9 +1542,16 @@ pub fn encode_with<B: Base + ?Sized>(base: &B, new: &[u8], options: Options) -> 
 /// encoder.encode_into(&history, versions[2], options, &mut delta).unwrap();
 /// assert_eq!(ndelta::decode(&history, &delta).unwrap(), versions[2]);
 /// ```
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Encoder {
     kept: encode::Kept,
+}
+
+/// Its name only: not the tables it keeps.
+impl fmt::Debug for Encoder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Encoder").finish_non_exhaustive()
+    }
 }
 
 impl Encoder {
@@ -1586,7 +1602,8 @@ pub fn encode_with_mut(base: &mut [u8], new: &mut [u8], options: Options) -> Vec
 /// Every delta made against one version also decodes after a history ending with it.
 ///
 /// A few bytes of delta can describe gigabytes of output, as any compressed format can. For
-/// deltas from untrusted sources use [`decode_with`] with [`DecodeOptions::max_output`].
+/// deltas from untrusted sources use [`decode_with`] with [`DecodeOptions::max_output`] and
+/// [`DecodeOptions::max_memory`].
 ///
 /// # Errors
 ///
@@ -1596,8 +1613,9 @@ pub fn decode<B: Base + ?Sized>(base: &B, delta: &[u8]) -> Result<Vec<u8>, Error
     base.decode_after(delta, Lim::none(usize::MAX), history::Token(()))
 }
 
-/// Like [`decode`], with decoder settings: the most output to accept (for deltas from untrusted
-/// sources: [`DecodeOptions::max_output`]) and the threads to use.
+/// Like [`decode`], with decoder settings: the most output and memory to accept (for deltas from
+/// untrusted sources: [`DecodeOptions::max_output`] and [`DecodeOptions::max_memory`]) and the
+/// threads to use.
 ///
 /// # Errors
 ///
@@ -1612,7 +1630,7 @@ pub fn decode_with<B: Base + ?Sized>(base: &B, delta: &[u8], options: DecodeOpti
 /// stays with it for the next, so a store that reads many small deltas does not allocate, map
 /// and fill that memory each time. Results are those of [`decode_with`].
 ///
-/// Keep one per thread (decodes take `&mut self`; `Decoder` is `Send`, not `Sync`). It holds on
+/// Keep one per thread (decodes take `&mut self`; `Decoder` is `Send` and `Sync`). It holds on
 /// to the memory of the largest decodes it did until it is dropped.
 ///
 /// ```
@@ -1630,9 +1648,16 @@ pub fn decode_with<B: Base + ?Sized>(base: &B, delta: &[u8], options: DecodeOpti
 /// decoder.decode_into(&history, &deltas[1], ndelta::DecodeOptions::default(), &mut out).unwrap();
 /// assert_eq!(out, versions[2]);
 /// ```
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Decoder {
     spare: codec::Spare,
+}
+
+/// Its name only: not the tables and versions it keeps.
+impl fmt::Debug for Decoder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Decoder").finish_non_exhaustive()
+    }
 }
 
 impl Decoder {
@@ -2064,5 +2089,19 @@ mod tests {
         assert_eq!(out.as_ptr(), ptr_before);
         assert_eq!(out.capacity(), cap_before);
         assert_eq!(decode(b"hello world", &out).unwrap(), new);
+    }
+}
+
+#[cfg(test)]
+mod options_equality_tests {
+    use super::*;
+
+    /// The packed default caps are the levels' own.
+    #[test]
+    fn level_caps_are_the_configs() {
+        for level in 0..=Options::MAX_LEVEL {
+            let options = Options::level(level);
+            assert_eq!(encode::level_slowdown_cap(options.own_level()), options.config().slowdown_cap(), "level {level}");
+        }
     }
 }
