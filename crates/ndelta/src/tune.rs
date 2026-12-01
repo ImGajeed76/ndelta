@@ -1,7 +1,7 @@
 //! Research knobs read from `NDT_<NAME>` environment variables (in builds with
 //! `RUSTFLAGS="--cfg ndelta_knobs"`, not a Cargo feature). Not part of the format.
 
-/// The knob `NDT_<name>`, or `default` if it is not set (always without `knobs`).
+/// The knob `NDT_<name>`, or `default` if it is not set (always without `ndelta_knobs`).
 pub(crate) fn get(name: &str, default: usize) -> usize {
     #[cfg(ndelta_knobs)]
     {
@@ -26,7 +26,7 @@ pub(crate) fn get(name: &str, default: usize) -> usize {
     }
 }
 
-/// A decoded segment's copies and literal bytes for [`work`] (nothing without `knobs`), and
+/// A decoded segment's copies and literal bytes for [`work`] (nothing without `ndelta_knobs`), and
 /// its runs of literals: how many, and their bytes beyond each of `RUN_TAILS`.
 #[derive(Default)]
 pub(crate) struct Tally {
@@ -100,7 +100,7 @@ impl Tally {
     }
 }
 
-/// Decode work counted by layout (with `knobs`, when `NDT_DSTAT` is set): what the encoder's
+/// Decode work counted by layout (with `ndelta_knobs`, when `NDT_DSTAT` is set): what the encoder's
 /// decode-time estimate is fitted to. Not part of the format.
 #[cfg(ndelta_knobs)]
 pub(crate) mod work {

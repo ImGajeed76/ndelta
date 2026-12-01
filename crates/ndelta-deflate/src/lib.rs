@@ -25,7 +25,7 @@ extern crate alloc;
 #[cfg(any(ndelta_knobs, test))]
 extern crate std;
 
-/// Prints research output (`NDCHOOSE`) to standard error; nothing without `knobs`.
+/// Prints research output (`NDCHOOSE`) to standard error; nothing without `ndelta_knobs`.
 #[cfg(feature = "correct")]
 macro_rules! research_print {
     ($($arg:tt)*) => {
@@ -34,7 +34,7 @@ macro_rules! research_print {
     };
 }
 
-/// Whether the research switch `name` is set in the environment (never without `knobs`, where
+/// Whether the research switch `name` is set in the environment (never without `ndelta_knobs`, where
 /// it is a constant and the research code folds away).
 #[cfg(feature = "correct")]
 pub(crate) fn research_switch(name: &str) -> bool {

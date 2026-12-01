@@ -595,7 +595,7 @@ fn clearly_smaller(
 
 /// Research (`NDT_FORCE`, the codings [`Work::cost`] is fitted to): whether to take coding `n`
 /// (1 difference literals, 2 approximate copies, 3 the fast layout, 5 the separated layout; 4
-/// and 5 refuse the fast one), forced on or off, else `wins`. Always `wins` without `knobs`.
+/// and 5 refuse the fast one), forced on or off, else `wins`. Always `wins` without `ndelta_knobs`.
 pub(super) fn forced(n: usize, wins: bool) -> bool {
     match (crate::tune::get("FORCE", 0), n) {
         (f, n) if f == n => true,

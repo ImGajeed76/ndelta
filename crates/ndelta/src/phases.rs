@@ -5,7 +5,7 @@
 //! whose key it had seen before in this encode: work repeated on identical inputs. When the
 //! outermost phase ends, every path is printed to standard error as
 //! `NDTPHASE <path> <calls> <instructions> <repeated calls> <their instructions>`.
-//! Without `knobs`, or with `NDT_PHASES` unset, [`enter`] does nothing.
+//! Without `ndelta_knobs`, or with `NDT_PHASES` unset, [`enter`] does nothing.
 
 /// A phase, counted while it lives.
 pub(crate) struct Guard {

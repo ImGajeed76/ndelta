@@ -883,7 +883,7 @@ enum Level4 {
 /// not at all ([`Level4::Neither`]), as there level 4's delta needs a parse of its own (level 5
 /// prices binary literals for the mixed models) and it rarely won, by little (core round 41:
 /// executables' level 5 encodes in 0.74 of the time, fonts' in 0.83, the median size unchanged;
-/// of 172 tuning fonts at level 5, 6 larger, 3 by over 2%, one CJK font by 16.5%). With `knobs`, `NDT_L5L4` / `NDT_L6L4`
+/// of 172 tuning fonts at level 5, 6 larger, 3 by over 2%, one CJK font by 16.5%). With `ndelta_knobs`, `NDT_L5L4` / `NDT_L6L4`
 /// choose: 0 [`Level4::Body`], 1 [`Level4::Own`], 2 [`Level4::Both`], 3 (the rule above, the
 /// default), 4 (as 2 for text, as 0 for other data), 5 (as 1 for text, as 0 for other data: the
 /// rule before round 41), 6 [`Level4::Neither`].

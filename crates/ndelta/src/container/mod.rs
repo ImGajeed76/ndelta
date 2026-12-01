@@ -1412,7 +1412,7 @@ mod tests {
     }
 }
 
-/// Research (`knobs`): each rebuilt piece's model inputs as the encoder priced them (printed in
+/// Research (`ndelta_knobs`): each rebuilt piece's model inputs as the encoder priced them (printed in
 /// the manifest's order with `NDT_PIECEPRINT=1`), and each decoded piece's time.
 #[cfg(ndelta_knobs)]
 pub(crate) mod research {

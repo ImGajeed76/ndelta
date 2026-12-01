@@ -605,7 +605,7 @@ pub(super) fn self_share(new: &[u8], segment: usize) -> usize {
 /// 20–29% 0.35%, 30–39% 1.2%, 40–49% 5.4% (godot uk.po 0→4, 49%: 1,627,204 → 1,474,366).
 pub(super) const TEXT_SA_UNMATCHED: usize = 30;
 /// Per mille of sampled places of the new data that the base must miss for levels 4-6 to build
-/// the suffix array ([`Shared::with_missing_sa`]; `NDT_SAMISS` with `knobs`, 0: always). The
+/// the suffix array ([`Shared::with_missing_sa`]; `NDT_SAMISS` with `ndelta_knobs`, 0: always). The
 /// array costs time by the bytes between the common prefix and suffix, however little changed
 /// there, and finds more only where the hashed index leaves much unmatched: on 144 text pairs at
 /// level 4, where the parse visited under 0.5% of the new bytes the array saved nothing for 20

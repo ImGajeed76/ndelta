@@ -40,7 +40,7 @@ default = ["std", "cm", "containers", "corrections", "xz", "zstd", "base64", "jv
 std = ["ndelta-memmem/std", "ndelta-sha256/std", "ndelta-xz?/std", "ndelta-zstd?/std"]
 # Level 6's context-mixing literal coder (without it level 6 codes literals as level 5).
 cm = []
-# Deltas of the contents of gzip members and zip entries (`container.rs`).
+# Deltas of the contents of gzip members and zip entries (`src/container/`).
 containers = ["dep:ndelta-deflate"]
 # Deflate streams that zlib did not write, rebuilt from corrections to a prediction of their
 # tokens (without it only zlib's own streams are expanded; most are).

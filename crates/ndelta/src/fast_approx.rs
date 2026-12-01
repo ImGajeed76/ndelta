@@ -157,7 +157,7 @@ pub(crate) struct Model {
 /// delta's decoding at levels 1 and 2 (4.7 instructions a byte).
 #[inline(never)]
 fn hot_mask(hot: &[bool; 256], nibbles: &[[u8; 16]; 2], bytes: &[u8]) -> u64 {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2", feature = "std"))]
     if std::is_x86_feature_detected!("ssse3") {
         let (chunks, tail) = bytes.as_chunks::<16>();
         // SAFETY: SSSE3 was detected above.
@@ -172,7 +172,7 @@ fn hot_mask(hot: &[bool; 256], nibbles: &[[u8; 16]; 2], bytes: &[u8]) -> u64 {
 
 /// The hot-byte mask of `chunks` (at most four): a byte is hot where the bit of its high
 /// nibble (mod 8) is set in `nibbles[high / 8][low]`.
-#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2", feature = "std"))]
 #[target_feature(enable = "ssse3")]
 fn hot_mask_ssse3(nibbles: &[[u8; 16]; 2], chunks: &[[u8; 16]]) -> u64 {
     use core::arch::x86_64::{

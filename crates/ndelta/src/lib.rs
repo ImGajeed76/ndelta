@@ -97,9 +97,7 @@ pub fn research_decode_work() -> String {
 #[doc(hidden)]
 pub use encode::stats;
 #[cfg(feature = "std")]
-pub use stream::{
-    decode_stream, decode_stream_mut, encode_stream,
-};
+pub use stream::{decode_stream, decode_stream_mut, encode_stream};
 /// Not part of the public API: the command-line tool's decode of a delta file it mapped.
 #[cfg(feature = "std")]
 #[doc(hidden)]
