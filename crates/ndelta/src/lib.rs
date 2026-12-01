@@ -1221,8 +1221,10 @@ pub(crate) fn zeroed(len: usize) -> Result<Vec<u8>, Error> {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Info {
-    /// The bytes it rebuilds ([`decoded_len`]); `None` where telling needs the earlier versions
-    /// it reads, or a layer this build lacks (`features`).
+    /// The bytes it rebuilds ([`decoded_len`]). `None` in two cases, which the other fields tell
+    /// apart: the delta reads earlier versions (`versions_needed` above 1: the length of the one
+    /// it is made against is not known here), or else its length is read through a layer this
+    /// build leaves out (one of `features`).
     pub output_len: Option<usize>,
     /// The versions it reads: 1, the base alone; `n`, the `n` versions before the new one (a
     /// delta made after a history, [`Version`]).
@@ -1230,14 +1232,24 @@ pub struct Info {
     /// Whether it carries a check value of the new data ([`Options::check`]), which decoding
     /// verifies.
     pub checked: bool,
-    /// The Cargo features a decoder needs beyond the core for its outer layers, outermost first
-    /// (`"containers"`, `"fonts"`, `"words"`, ...; [`Error::MissingFeature`] names the same): the
-    /// data inside a layer is checked as far as its headers, not listed.
+    /// The Cargo features a decoder needs beyond the core, read from the headers: the same in
+    /// every build, outermost first, each once ([`Error::MissingFeature`] names the same). Listed:
+    /// what the layers on the way to the core delta need (filter 5 `"containers"` and `"jvm"`,
+    /// filter 10 `"jvm"`, the word layer `"words"`), what the last layer needs (`"fonts"`,
+    /// `"base64"`, `"zstd"`, or `"containers"` and what its header names: `"xz"`, `"zstd"`,
+    /// `"corrections"`), and `"cm"` where the core delta (whole, one of its segments, or the word
+    /// layer's) codes literals by context mixing; then the same of a segmented core delta's
+    /// archive entries (a streamed archive's changed entries). Not listed: what the deltas inside
+    /// a font, base64 or container layer and filter 14's rows need; their headers are checked as
+    /// the decoders check them, and a decoder lacking a feature one of them needs names it when
+    /// it meets it.
     pub features: Vec<&'static str>,
 }
 
 /// What `delta`, made against `base_len` bytes (the version just before the new one), needs
-/// and rebuilds, from its headers: no decoding, no memory beyond the report.
+/// and rebuilds, read from its headers in one walk: nothing is decoded. Besides the report it
+/// allocates only scratch lists of what the headers count (the inner deltas the layer grammar
+/// walks, a history layer's versions, filter 5's maps), in proportion to the delta's length.
 ///
 /// ```
 /// let base = b"version one\n".repeat(100);
@@ -1252,11 +1264,11 @@ pub struct Info {
 /// # Errors
 ///
 /// As [`decoded_len`], for a malformed header or a layer the format does not allow where it
-/// is; a delta that needs earlier versions, or a layer this build lacks, is described.
+/// is, also below a history layer: there the inner delta's headers are checked as far as they
+/// read without the earlier versions (a splice's fields and the lengths need them). A delta that
+/// needs earlier versions, or a layer this build lacks, is described.
 pub fn inspect(base_len: usize, delta: &[u8]) -> Result<Info, Error> {
-    let (_, features, versions_needed) = describe(base_len, delta)?;
-    let checked = check::split(delta)?.1.is_some();
-    Ok(Info { output_len: decoded_len(base_len, delta).ok(), versions_needed, checked, features })
+    walk(base_len, delta, None)
 }
 
 /// Not part of the public API (hidden): the command-line tool's `info`. What `delta` is made of,
@@ -1271,24 +1283,78 @@ pub fn inspect(base_len: usize, delta: &[u8]) -> Result<Info, Error> {
 /// As [`decoded_len`], for a malformed header.
 #[doc(hidden)]
 pub fn describe(base_len: usize, delta: &[u8]) -> Result<(Vec<String>, Vec<&'static str>, usize), Error> {
-    fn need(features: &mut Vec<&'static str>, f: &'static str) {
-        if !features.contains(&f) {
-            features.push(f);
-        }
-    }
-    let (mut layers, mut features, mut back) = (Vec::new(), Vec::<&'static str>::new(), 1);
+    let mut layers = Vec::new();
+    let info = walk(base_len, delta, Some(&mut layers))?;
+    Ok((layers, info.features, info.versions_needed))
+}
+
+/// [`inspect`], and [`describe`] where `names` takes the layers' names: one walk over the
+/// headers. A history layer's inner delta has its headers checked for [`inspect`] only:
+/// [`describe`] answers as it always did, which the frozen corpus stores (`headers=`).
+fn walk(base_len: usize, delta: &[u8], mut names: Option<&mut Vec<String>>) -> Result<Info, Error> {
     let (mut d, check) = check::split(delta)?;
-    if check.is_some() {
-        layers.push("check value".into());
+    if check.is_some()
+        && let Some(names) = names.as_deref_mut()
+    {
+        names.push("check value".into());
     }
     // What the decoders refuse of layers inside layers is refused, below a history layer too
-    // (without the base), and what decoded_len refuses of the headers, unless a history layer
-    // makes the base another (its versions are not known); a missing feature is listed instead.
+    // (without the base), and what decoded_len refuses of the headers. A layer this build lacks
+    // leaves the length unknown.
     layers::check_delta(d, true)?;
-    match inner_len(base_len, d) {
-        Err(Error::MissingFeature(f)) => need(&mut features, f),
-        Err(e) if !history::is_layer(d) => return Err(e),
-        _ => {}
+    let mut back = 1;
+    let output_len = if history::is_layer(d) {
+        // The outermost layer (the grammar refuses it inside another). Its base is another
+        // version, of a length not known here: the inner delta's headers are checked as far as
+        // they read without it.
+        let (refs, inner) = history::refs(d)?;
+        back = refs.iter().copied().max().unwrap_or(1);
+        if let Some(names) = names.as_deref_mut() {
+            let refs: Vec<String> = refs.iter().map(|r| alloc::format!("{r}")).collect();
+            names.push(alloc::format!("history (versions {} back)", refs.join(", ")));
+        } else if !inner.is_empty() {
+            match headers_len(None, inner) {
+                Ok(_) | Err(Error::MissingFeature(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        d = inner;
+        None
+    } else {
+        match inner_len(base_len, d) {
+            Ok(len) => Some(len),
+            Err(Error::MissingFeature(_)) => None,
+            Err(e) => return Err(e),
+        }
+    };
+    let mut features = Vec::new();
+    // A reference alone: the new data is that version itself.
+    if !d.is_empty() || back == 1 {
+        layer_chain(base_len, d, names, &mut features, true)?;
+    }
+    Ok(Info { output_len, versions_needed: back, checked: check.is_some(), features })
+}
+
+/// Adds `feature` to `features` unless it is there.
+fn need(features: &mut Vec<&'static str>, feature: &'static str) {
+    if !features.contains(&feature) {
+        features.push(feature);
+    }
+}
+
+/// The layers of `d` (no check value, no history layer) from the outermost to its core delta or
+/// a layer not looked into: their names into `names` where given, the features they need into
+/// `features` ([`Info::features`]); with `entries`, also those of a segmented core delta's
+/// archive entries (as far as their headers read: the grammar check passed them, and their
+/// decoder names a fault).
+fn layer_chain(base_len: usize, mut d: &[u8], mut names: Option<&mut Vec<String>>, features: &mut Vec<&'static str>, entries: bool) -> Result<(), Error> {
+    // A layer's name, made only where names are asked for.
+    macro_rules! name {
+        ($layer:expr) => {
+            if let Some(names) = names.as_deref_mut() {
+                names.push($layer);
+            }
+        };
     }
     loop {
         let &first = d.first().ok_or(Error::Truncated)?;
@@ -1300,82 +1366,145 @@ pub fn describe(base_len: usize, delta: &[u8]) -> Result<(Vec<String>, Vec<&'sta
             _ if container_layer(d) => Some(("compressed containers", "containers")),
             _ => None,
         };
-        if let Some((name, feature)) = outer {
-            // Not looked into (checked above as the decoders check what it wraps).
-            layers.push(name.into());
-            need(&mut features, feature);
-            break;
+        if let Some((layer, feature)) = outer {
+            // Not looked into (checked above as the decoders check what it wraps), but for the
+            // features a container's header names and the word layer's core delta.
+            name!(layer.into());
+            if feature == "containers" {
+                container_needs(features, d);
+            } else {
+                need(features, feature);
+            }
+            let words_inner = || read_varint(d.get(1..)?).ok().and_then(|(_, used)| d.get(1 + used..));
+            if first == words::WORDS_BYTE
+                && let Some(inner) = words_inner()
+            {
+                core_needs(inner, features, entries);
+            }
+            return Ok(());
         }
         if first == filter::FILTER_BYTE {
             let (choice, inner) = filter::split(&d[1..])?;
             let f = choice.filter;
-            let name = match f & 15 {
-                filter::ARM64 => "ARM64 code",
-                filter::DEX_OFFSETS => "DEX references",
-                filter::CONTAINER_REMAPS => "DEX and class files in containers",
-                filter::ELF_RELA => "ELF relocations",
-                filter::PE_TABLES => "PE tables",
-                filter::MACHO_SIGNATURE => "Mach-O code signature",
-                filter::ELF_TABLES => "ELF tables",
-                filter::MACHO_TABLES => "Mach-O unwind tables",
-                filter::PE_UNWIND => "PE tables and unwind data",
-                _ if f == callsite::CALL_SITES => "call sites",
-                _ => "executable tables",
-            };
-            let go = if f & filter::GO_FUNCS != 0 { " with Go's function table" } else { "" };
-            let arm = if f & filter::ARM64_CODE != 0 { " and ARM64 code" } else { "" };
-            layers.push(alloc::format!("filter: {name}{go}{arm}"));
+            if names.is_some() {
+                let table = match f & 15 {
+                    filter::ARM64 => "ARM64 code",
+                    filter::DEX_OFFSETS => "DEX references",
+                    filter::CONTAINER_REMAPS => "DEX and class files in containers",
+                    filter::ELF_RELA => "ELF relocations",
+                    filter::PE_TABLES => "PE tables",
+                    filter::MACHO_SIGNATURE => "Mach-O code signature",
+                    filter::ELF_TABLES => "ELF tables",
+                    filter::MACHO_TABLES => "Mach-O unwind tables",
+                    filter::PE_UNWIND => "PE tables and unwind data",
+                    _ if f == callsite::CALL_SITES => "call sites",
+                    _ => "executable tables",
+                };
+                let go = if f & filter::GO_FUNCS != 0 { " with Go's function table" } else { "" };
+                let arm = if f & filter::ARM64_CODE != 0 { " and ARM64 code" } else { "" };
+                name!(alloc::format!("filter: {table}{go}{arm}"));
+            }
             if f == filter::CONTAINER_REMAPS {
-                need(&mut features, "containers");
-                need(&mut features, "jvm");
-                break;
+                need(features, "containers");
+                need(features, "jvm");
+                if let Some(container) = after_remaps(inner).filter(|c| container_layer(c)) {
+                    container_needs(features, container);
+                }
+                return Ok(());
             }
             if f == filter::DEX_OFFSETS {
-                need(&mut features, "jvm");
+                need(features, "jvm");
             }
             d = filter_inner(f, inner)?;
             continue;
         }
-        if history::is_layer(d) {
-            let (refs, inner) = history::refs(d)?;
-            back = back.max(refs.iter().copied().max().unwrap_or(1));
-            let refs: Vec<String> = refs.iter().map(|r| alloc::format!("{r}")).collect();
-            layers.push(alloc::format!("history (versions {} back)", refs.join(", ")));
-            // A reference alone: the new data is that version itself.
-            if inner.is_empty() {
-                break;
-            }
-            d = inner;
-            continue;
-        }
         if matches!(first, raw::RAW_BYTE | raw::SEGMENTED_BYTE) {
-            layers.push(if first == raw::RAW_BYTE { "level 0".into() } else { "level 0, segmented".into() });
-            break;
+            name!(if first == raw::RAW_BYTE { "level 0".into() } else { "level 0, segmented".into() });
+            return Ok(());
         }
         let d = versioned(d)?;
         if first & 1 == 1 {
-            layers.push("splice".into());
-            break;
+            name!("splice".into());
+            return Ok(());
         }
         let (head, used) = read_varint(d)?;
         let (layout, _) = parse_header(head);
-        let name = match layout {
-            LAYOUT_INLINE => "inline",
-            LAYOUT_SEPARATED => "separated",
-            LAYOUT_FAST => "fast",
-            _ => "",
-        };
         if layout == LAYOUT_SEGMENTED {
             let (log, _) = read_varint(&d[used..])?;
             let segment = 1u64.checked_shl(u32::try_from(log).unwrap_or(64)).ok_or(Error::Corrupt)?;
-            let len = core_len(base_len, d).ok().and_then(|n| u64::try_from(n).ok()).unwrap_or(0);
-            layers.push(alloc::format!("segmented ({} segments of {} KiB)", len.div_ceil(segment), segment >> 10));
+            if names.is_some() {
+                let len = core_len(base_len, d).ok().and_then(|n| u64::try_from(n).ok()).unwrap_or(0);
+                name!(alloc::format!("segmented ({} segments of {} KiB)", len.div_ceil(segment), segment >> 10));
+            }
         } else {
-            layers.push(alloc::format!("{name} layout"));
+            let layout = match layout {
+                LAYOUT_INLINE => "inline",
+                LAYOUT_SEPARATED => "separated",
+                LAYOUT_FAST => "fast",
+                _ => "",
+            };
+            name!(alloc::format!("{layout} layout"));
         }
-        break;
+        core_needs(d, features, entries);
+        return Ok(());
     }
-    Ok((layers, features, back))
+}
+
+/// A container delta's own feature and those its scan's flags name ([`SCAN_NEEDS`]), xz also
+/// for an xz stream its manifest names without the flag ([`container_flags`]).
+fn container_needs(features: &mut Vec<&'static str>, container: &[u8]) {
+    need(features, "containers");
+    let flags = container_flags(container);
+    for (flag, feature) in SCAN_NEEDS {
+        if flags & flag != 0 {
+            need(features, feature);
+        }
+    }
+}
+
+/// The features the core delta `delta` needs: `cm` where it codes literals by context mixing
+/// ([`codec::declares_cm`]), a separated one by its header, a segmented one where one of its
+/// segments does; with `entries`, its archive entries' ([`layer_chain`], not their own entries).
+/// The segments are read as [`segment_parts`] reads them, to the end of the data: without the
+/// lengths, which a delta after a history has no base for here.
+fn core_needs(delta: &[u8], features: &mut Vec<&'static str>, entries: bool) {
+    let next = |pos: &mut usize| -> Option<u64> {
+        let (value, used) = read_varint(delta.get(*pos..)?).ok()?;
+        *pos += used;
+        Some(value)
+    };
+    let mut pos = 0;
+    if delta.first().is_none_or(|&b| b & 3 != 0b10) {
+        return;
+    }
+    let Some(head) = next(&mut pos) else { return };
+    match parse_header(head).0 {
+        LAYOUT_SEPARATED if codec::declares_cm(&delta[pos..]) => need(features, "cm"),
+        LAYOUT_SEGMENTED if next(&mut pos).is_some() => {
+            while pos < delta.len() {
+                let (Some(_cursor), Some(word)) = (next(&mut pos), next(&mut pos)) else { break };
+                let layout = if word & 3 == LAYOUT_SEGMENTED {
+                    let (Some(_units), Some(layout)) = (next(&mut pos), next(&mut pos)) else { break };
+                    layout
+                } else {
+                    word & 3
+                };
+                let Some(len) = usize::try_from(word >> 2).ok() else { break };
+                let Some(body) = delta.get(pos..pos.saturating_add(len)) else { break };
+                pos += len;
+                if layout == LAYOUT_SEPARATED && codec::declares_cm(body) {
+                    need(features, "cm");
+                } else if layout == LAYOUT_SEGMENTED
+                    && entries
+                    && let Ok((_, used)) = read_varint(body)
+                {
+                    // An archive entry: its base slice's length, then its delta.
+                    let _ = layer_chain(0, &body[used..], None, features, false);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// What a delta is made against: one earlier version (`&[u8]`, `Vec<u8>`, a byte string), or

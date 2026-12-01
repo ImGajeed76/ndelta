@@ -125,6 +125,11 @@ impl Scan {
     }
 }
 
+// The flags `inspect` reads in every build ([`crate::SCAN_NEEDS`]) are the scan's.
+const _: () = assert!(
+    crate::SCAN_NEEDS[0].0 == Scan::XZ && crate::SCAN_NEEDS[1].0 == Scan::ZSTD && crate::SCAN_NEEDS[2].0 == Scan::CORRECT | Scan::FOLLOW
+);
+
 /// Where the raw deflate data of a PDF stream at `i` starts: the keyword `stream`, an end of
 /// line, and a zlib header without a preset dictionary.
 fn pdf_zlib_start(data: &[u8], i: usize) -> Option<usize> {

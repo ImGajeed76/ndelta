@@ -11,6 +11,62 @@ pub(crate) fn container_layer(delta: &[u8]) -> bool {
     delta.first() == Some(&0x40)
 }
 
+/// The scan flags of a container delta (the varint after its first byte) that need a feature
+/// beyond `containers`, with its name, in the order [`inspect`] lists them: xz streams, zstd
+/// frames, deflate streams rebuilt from corrections (or following a base stream). Known in every
+/// build, as the layer byte is (the container's `Scan` reads the same bits).
+pub(crate) const SCAN_NEEDS: [(u64, &str); 3] = [(1, "xz"), (64, "zstd"), (16 | 32, "corrections")];
+
+/// The scan flags of the container delta `container` ([`SCAN_NEEDS`]), with xz's also where its
+/// manifest names an xz stream without it (kind 1 needs no flag: version 2's streams came
+/// without one), read in every build as the container's decoder reads its header (the flags,
+/// the length, a count, then per stream its gap, kind byte, plain and corrections lengths); 0
+/// where the flags do not read (the length's check, or the decoder, refuses that).
+pub(crate) fn container_flags(container: &[u8]) -> u64 {
+    let next = |pos: &mut usize| -> Option<u64> {
+        let (value, used) = read_varint(container.get(*pos..)?).ok()?;
+        *pos += used;
+        Some(value)
+    };
+    let mut pos = 1;
+    let Some(flags) = next(&mut pos) else { return 0 };
+    let xz_stream = || -> Option<bool> {
+        let mut pos = pos;
+        next(&mut pos)?;
+        for _ in 0..next(&mut pos)? {
+            next(&mut pos)?;
+            let kind = *container.get(pos)?;
+            pos += 1;
+            if kind == 1 {
+                return Some(true);
+            }
+            next(&mut pos)?;
+            next(&mut pos)?;
+        }
+        Some(false)
+    };
+    if xz_stream() == Some(true) { flags | 1 } else { flags }
+}
+
+/// The container delta after the maps of filter 5 (`inner`: after its filter number), read in
+/// every build as the container layer's decoder reads them (a count, then each map's stream
+/// index, kind byte and length before its bytes), for the features its scan names ([`inspect`]).
+pub(crate) fn after_remaps(inner: &[u8]) -> Option<&[u8]> {
+    let next = |pos: &mut usize| -> Option<u64> {
+        let (value, used) = read_varint(inner.get(*pos..)?).ok()?;
+        *pos += used;
+        Some(value)
+    };
+    let mut pos = 0;
+    for _ in 0..next(&mut pos)? {
+        next(&mut pos)?;
+        pos = pos.checked_add(1)?;
+        let len = usize::try_from(next(&mut pos)?).ok()?;
+        pos = pos.checked_add(len)?;
+    }
+    inner.get(pos..)
+}
+
 /// The data of a delta of a layer that transforms its inputs (fonts, base64), if it is one.
 /// A `0x90` layer's frame refused: too large as such, corrupt otherwise (a frame cut short
 /// is corrupt as well: the layer's frame is the rest of the delta).

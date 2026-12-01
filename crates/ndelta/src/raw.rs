@@ -261,7 +261,12 @@ fn read(data: &[u8], pos: &mut usize) -> Result<u64, Error> {
 
 /// The length of the data a level-0 delta rebuilds from a base of `base_len` bytes.
 pub(crate) fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
-    crate::len_after(base_len, read(delta, &mut 1)?)
+    crate::len_after(base_len, size_diff(delta)?)
+}
+
+/// The size difference a level-0 delta's header gives ([`crate::size_diff`]).
+pub(crate) fn size_diff(delta: &[u8]) -> Result<u64, Error> {
+    read(delta, &mut 1)
 }
 
 /// Where the operations `ops` end before the output does (reading the next one stopped at `pos`),

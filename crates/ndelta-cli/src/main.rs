@@ -410,8 +410,10 @@ fn decode(a: &Args, base_path: &Path, delta_path: &Path) -> Result<(), Failure> 
     decoded(a, &name, (base_len as u64, delta_len, written), from_stdin, start.elapsed().as_secs_f64())
 }
 
-/// What `info` knows about a delta's rebuilt size from `ndelta::decoded_len`: `None` when
-/// earlier versions or an optional part (Cargo feature) are needed instead of failing.
+/// What `info` knew about a delta's rebuilt size from `ndelta::decoded_len`: `None` when
+/// earlier versions or an optional part (Cargo feature) are needed instead of failing. `info`
+/// now reads both from `ndelta::inspect`'s report; kept for the unit test that pins the meaning.
+#[cfg(test)]
 fn info_rebuilds(result: Result<usize, ndelta::Error>) -> Result<(Option<usize>, bool), ndelta::Error> {
     match result {
         Ok(len) => Ok((Some(len), false)),
@@ -433,9 +435,11 @@ fn info(a: &Args, base_path: &Path, delta_path: &Path) -> Result<(), Failure> {
     let delta = if is_stdin(delta_path) { read_stdin("DELTA")? } else { fs::read(delta_path).map_err(|e| cannot_read("DELTA", delta_path, &e))? };
     let fail = |e: &ndelta::Error| Failure::Failed(decode_error(e, (Some(base_path), delta_path), None, (usize::MAX, None)));
     let info = ndelta::inspect(base_len, &delta).map_err(|e| fail(&e))?;
+    // The layers' names, in words; the rest is the report's. Its length is unknown where the delta
+    // reads earlier versions, or else where this build leaves out a part it needs.
     let (layers, ..) = ndelta::describe(base_len, &delta).map_err(|e| fail(&e))?;
-    let (rebuilds, missing_feature) = info_rebuilds(ndelta::decoded_len(base_len, &delta)).map_err(|e| fail(&e))?;
-    print_info(a.json, delta.len(), rebuilds, missing_feature, &layers, &info.features, info.versions_needed)
+    let missing_feature = info.output_len.is_none() && info.versions_needed == 1;
+    print_info(a.json, delta.len(), info.output_len, missing_feature, &layers, &info.features, info.versions_needed)
 }
 
 /// A layer as `ndelta::describe` names it, in plain words.

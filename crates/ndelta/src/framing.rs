@@ -300,13 +300,21 @@ pub(crate) fn splice(base: &[u8], new: &[u8], prefix: usize, suffix: usize) -> V
 }
 
 /// [`decoded_len`] of a delta without a check value: a layer's inner delta, which never has one.
-pub(crate) fn inner_len(base_len: usize, mut delta: &[u8]) -> Result<usize, Error> {
+pub(crate) fn inner_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
+    // With the base's length every layer gives the length it rebuilds.
+    headers_len(Some(base_len), delta).map(Option::unwrap_or_default)
+}
+
+/// [`inner_len`] where the base's length is known (`Some`), else (a history layer's inner delta,
+/// against another version: [`inspect`]) the headers checked as far as they read without it, and
+/// no length.
+pub(crate) fn headers_len(base_len: Option<usize>, mut delta: &[u8]) -> Result<Option<usize>, Error> {
     // A loop over the layers that wrap another delta (filters 8 and 14, the history layer), each
     // inner delta checked as its decoder checks it ([`layers::check_inner`]).
     loop {
         if delta.first() == Some(&font::FONT_BYTE) {
             #[cfg(feature = "fonts")]
-            return font::decoded_len(delta);
+            return font::decoded_len(delta).map(Some);
             #[cfg(not(feature = "fonts"))]
             return Err(Error::MissingFeature("fonts"));
         }
@@ -315,14 +323,14 @@ pub(crate) fn inner_len(base_len: usize, mut delta: &[u8]) -> Result<usize, Erro
             {
                 // Its inner delta is a core delta, as its decoder requires.
                 core_inner(words::inner(delta)?)?;
-                return words::decoded_len(base_len, delta);
+                return base_len.map(|base_len| words::decoded_len(base_len, delta)).transpose();
             }
             #[cfg(not(feature = "words"))]
             return Err(Error::MissingFeature("words"));
         }
         if delta.first() == Some(&BASE64_BYTE) {
             #[cfg(feature = "base64")]
-            return base64::decoded_len(delta);
+            return base64::decoded_len(delta).map(Some);
             #[cfg(not(feature = "base64"))]
             return Err(Error::MissingFeature("base64"));
         }
@@ -331,7 +339,8 @@ pub(crate) fn inner_len(base_len: usize, mut delta: &[u8]) -> Result<usize, Erro
             return ndelta_zstd::after_size(&delta[1..])
                 .map_err(zstd_error)
                 // Past the address space (32-bit targets): too large here.
-                .and_then(|len| usize::try_from(len).map_err(|_| Error::TooLarge));
+                .and_then(|len| usize::try_from(len).map_err(|_| Error::TooLarge))
+                .map(Some);
             #[cfg(not(feature = "zstd"))]
             return Err(Error::MissingFeature("zstd"));
         }
@@ -340,12 +349,12 @@ pub(crate) fn inner_len(base_len: usize, mut delta: &[u8]) -> Result<usize, Erro
             match choice.filter {
                 filter::CONTAINER_REMAPS => {
                     #[cfg(feature = "containers")]
-                    return container::decoded_len(container::split_remaps(inner)?.1);
+                    return container::decoded_len(container::split_remaps(inner)?.1).map(Some);
                     #[cfg(not(feature = "containers"))]
                     return Err(Error::MissingFeature("containers"));
                 }
                 filter::MACHO_SIGNATURE | callsite::CALL_SITES => delta = filter_inner(choice.filter, inner)?,
-                f => return core_len(base_len, versioned(filter_inner(f, inner)?)?),
+                f => return core_len_of(base_len, versioned(filter_inner(f, inner)?)?),
             }
             continue;
         }
@@ -358,17 +367,20 @@ pub(crate) fn inner_len(base_len: usize, mut delta: &[u8]) -> Result<usize, Erro
             continue;
         }
         if matches!(delta.first(), Some(&(raw::RAW_BYTE | raw::SEGMENTED_BYTE))) {
-            return raw::decoded_len(base_len, delta);
+            return match base_len {
+                Some(base_len) => raw::decoded_len(base_len, delta).map(Some),
+                None => raw::size_diff(delta).map(|_| None),
+            };
         }
         #[cfg(feature = "containers")]
         if container::is_layer(delta) {
-            return container::decoded_len(delta);
+            return container::decoded_len(delta).map(Some);
         }
         #[cfg(not(feature = "containers"))]
         if container_layer(delta) {
             return Err(Error::MissingFeature("containers"));
         }
-        return core_len(base_len, versioned(delta)?);
+        return core_len_of(base_len, versioned(delta)?);
     }
 }
 
@@ -397,6 +409,16 @@ pub(crate) fn core_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
     }
     let (head, _) = read_varint(delta)?;
     len_after(base_len, parse_header(head).1)
+}
+
+/// [`core_len`] where the base's length is known, else ([`headers_len`]) a coded delta's header
+/// read (a splice's fields are sized by the base's length: not read).
+fn core_len_of(base_len: Option<usize>, delta: &[u8]) -> Result<Option<usize>, Error> {
+    match base_len {
+        Some(base_len) => core_len(base_len, delta).map(Some),
+        None if delta.first().is_some_and(|&b| b & 1 == 1) => Ok(None),
+        None => read_varint(delta).map(|_| None),
+    }
 }
 
 /// The length of the data a delta rebuilds from `base_len` bytes, where it says its size
