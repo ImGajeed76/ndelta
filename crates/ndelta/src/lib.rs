@@ -914,15 +914,28 @@ impl Options {
     /// levels' bodies a level weighs against them keep their own caps, so passing the level's
     /// default changes nothing.
     #[must_use]
+    #[cfg(not(ndelta_knobs))]
     pub const fn max_slowdown(self, percent: Option<u16>) -> Self {
+        self.slowdown_cap(percent, true)
+    }
+
+    /// [`Options::max_slowdown`] in research builds (not `const`): where `NDT_SLOWCAP` changes the
+    /// levels' caps, a cap asked for is kept as asked, also the level's own, and overrides it.
+    #[must_use]
+    #[cfg(ndelta_knobs)]
+    pub fn max_slowdown(self, percent: Option<u16>) -> Self {
+        self.slowdown_cap(percent, tune::get("SLOWCAP", 0) == 0)
+    }
+
+    /// [`Options::max_slowdown`]; the level's own cap packed as none asked (it does the same, so
+    /// that options that do the same compare equal) where `default_unasked`.
+    const fn slowdown_cap(self, percent: Option<u16>, default_unasked: bool) -> Self {
         let cap = match percent {
             Some(p) if p < 100 => 100,
             Some(p) => p,
             None => 0,
         };
-        // The level's own cap packed as none asked (it does the same): options that do the same
-        // compare equal.
-        if cap == encode::level_slowdown_cap(self.own_level()) {
+        if default_unasked && cap == encode::level_slowdown_cap(self.own_level()) {
             return Self { tuning: self.tuning & 0xff00_0000, ..self };
         }
         Self { tuning: self.tuning & 0xff00_0000 | 1 << 23 | (self.own_level() as u32) << 16 | cap as u32, ..self }

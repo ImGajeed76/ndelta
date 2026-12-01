@@ -143,7 +143,10 @@ fn with_pool<R>(f: impl FnOnce(&mut Pool) -> R) -> Option<R> {
 /// Runs `encode` with what `kept` holds lent to this thread: the codings and parses on it take
 /// their models and work vectors from it and give them back, and index tables come from and go
 /// to its spare tables instead of the thread's. Encodes on other threads (`Options::threads`)
-/// set up their own, as without it.
+/// set up their own, as without it. Without `std` the program has one slot for it (no thread
+/// knows its own): an encode that finds it taken (another `Encoder`'s, on another thread) runs
+/// without lending, and `kept` stays as it is (lending it too took the other's place: one lost
+/// its memory, or the two exchanged it).
 pub(crate) fn lending<R>(kept: &mut Kept, encode: impl FnOnce() -> R) -> R {
     /// Takes everything back into `kept` also if `encode` panics.
     struct Back<'k>(&'k mut Kept);
@@ -155,6 +158,19 @@ pub(crate) fn lending<R>(kept: &mut Kept, encode: impl FnOnce() -> R) -> R {
             with_spare(|spare| core::mem::swap(spare, &mut self.0.slots));
         }
     }
+    #[cfg(not(feature = "std"))]
+    let taken = with_lent(|lent| {
+        if lent.is_some() {
+            return true;
+        }
+        *lent = Some(core::mem::take(&mut kept.pool));
+        false
+    });
+    #[cfg(not(feature = "std"))]
+    if taken {
+        return encode();
+    }
+    #[cfg(feature = "std")]
     with_lent(|lent| *lent = Some(core::mem::take(&mut kept.pool)));
     with_spare(|spare| core::mem::swap(spare, &mut kept.slots));
     #[cfg(feature = "std")]
@@ -275,4 +291,35 @@ pub(crate) fn give_vec<T: Pooled>(mut v: Vec<T>) {
         Some(if kept[k].capacity() < v.capacity() { core::mem::replace(&mut kept[k], v) } else { v })
     });
     drop(left);
+}
+
+#[cfg(all(test, not(feature = "std")))]
+mod lent_slot_tests {
+    extern crate std;
+    use super::*;
+
+    /// Two `Encoder`s' encodes overlapping on two threads without `std` (one program-wide slot):
+    /// each keeps its own memory (council round 2: Neon #11). Before, the second took the slot
+    /// from the first, which lost its pool.
+    #[test]
+    fn overlapping_encoders_keep_their_own_memory() {
+        let mut first = Kept::default();
+        first.pool.bytes.push(Vec::with_capacity(1000));
+        let mut second = Kept::default();
+        second.pool.bytes.push(Vec::with_capacity(2000));
+        let both = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                lending(&mut first, || {
+                    both.wait();
+                    both.wait();
+                });
+            });
+            both.wait();
+            lending(&mut second, || {});
+            both.wait();
+        });
+        let capacities = |kept: &Kept| kept.pool.bytes.iter().map(Vec::capacity).collect::<Vec<_>>();
+        assert_eq!((capacities(&first), capacities(&second)), (vec![1000], vec![2000]));
+    }
 }

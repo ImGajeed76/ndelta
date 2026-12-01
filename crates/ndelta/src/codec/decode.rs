@@ -121,7 +121,7 @@ impl<'a> Buf<'a> {
     /// Has the system back the next `n` bytes of room with memory now ([`crate::prepare_output`]).
     pub(crate) fn prepare(&mut self, n: usize) {
         let room = self.room.len();
-        crate::prepare_output(&mut self.room[self.len.min(room)..(self.len + n).min(room)]);
+        crate::prepare_output(&mut self.room[self.len.min(room)..self.len.saturating_add(n).min(room)]);
     }
 
     /// Whether the room starts at `at`.
@@ -1301,4 +1301,21 @@ fn decode_separated_ops(
     }
     let _ = tally;
     if dec.ended() { Ok(()) } else { Err(Error::Corrupt) }
+}
+
+#[cfg(test)]
+mod prepare_tests {
+    use super::*;
+
+    /// `Buf::prepare` takes any count, also past the room from bytes already written (council
+    /// round 2: Neon #12).
+    #[test]
+    fn prepare_takes_any_count() {
+        let mut room = [MaybeUninit::new(0u8); 64];
+        let mut buf = Buf::new(&mut room);
+        buf.zeroed(10);
+        buf.prepare(usize::MAX);
+        buf.prepare(0);
+        assert_eq!(buf.written(), Ok(10));
+    }
 }

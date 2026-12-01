@@ -64,6 +64,9 @@ pub(crate) const fn window(options: Options) -> usize {
 /// of huge files are rebuilt and held only within it.
 pub(crate) const DEFAULT_HISTORY_BYTES: usize = 1 << 30;
 
+/// The memory a kept version's buffer may have beyond its bytes ([`Chain::read_ref`]).
+const PAGE: usize = 4096;
+
 /// The default of [`Options::history_refs`]: versions a delta names at most beyond the one before
 /// (each costs a little in every copy's distance from the others).
 pub(crate) const DEFAULT_HISTORY_REFS: usize = 7;
@@ -1080,7 +1083,14 @@ impl Chain {
         options.run(|lim| decode_into(&history, delta, lim, &mut out, &mut self.spare))?;
         drop(history);
         self.prints = None;
-        self.remember(out.buf);
+        // Kept in memory of its own size: the decoder's room can be larger (2 MiB more for large
+        // outputs, for huge pages), which `history_bytes` would not count. Less than a page of
+        // room left over is kept.
+        let mut version = out.buf;
+        if version.capacity() - version.len() > PAGE {
+            version.shrink_to_fit();
+        }
+        self.remember(version);
         Ok(self.versions.back().map_or(&[], Vec::as_slice))
     }
 
