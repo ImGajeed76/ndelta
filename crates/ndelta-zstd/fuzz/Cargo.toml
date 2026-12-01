@@ -7,6 +7,9 @@ edition = "2024"
 [package.metadata]
 cargo-fuzz = true
 
+# The encode target calls `ndelta_zstd::compress_stream_params`, a research entry: build it with
+# RUSTFLAGS="--cfg ndelta_research" (cargo-fuzz appends RUSTFLAGS).
+
 [dependencies]
 libfuzzer-sys = "0.4"
 ndelta-zstd = { path = ".." }

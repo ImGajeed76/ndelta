@@ -1,6 +1,12 @@
 //! Compares two frames block by block: the first block whose offsets or bytes differ, with
 //! the decoded offset where it starts.
 #![allow(clippy::print_stdout, clippy::unwrap_used)]
+#[cfg(not(ndelta_research))]
+fn main() {
+    eprintln!("zblocks needs a research build: RUSTFLAGS=\"--cfg ndelta_knobs --cfg ndelta_research\"");
+}
+
+#[cfg(ndelta_research)]
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let (x, y) = (std::fs::read(&a[0]).unwrap(), std::fs::read(&a[1]).unwrap());

@@ -29,7 +29,9 @@ mod xxhash;
 
 use alloc::vec::Vec;
 
-pub use enc::{Libzstd, compress_after, compress_stream, compress_stream_params, compress_stream_threads, stream_memory, stream_starts_as};
+pub use enc::{Libzstd, compress_after, compress_stream, compress_stream_threads, stream_memory, stream_starts_as};
+#[cfg(any(test, ndelta_research))]
+pub use enc::compress_stream_params;
 pub use xxhash::xxh64;
 
 /// Why data could not be decoded.
@@ -267,7 +269,8 @@ fn decode_frame_from(data: &[u8], limit: usize, out: &mut Vec<u8>, refs: usize, 
 }
 
 /// Where each block of the frame at the start of `data` starts, compressed and decoded (for
-/// research tools).
+/// research tools: `--cfg ndelta_research`).
+#[cfg(any(test, ndelta_research))]
 #[doc(hidden)]
 #[must_use]
 pub fn block_starts(data: &[u8]) -> Vec<(usize, usize)> {
@@ -275,7 +278,8 @@ pub fn block_starts(data: &[u8]) -> Vec<(usize, usize)> {
 }
 
 /// The sequences (literal length, match length, offset) of block `k` of the frame at the
-/// start of `data` (for research tools).
+/// start of `data` (for research tools: `--cfg ndelta_research`).
+#[cfg(any(test, ndelta_research))]
 #[doc(hidden)]
 #[must_use]
 pub fn block_sequences(data: &[u8], k: usize) -> Sequences {
@@ -283,14 +287,17 @@ pub fn block_sequences(data: &[u8], k: usize) -> Sequences {
 }
 
 /// A block's sequences: literal length, match length, offset.
+#[cfg(any(test, ndelta_research))]
 type Sequences = Vec<(u32, u32, usize)>;
 
+#[cfg(any(test, ndelta_research))]
 fn block_walk(data: &[u8], wanted: usize) -> (Vec<(usize, usize)>, Sequences) {
     let mut seqs = Vec::new();
     let out = block_walk_inner(data, wanted, &mut seqs);
     (out, seqs)
 }
 
+#[cfg(any(test, ndelta_research))]
 fn block_walk_inner(data: &[u8], wanted: usize, seqs: &mut Sequences) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let Ok(FrameHeader { mut at, .. }) = frame_header(data) else { return out };

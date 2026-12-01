@@ -910,7 +910,8 @@ const fn packed_len(v: u32) -> usize {
 }
 
 impl<'a> Base<'a> {
-    /// The base stream inflated with its tokens (none if it is too large to follow).
+    /// The base stream inflated with its tokens (none if it is too large to follow, or a block's
+    /// token range is not within its tokens).
     #[must_use]
     pub fn new(stream: &'a Stream) -> Option<Self> {
         let mut packed = Vec::with_capacity(stream.tokens.len() + stream.blocks.len());
@@ -918,7 +919,7 @@ impl<'a> Base<'a> {
             if let Coding::Stored { len, .. } = b.coding {
                 packed.push(STORED | u32::from(len));
             } else {
-                packed.extend(stream.tokens[b.tokens.clone()].iter().map(|&t| pack(t)));
+                packed.extend(stream.tokens.get(b.tokens.clone())?.iter().map(|&t| pack(t)));
             }
         }
         Self::from_packed(&stream.plain, packed)
@@ -1074,7 +1075,8 @@ const fn as_guess(t: Token) -> Option<(usize, usize)> {
     }
 }
 
-/// The make-up of the corrections of `stream` (research).
+/// The make-up of the corrections of `stream` (research builds: `--cfg ndelta_research`).
+#[cfg(ndelta_research)]
 #[must_use]
 pub fn stats(stream: &Stream) -> Stats {
     let best = Params { miniz_trees: miniz_trees(stream), ..choose(stream, &|_| true, FULL_TRY_MAX)[0] };
@@ -1182,11 +1184,12 @@ fn decode_count(d: &mut Decoder<'_>, m: &mut Model) -> usize {
 /// Codes the tokens of `stream` (inflated with its tokens) against the predictor: the
 /// smaller of the two ways to say which guesses are wrong (runs, or a flag per token in the
 /// context of the guess), and which it is (flags).
+#[cfg(ndelta_research)]
 fn encode_inner(stream: &Stream, p: Params, st: &mut Stats) -> (bool, Vec<u8>) {
     encode_capped(stream, p, usize::MAX, None, st).map(|e| (e.1, e.2)).unwrap_or_default()
 }
 
-/// As [`encode_inner`], with the count of wrong guesses, unless there are more than `cap`;
+/// As `encode_inner`, with the count of wrong guesses, unless there are more than `cap`;
 /// guessing from `base` where it can.
 fn encode_capped(stream: &Stream, p: Params, cap: usize, base: Option<(&Base<'_>, u8)>, st: &mut Stats) -> Option<(usize, bool, Vec<u8>)> {
     let mut why = Vec::new();

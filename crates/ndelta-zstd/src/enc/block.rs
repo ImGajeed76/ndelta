@@ -9,6 +9,9 @@ use super::{Bits, histogram};
 use crate::fse::{LL_DEFAULT, ML_DEFAULT, OF_DEFAULT};
 
 /// libzstd's strategies, in its numbering.
+// All of them, though the levels reproduced make only DFast, Lazy and BtOpt to BtUltra2: comparisons
+// (`>= BtOpt`) follow libzstd's order, and the tests name the others.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Strategy {
     Fast = 1,

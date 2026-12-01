@@ -5,8 +5,10 @@
 //! rest is spread (runs of sequences the base does not have).
 #![allow(clippy::print_stdout, clippy::unwrap_used, clippy::cast_precision_loss)]
 
+#[cfg(ndelta_research)]
 use std::collections::HashSet;
 
+#[cfg(ndelta_research)]
 fn hash(parts: &[&[u8]], nums: [u64; 3]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for n in nums {
@@ -22,6 +24,7 @@ fn hash(parts: &[&[u8]], nums: [u64; 3]) -> u64 {
 }
 
 /// Every sequence of a frame with its key, and the decoded content.
+#[cfg(ndelta_research)]
 fn keys(frame: &[u8]) -> (Vec<(u64, usize)>, Vec<u8>) {
     let content = ndelta_zstd::decode(frame, 1 << 31).unwrap();
     let starts = ndelta_zstd::block_starts(frame);
@@ -41,6 +44,12 @@ fn keys(frame: &[u8]) -> (Vec<(u64, usize)>, Vec<u8>) {
     (out, content)
 }
 
+#[cfg(not(ndelta_research))]
+fn main() {
+    eprintln!("zseqreuse needs a research build: RUSTFLAGS=\"--cfg ndelta_knobs --cfg ndelta_research\"");
+}
+
+#[cfg(ndelta_research)]
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let (base, new) = (std::fs::read(&a[0]).unwrap(), std::fs::read(&a[1]).unwrap());

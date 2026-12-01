@@ -45,8 +45,20 @@ impl Strategy {
 /// Whose deflate a stream is: zlib's, or that of GNU gzip (the `gzip` tool, levels 1–9),
 /// which zlib's came from: a 15-bit hash with memory level 9's blocks of up to 32,767 symbols,
 /// which also end early where gzip guesses that pays (every 4096 symbols, `trees::gzip_stop`),
-/// and with `--rsyncable` also after the symbol that holds a sync point (`Rsync`).
+/// and with `--rsyncable` also after the symbol that holds a sync point (`Rsync`). Others may be
+/// added, so a match on it needs a `_` arm:
+///
+/// ```compile_fail,E0004
+/// use ndelta_deflate::zlib::Tool;
+/// fn gzip(t: Tool) -> bool {
+///     match t {
+///         Tool::Gzip | Tool::GzipRsyncable | Tool::GzipRsyncable8K => true,
+///         Tool::Zlib | Tool::Chromium | Tool::ChromiumCrc => false,
+///     }
+/// }
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Tool {
     /// zlib 1.3.1.
     Zlib,
@@ -94,8 +106,13 @@ impl Settings {
     /// The settings packed in two bytes (level and strategy, memory level and window bits;
     /// GNU gzip's as memory level 10, with `--rsyncable` 11, the earlier `--rsyncable` 12,
     /// Chromium's 13, its earlier one 14).
+    ///
+    /// # Panics
+    /// If the settings are out of range (as [`deflate`] does): [`Settings::from_bytes`] gives
+    /// back only valid ones.
     #[must_use]
     pub fn to_bytes(self) -> [u8; 2] {
+        assert!(self.valid(), "settings out of range");
         let strategy = Strategy::ALL.iter().position(|&s| s == self.strategy).unwrap_or(0);
         let mem = match self.tool {
             Tool::Zlib => self.mem_level - 1,
@@ -431,6 +448,9 @@ pub struct Recipe {
 impl Recipe {
     /// The settings' two bytes, then for pieces a flags byte (bit 0: dictionary) and the
     /// piece size as a varint.
+    ///
+    /// # Panics
+    /// If the settings are out of range ([`Settings::to_bytes`]).
     #[must_use]
     pub fn to_bytes(self) -> Vec<u8> {
         let mut out = self.settings.to_bytes().to_vec();

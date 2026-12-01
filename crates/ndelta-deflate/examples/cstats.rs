@@ -2,9 +2,16 @@
 //! are made of, and their size.
 #![allow(clippy::unwrap_used, missing_docs, clippy::print_stdout)]
 
+#[cfg(ndelta_research)]
 #[path = "shared/streams.rs"]
 mod streams;
 
+#[cfg(not(ndelta_research))]
+fn main() {
+    eprintln!("cstats needs a research build: RUSTFLAGS=\"--cfg ndelta_knobs --cfg ndelta_research\"");
+}
+
+#[cfg(ndelta_research)]
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let data = std::fs::read(&a[0]).unwrap();

@@ -4,8 +4,6 @@
 // The arithmetic follows libzstd's mixed signed and unsigned integers, whose wrapping and
 // truncation the frames depend on.
 #![allow(clippy::cast_sign_loss, clippy::cast_possible_wrap, clippy::needless_range_loop)]
-// Reached from the public interface once frames are written whole (next step).
-#![allow(dead_code)]
 
 pub(crate) mod block;
 pub(crate) mod dfast;
@@ -188,8 +186,19 @@ fn compress_job(src: &[u8], (prefix, begin, end, last): (usize, usize, usize, bo
     }
 }
 
-/// Which libzstd's choices to reproduce: they differ between releases.
+/// Which libzstd's choices to reproduce: they differ between releases (later ones may be added,
+/// so a match on it needs a `_` arm):
+///
+/// ```compile_fail,E0004
+/// fn name(v: ndelta_zstd::Libzstd) -> &'static str {
+///     match v {
+///         ndelta_zstd::Libzstd::V1_5_6 => "1.5.6",
+///         ndelta_zstd::Libzstd::V1_5_7 => "1.5.7",
+///     }
+/// }
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Libzstd {
     /// 1.5.6 (March 2024): as 1.5.7 for the levels here, without the pre-splitter.
     V1_5_6,
@@ -216,7 +225,9 @@ pub fn compress_stream(src: &[u8], level: i32, version: Libzstd) -> Option<Vec<u
 
 /// [`compress_stream`] with libzstd's parameters given (window, chain, hash and search logs,
 /// minimum match, target length, strategy 2 or 7 to 9) as `zstd --zstd=...` sets them: for
-/// differential fuzzing with small tables.
+/// differential fuzzing with small tables (research builds: `--cfg ndelta_research`; and this
+/// crate's tests).
+#[cfg(any(test, ndelta_research))]
 #[doc(hidden)]
 #[must_use]
 pub fn compress_stream_params(src: &[u8], p: [u32; 7], version: Libzstd) -> Option<Vec<u8>> {

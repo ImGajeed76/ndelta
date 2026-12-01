@@ -64,8 +64,13 @@ impl Rec {
 /// start, or a group of its blocks' codings or bytes; or a piece of [`follow_tokens`]'.
 ///
 /// [`follow_tokens`]: super::follow_tokens
-#[allow(missing_debug_implementations)]
 pub struct Piece<'a>(Work<'a>);
+
+impl core::fmt::Debug for Piece<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Piece").finish_non_exhaustive()
+    }
+}
 
 enum Work<'a> {
     Parse { d: alloc::boxed::Box<Deflater<'a>>, ended: bool },
@@ -359,12 +364,17 @@ impl Iterator for Plan<'_> {
     }
 }
 
-/// The stream zlib's lazy matching writes for `tokens` of `plain` (see `write`; `serial`: in
-/// one pass): for research tools.
+/// Not part of the public API: for research tools and this crate's tests. The stream zlib's
+/// lazy matching writes for `tokens` of `plain` (see `write`; `serial`: in one pass).
+///
+/// # Panics
+/// If the settings are out of range; may panic if the tokens do not make `plain`.
+#[doc(hidden)]
 pub fn write_tokens<'a, M>(plain: &[u8], s: Settings, tokens: &[Token], serial: bool, map: M) -> Vec<u8>
 where
     M: Fn(usize, &(dyn Fn(usize) -> Piece<'a> + Sync)) -> Vec<Piece<'a>>,
 {
+    assert!(s.valid(), "settings out of range");
     write(plain, s, tokens, (serial, usize::MAX), &map)
 }
 

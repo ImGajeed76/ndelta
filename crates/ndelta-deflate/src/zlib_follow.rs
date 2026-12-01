@@ -54,7 +54,6 @@ const PROBE_STEP: usize = 8;
 /// A base stream to follow ([`follow_tokens`]): its plain text and packed tokens
 /// (`inflate::inflate_packed`), where each token starts, and the tokens that come right after
 /// a copy found by the bytes around their start.
-#[allow(missing_debug_implementations)]
 pub struct Following<'b> {
     plain: &'b [u8],
     tokens: Vec<u32>,
@@ -67,6 +66,12 @@ pub struct Following<'b> {
     bits: u32,
     index_bits: u32,
     index: u32,
+}
+
+impl core::fmt::Debug for Following<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Following").finish_non_exhaustive()
+    }
 }
 
 /// The plain bytes of a packed token or stored block.
