@@ -1,5 +1,5 @@
 //! Suffix arrays by induced sorting (SA-IS: Nong, Zhang and Chan, "Two Efficient Algorithms
-//! for Linear Time Suffix Array Construction", 2011), in safe Rust.
+//! for Linear Time Suffix Array Construction", 2011), in safe Rust but for a prefetch hint on x86-64.
 //!
 //! Suffixes are classified as S (smaller than the next suffix) or L (larger); the leftmost S
 //! suffixes of each run (LMS) are sorted first, by sorting the substrings between them and,
@@ -223,17 +223,17 @@ const PREFETCH_FROM: usize = 1 << 17;
 /// Asks the processor to fetch `s[i]` into the cache (nothing if `i` is out of bounds).
 #[inline(always)]
 fn prefetch<T>(s: &[T], i: usize) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse"))]
     if let Some(x) = s.get(i) {
         use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
         #[allow(unsafe_code)]
-        // SAFETY: SSE is part of every x86-64 processor; a prefetch reads nothing back and
-        // changes no memory.
+        // SAFETY: built only where the target enables SSE (every x86-64 OS target); a prefetch
+        // reads nothing back and changes no memory.
         unsafe {
             _mm_prefetch::<_MM_HINT_T0>(core::ptr::from_ref(x).cast());
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse")))]
     let _ = (s, i);
 }
 

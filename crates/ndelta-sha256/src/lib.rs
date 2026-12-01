@@ -54,7 +54,7 @@ fn digest(data: &[u8], compress: fn(&mut [u32; 8], &[[u8; 64]])) -> [u8; 32] {
 
 /// Compresses `blocks` into `h` with the processor's SHA instructions if it has them.
 fn compress(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if has_sha_ni() {
         #[allow(unsafe_code)]
         // SAFETY: the processor has SHA-NI, SSSE3 and SSE4.1 (detected above).
@@ -63,7 +63,7 @@ fn compress(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
         }
         return;
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     if has_sha2() {
         #[allow(unsafe_code)]
         // SAFETY: the processor has the SHA2 instructions (detected above).
@@ -78,7 +78,7 @@ fn compress(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
 /// Whether CPUID leaf 0/1/7 reports SHA-NI, SSSE3 and SSE4.1 (checking `max_leaf >= 7` before
 /// touching leaf 7, since older x86 CPUs return the highest supported leaf's data for unsupported
 /// leaves).
-#[cfg(any(all(target_arch = "x86_64", not(miri)), test))]
+#[cfg(any(all(target_arch = "x86_64", target_feature = "sse2", not(miri)), test))]
 fn sha_ni_from_cpuid(
     max_leaf: u32,
     basic_ecx: impl FnOnce() -> u32,
@@ -93,7 +93,7 @@ fn sha_ni_from_cpuid(
 
 /// Whether the processor has SHA-NI, SSSE3 and SSE4.1 (`cpuid` leaf 0 max leaf >= 7, leaf 1 ECX
 /// bits 9 and 19, leaf 7 EBX bit 29), detected once.
-#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
 fn has_sha_ni() -> bool {
     use core::sync::atomic::{AtomicU8, Ordering};
     // 0: not yet known, 1: no, 2: yes.
@@ -116,14 +116,14 @@ fn has_sha_ni() -> bool {
 /// Under Miri, which cannot run `cpuid` (inline assembly): whether the build enables the three
 /// features (`-C target-feature=+sha,+ssse3,+sse4.1`), so that the instructions' version is checked
 /// there too, and the plain one without them.
-#[cfg(all(target_arch = "x86_64", miri))]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2", miri))]
 fn has_sha_ni() -> bool {
     cfg!(all(target_feature = "sha", target_feature = "ssse3", target_feature = "sse4.1"))
 }
 
 /// Whether the processor has the SHA2 instructions: every target that has them by default
 /// (Apple's), else detected by `std`.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 fn has_sha2() -> bool {
     #[cfg(target_feature = "sha2")]
     return true;
@@ -170,7 +170,7 @@ fn portable(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
 }
 
 /// SHA-NI: two rounds an instruction on the state as (A, B, E, F) and (C, D, G, H).
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod x86 {
     use core::arch::x86_64::{
         __m128i, _mm_add_epi32, _mm_alignr_epi8, _mm_extract_epi32, _mm_set_epi32, _mm_sha256msg1_epu32,
@@ -222,7 +222,7 @@ mod x86 {
 }
 
 /// `AArch64` SHA2: four rounds an instruction pair on the state as (A, B, C, D) and (E, F, G, H).
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod arm {
     use core::arch::aarch64::{
         uint32x4_t, vaddq_u32, vdupq_n_u32, vgetq_lane_u32, vsetq_lane_u32, vsha256h2q_u32, vsha256hq_u32,

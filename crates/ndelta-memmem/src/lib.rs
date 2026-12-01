@@ -33,7 +33,7 @@ pub fn find_byte(haystack: &[u8], byte: u8) -> Option<usize> {
 
 /// Whether the processor has AVX2 (and the OS saves its registers), detected at run time: by
 /// `std` where there is one, else by `cpuid` and `xgetbv` once, cached.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[inline(always)]
 fn has_avx2() -> bool {
     #[cfg(feature = "std")]
@@ -58,7 +58,7 @@ fn has_avx2() -> bool {
 
 /// Whether CPUID leaf 0/1/7 and XCR0 report AVX2 with OS-saved YMM state, checking
 /// `max_leaf >= 7` before touching leaf 7.
-#[cfg(any(all(target_arch = "x86_64", not(feature = "std"), not(miri)), test))]
+#[cfg(any(all(target_arch = "x86_64", target_feature = "sse2", not(feature = "std"), not(miri)), test))]
 fn avx2_from_cpuid(
     max_leaf: u32,
     basic_ecx: impl FnOnce() -> u32,
@@ -77,7 +77,7 @@ fn avx2_from_cpuid(
 
 /// AVX2 by `cpuid` (leaf 0 max leaf >= 7, leaf 7 EBX bit 5), with AVX and OS-saved YMM state
 /// (leaf 1 ECX bits 27 and 28, `xgetbv` bits 1 and 2).
-#[cfg(all(target_arch = "x86_64", not(feature = "std"), not(miri)))]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(feature = "std"), not(miri)))]
 fn detect_avx2() -> bool {
     use core::arch::x86_64::{__cpuid, __cpuid_count, _xgetbv};
     avx2_from_cpuid(
@@ -97,13 +97,13 @@ fn detect_avx2() -> bool {
 /// Under Miri, which cannot run `cpuid` and `xgetbv` (inline assembly): whether the build enables
 /// AVX2 (`-C target-feature=+avx2`), as `std`'s detection answers there, so that both versions are
 /// checked.
-#[cfg(all(target_arch = "x86_64", not(feature = "std"), miri))]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(feature = "std"), miri))]
 fn detect_avx2() -> bool {
     cfg!(target_feature = "avx2")
 }
 
 /// Calls the version of a search for this processor.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 macro_rules! dispatch {
     ($search:ident($($arg:expr),*)) => {
         if crate::has_avx2() {
@@ -114,7 +114,7 @@ macro_rules! dispatch {
             }
         } else {
             #[allow(unsafe_code)]
-            // SAFETY: SSE2 is part of every x86-64 processor.
+            // SAFETY: built only where the target enables SSE2 (every x86-64 OS target does).
             unsafe {
                 sse2::$search($($arg),*)
             }
@@ -122,18 +122,18 @@ macro_rules! dispatch {
     };
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 macro_rules! dispatch {
     ($search:ident($($arg:expr),*)) => {{
         #[allow(unsafe_code)]
-        // SAFETY: NEON is part of every AArch64 processor.
+        // SAFETY: built only where the target enables NEON (every AArch64 OS target does).
         unsafe {
             neon::$search($($arg),*)
         }
     }};
 }
 
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(not(any(all(target_arch = "x86_64", target_feature = "sse2"), all(target_arch = "aarch64", target_feature = "neon"))))]
 macro_rules! dispatch {
     ($search:ident($($arg:expr),*)) => {
         plain::$search($($arg),*)
@@ -214,7 +214,7 @@ macro_rules! searches {
 }
 
 /// Plain Rust.
-#[cfg_attr(any(target_arch = "x86_64", target_arch = "aarch64"), allow(dead_code))]
+#[cfg_attr(any(all(target_arch = "x86_64", target_feature = "sse2"), all(target_arch = "aarch64", target_feature = "neon")), allow(dead_code))]
 mod plain {
     use super::{LANES, rarest};
 
@@ -231,7 +231,7 @@ mod plain {
 }
 
 /// SSE2: two 16-byte compares per step.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod sse2 {
     use super::{LANES, rarest};
     use core::arch::x86_64::{__m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8};
@@ -255,7 +255,7 @@ mod sse2 {
 
 /// NEON (AArch64): two 16-byte compares per step; the bit mask comes from summing each half's
 /// matching lanes weighted 1, 2, 4, … 128 (NEON has no move-mask instruction).
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod neon {
     use super::{LANES, rarest};
     use core::arch::aarch64::{vaddv_u8, vandq_u8, vceqq_u8, vdupq_n_u8, vget_high_u8, vget_low_u8, vld1q_u8};
@@ -285,7 +285,7 @@ mod neon {
 }
 
 /// AVX2: one 32-byte compare per step.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod avx2 {
     use super::{LANES, rarest};
     use core::arch::x86_64::{__m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_set1_epi8};

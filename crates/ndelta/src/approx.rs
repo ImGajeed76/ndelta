@@ -2183,20 +2183,20 @@ fn can_lead(prev: u8, b: u8) -> bool {
 
 /// Bit j: [`can_lead`] of `bytes[j]` and `bytes[j + 1]`, sixteen bytes at a time (in code most
 /// bytes 80-8F are opcodes of moves and arithmetic, not after 0F).
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[inline]
 #[allow(unsafe_code)]
 fn lead_mask(bytes: &[u8; BLOCK + 1]) -> u64 {
-    // SAFETY: SSE2 is part of every x86-64 processor (the target's baseline).
+    // SAFETY: built only where the target enables SSE2 (every x86-64 OS target does).
     unsafe { lead_mask_sse2(bytes) }
 }
 
-/// Without SSE2 (targets other than x86-64), the portable form.
-#[cfg(not(target_arch = "x86_64"))]
+/// Without SSE2 (other targets, and x86-64 without it: soft-float bare metal), the portable form.
+#[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
 use lead_mask_swar as lead_mask;
 
 /// See [`lead_mask`].
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "sse2")]
 fn lead_mask_sse2(bytes: &[u8; BLOCK + 1]) -> u64 {
     use core::arch::x86_64::{__m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_movemask_epi8, _mm_or_si128, _mm_set_epi64x, _mm_set1_epi8};
@@ -2218,7 +2218,7 @@ fn lead_mask_sse2(bytes: &[u8; BLOCK + 1]) -> u64 {
 }
 
 /// [`lead_mask`] eight bytes at a time, without SSE2.
-#[cfg(any(test, not(target_arch = "x86_64")))]
+#[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "sse2"))))]
 fn lead_mask_swar(bytes: &[u8; BLOCK + 1]) -> u64 {
     const ONES: u64 = u64::from_le_bytes([1; 8]);
     // The top bit of each byte of `x` that is zero.

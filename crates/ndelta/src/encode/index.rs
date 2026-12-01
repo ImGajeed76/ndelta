@@ -1084,17 +1084,17 @@ fn insert_range_large<const LEN: usize, const TAG_MIN: usize>(
 #[inline(always)]
 #[allow(unsafe_code)]
 pub(crate) fn prefetch<T>(slots: &[T], at: usize) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse"))]
     if let Some(slot) = slots.get(at) {
-        // SAFETY: a prefetch only hints the cache; it neither reads into the program nor
-        // faults, and the address is that of a live element anyway.
+        // SAFETY: built where the target enables SSE; a prefetch only hints the cache: it neither
+        // reads into the program nor faults, and the address is that of a live element anyway.
         unsafe {
             core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(
                 core::ptr::from_ref(slot).cast(),
             );
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse")))]
     let _ = (slots, at);
 }
 

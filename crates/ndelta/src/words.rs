@@ -97,19 +97,19 @@ fn key(text: &[u8], s: usize, e: usize) -> u64 {
     (h ^ h >> 29) | 1 << 63
 }
 
-#[cfg(any(test, not(target_arch = "x86_64")))]
+#[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "sse2"))))]
 const ONES: u64 = u64::MAX / 255;
-#[cfg(any(test, not(target_arch = "x86_64")))]
+#[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "sse2"))))]
 const HIGH: u64 = ONES * 0x80;
 
 /// The top bit of each byte of `y` (bytes below `0x80`) from `lo` to `hi`.
-#[cfg(any(test, not(target_arch = "x86_64")))]
+#[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "sse2"))))]
 const fn within(y: u64, lo: u64, hi: u64) -> u64 {
     y.wrapping_add(ONES * (0x80 - lo)) & !y.wrapping_add(ONES * (0x7f - hi)) & HIGH
 }
 
 /// The top bit of each byte of `x` that is a word byte, and of each that is a digit.
-#[cfg(any(test, not(target_arch = "x86_64")))]
+#[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "sse2"))))]
 const fn classes(x: u64) -> (u64, u64) {
     let y = x & !HIGH;
     let ascii = !x & HIGH;
@@ -118,7 +118,7 @@ const fn classes(x: u64) -> (u64, u64) {
 }
 
 /// Gathers the top bits of the bytes of `x` into the low eight bits (byte `i` to bit `i`).
-#[cfg(any(test, not(target_arch = "x86_64")))]
+#[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "sse2"))))]
 const fn gather(x: u64) -> u64 {
     (x >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56
 }
@@ -128,7 +128,7 @@ const BLOCK: usize = 64;
 
 /// Masks of the word bytes, the digits and the bytes that are not printable ASCII of a block
 /// (bit `i`: byte `i`).
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[inline]
 fn masks(bytes: &[u8]) -> (u64, u64, u64) {
     let (mut w, mut d, mut o) = (0, 0, 0);
@@ -142,16 +142,16 @@ fn masks(bytes: &[u8]) -> (u64, u64, u64) {
 }
 
 /// [`masks`] of the sixteen bytes at `at` (SSE2; not inlined: four copies took 0.5 KB).
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[inline(never)]
 #[allow(unsafe_code)]
 fn masks16(bytes: &[u8], at: usize) -> (u64, u64, u64) {
-    // SAFETY: SSE2 is part of every x86-64 processor (the target's baseline).
+    // SAFETY: built only where the target enables SSE2 (every x86-64 OS target does).
     unsafe { masks_sse2(bytes, at) }
 }
 
 /// See [`masks16`].
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "sse2")]
 fn masks_sse2(bytes: &[u8], at: usize) -> (u64, u64, u64) {
     use core::arch::x86_64::{_mm_and_si128, _mm_cmpeq_epi8, _mm_cmpgt_epi8, _mm_movemask_epi8, _mm_or_si128, _mm_set_epi64x, _mm_set1_epi8};
@@ -171,14 +171,14 @@ fn masks_sse2(bytes: &[u8], at: usize) -> (u64, u64, u64) {
 }
 
 /// [`masks`] eight bytes at a time.
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
 #[inline]
 fn masks(bytes: &[u8]) -> (u64, u64, u64) {
     masks_swar(bytes)
 }
 
 /// [`masks`] without SSE2.
-#[cfg(any(test, not(target_arch = "x86_64")))]
+#[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "sse2"))))]
 #[inline]
 fn masks_swar(bytes: &[u8]) -> (u64, u64, u64) {
     let (mut words, mut digits, mut odd) = (0, 0, 0);
@@ -195,7 +195,7 @@ fn masks_swar(bytes: &[u8]) -> (u64, u64, u64) {
 
 /// The bytes of `text[at..at + 16]` that may be code bytes (bit `i`: byte `at + i`): not
 /// printable ASCII, tab or a line break.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[inline]
 #[allow(unsafe_code)]
 fn specials(text: &[u8], at: usize) -> u32 {
@@ -204,7 +204,7 @@ fn specials(text: &[u8], at: usize) -> u32 {
 }
 
 /// See [`specials`].
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "sse2")]
 fn specials_sse2(text: &[u8], at: usize) -> u32 {
     use core::arch::x86_64::{_mm_andnot_si128, _mm_cmpeq_epi8, _mm_cmpgt_epi8, _mm_movemask_epi8, _mm_or_si128, _mm_set_epi64x, _mm_set1_epi8};
@@ -220,14 +220,14 @@ fn specials_sse2(text: &[u8], at: usize) -> u32 {
 }
 
 /// [`specials`] eight bytes at a time.
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
 #[inline]
 fn specials(text: &[u8], at: usize) -> u32 {
     specials_swar(text, at)
 }
 
 /// [`specials`] without SSE2.
-#[cfg(any(test, not(target_arch = "x86_64")))]
+#[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "sse2"))))]
 #[inline]
 fn specials_swar(text: &[u8], at: usize) -> u32 {
     let half = |x: u64| {
@@ -302,7 +302,7 @@ fn run_on(text: &[u8], mut at: usize) -> (usize, u64) {
 }
 
 /// The top bit of each byte of `y` (bytes below `0x80`) that is `b`.
-#[cfg(any(test, not(target_arch = "x86_64")))]
+#[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "sse2"))))]
 const fn eq(y: u64, b: u8) -> u64 {
     let z = y ^ (ONES * b as u64);
     !(z.wrapping_add(!HIGH) | z) & HIGH
