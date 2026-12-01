@@ -1,0 +1,256 @@
+[package]
+name = "research-examples"
+version = "0.0.0"
+description = "The project's research tools over ndelta and its codec crates (not published)"
+publish = false
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+autoexamples = false
+
+# The examples that read research counters (stats, train, histdiag, piecetime, wordsbench,
+# wordsdec, cstats, zseqreuse, zblocks) need a research build, RUSTFLAGS="--cfg ndelta_knobs --cfg
+# ndelta_research"; without it they only say so.
+[dependencies]
+ndelta = { path = "../../crates/ndelta" }
+ndelta-deflate = { path = "../../crates/ndelta-deflate" }
+ndelta-sais = { path = "../../crates/ndelta-sais" }
+ndelta-zstd = { path = "../../crates/ndelta-zstd" }
+# The corrections ndelta-deflate replaced (scan, pcmp, rebuild_bench).
+preflate-rs = "=0.7.6"
+# Reference inflate and zstd, and divsufsort for the suffix array benchmark.
+miniz_oxide = "0.9"
+zstd = { version = "=0.13.3", default-features = false }
+divsufsort = "2"
+
+[lints]
+workspace = true
+
+[[example]]
+name = "agree"
+path = "ndelta-deflate/agree.rs"
+
+[[example]]
+name = "blocks"
+path = "ndelta-deflate/blocks.rs"
+
+[[example]]
+name = "census"
+path = "ndelta-deflate/census.rs"
+
+[[example]]
+name = "chainbench"
+path = "ndelta/chainbench.rs"
+
+[[example]]
+name = "chainstep"
+path = "ndelta/chainstep.rs"
+
+[[example]]
+name = "classify"
+path = "ndelta-deflate/classify.rs"
+
+[[example]]
+name = "cstats"
+path = "ndelta-deflate/cstats.rs"
+
+[[example]]
+name = "ctime"
+path = "ndelta-deflate/ctime.rs"
+
+[[example]]
+name = "dec"
+path = "ndelta/dec.rs"
+
+[[example]]
+name = "decloop"
+path = "ndelta/decloop.rs"
+
+[[example]]
+name = "deflatebench"
+path = "ndelta-deflate/deflatebench.rs"
+
+[[example]]
+name = "encloop"
+path = "ndelta/encloop.rs"
+
+[[example]]
+name = "fdec"
+path = "ndelta/fdec.rs"
+
+[[example]]
+name = "follow"
+path = "ndelta-deflate/follow.rs"
+
+[[example]]
+name = "followall"
+path = "ndelta-deflate/followall.rs"
+
+[[example]]
+name = "followpairs"
+path = "ndelta-deflate/followpairs.rs"
+
+[[example]]
+name = "fsim"
+path = "ndelta-deflate/fsim.rs"
+
+[[example]]
+name = "histcost"
+path = "ndelta/histcost.rs"
+
+[[example]]
+name = "histdiag"
+path = "ndelta/histdiag.rs"
+
+[[example]]
+name = "hybrid"
+path = "ndelta/hybrid.rs"
+
+[[example]]
+name = "ibench"
+path = "ndelta-deflate/ibench.rs"
+
+[[example]]
+name = "idiff"
+path = "ndelta-deflate/idiff.rs"
+
+[[example]]
+name = "lens"
+path = "ndelta-deflate/lens.rs"
+
+[[example]]
+name = "libbench"
+path = "ndelta/libbench.rs"
+
+[[example]]
+name = "loop"
+path = "ndelta/loop.rs"
+
+[[example]]
+name = "many"
+path = "ndelta/many.rs"
+
+[[example]]
+name = "one"
+path = "ndelta/one.rs"
+
+[[example]]
+name = "pairbench"
+path = "ndelta/pairbench.rs"
+
+[[example]]
+name = "par_check"
+path = "ndelta-deflate/par_check.rs"
+
+[[example]]
+name = "pcmp"
+path = "ndelta-deflate/pcmp.rs"
+
+[[example]]
+name = "piecetime"
+path = "ndelta/piecetime.rs"
+
+[[example]]
+name = "probe"
+path = "ndelta-deflate/probe.rs"
+
+[[example]]
+name = "rbench"
+path = "ndelta-deflate/rbench.rs"
+
+[[example]]
+name = "readbench"
+path = "ndelta/readbench.rs"
+
+[[example]]
+name = "rebuild_bench"
+path = "ndelta-deflate/rebuild_bench.rs"
+
+[[example]]
+name = "resync"
+path = "ndelta-deflate/resync.rs"
+
+[[example]]
+name = "reuse"
+path = "ndelta-deflate/reuse.rs"
+
+[[example]]
+name = "rezstd"
+path = "ndelta-zstd/rezstd.rs"
+
+[[example]]
+name = "sabench"
+path = "ndelta-sais/sabench.rs"
+
+[[example]]
+name = "scan"
+path = "ndelta-deflate/scan.rs"
+
+[[example]]
+name = "skipbench"
+path = "ndelta/skipbench.rs"
+
+[[example]]
+name = "stats"
+path = "ndelta/stats.rs"
+
+[[example]]
+name = "stress"
+path = "ndelta/stress.rs"
+
+[[example]]
+name = "train"
+path = "ndelta/train.rs"
+
+[[example]]
+name = "tscript"
+path = "ndelta-deflate/tscript.rs"
+
+[[example]]
+name = "unzstd"
+path = "ndelta-zstd/unzstd.rs"
+
+[[example]]
+name = "wordsbench"
+path = "ndelta/wordsbench.rs"
+
+[[example]]
+name = "wordsdec"
+path = "ndelta/wordsdec.rs"
+
+[[example]]
+name = "xdiv"
+path = "ndelta-deflate/xdiv.rs"
+
+[[example]]
+name = "zafter"
+path = "ndelta-zstd/zafter.rs"
+
+[[example]]
+name = "zblocks"
+path = "ndelta-zstd/zblocks.rs"
+
+[[example]]
+name = "zcorpus"
+path = "ndelta-deflate/zcorpus.rs"
+
+[[example]]
+name = "zdec"
+path = "ndelta-zstd/zdec.rs"
+
+[[example]]
+name = "zdeflate"
+path = "ndelta-deflate/zdeflate.rs"
+
+[[example]]
+name = "zenc"
+path = "ndelta-zstd/zenc.rs"
+
+[[example]]
+name = "zseqreuse"
+path = "ndelta-zstd/zseqreuse.rs"
+
+[[example]]
+name = "zstdbench"
+path = "ndelta-zstd/zstdbench.rs"

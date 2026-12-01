@@ -22,30 +22,13 @@ correct = []
 workspace = true
 
 [dev-dependencies]
-# Research only (examples/scan.rs, examples/pcmp.rs): the corrections this crate replaced.
-preflate-rs = "=0.7.6"
 # Differential tests and benchmarks against the inflate it replaces.
 miniz_oxide = "0.9"
 
-[[example]]
-name = "rbench"
-required-features = ["correct"]
 
-[[example]]
-name = "pcmp"
-required-features = ["correct"]
 
-[[example]]
-name = "cstats"
-required-features = ["correct"]
 
-[[example]]
-name = "reuse"
-required-features = ["correct"]
 
-[[example]]
-name = "ctime"
-required-features = ["correct"]
 
 [[test]]
 name = "samples"

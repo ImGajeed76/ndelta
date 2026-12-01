@@ -65,20 +65,6 @@ words = []
 name = "stream"
 required-features = ["std"]
 
-# Research examples (piecetime, stats, histdiag, train, wordsbench, wordsdec) need a research
-# build, `RUSTFLAGS="--cfg ndelta_knobs --cfg ndelta_research"`; without it they only say so.
-[[example]]
-name = "piecetime"
-required-features = ["containers"]
-
-[[example]]
-name = "wordsbench"
-required-features = ["words"]
-
-[[example]]
-name = "wordsdec"
-required-features = ["words"]
-
 [dev-dependencies]
 miniz_oxide = "0.9"
 

@@ -528,7 +528,7 @@ pub(crate) fn words_cost(base_len: usize, new_len: usize) -> u64 {
 }
 /// [`words_cost`]'s rates in `1/COST_SCALE` cycles: 5.3 a base byte and 2.8 an output byte, the
 /// medians of one-thread cycles over 54 tuning text bases of 20 KB-19 MB (p10-p90 3.9-7.7 and
-/// 1.2-4.8; `examples/wordsdec.rs`). A 616 KB source file's layer took 5 M cycles where its
+/// 1.2-4.8; `research/examples/ndelta/wordsdec.rs`). A 616 KB source file's layer took 5 M cycles where its
 /// inner delta took 2 M (LOG 2026-11-08 core round 23).
 #[cfg(feature = "words")]
 const WORDS_COSTS: [u64; 2] = [85, 45];

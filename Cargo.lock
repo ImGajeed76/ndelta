@@ -228,7 +228,6 @@ name = "ndelta-deflate"
 version = "0.1.0"
 dependencies = [
  "miniz_oxide",
- "preflate-rs",
 ]
 
 [[package]]
@@ -326,6 +325,20 @@ name = "r-efi"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
+
+[[package]]
+name = "research-examples"
+version = "0.0.0"
+dependencies = [
+ "divsufsort",
+ "miniz_oxide",
+ "ndelta",
+ "ndelta-deflate",
+ "ndelta-sais",
+ "ndelta-zstd",
+ "preflate-rs",
+ "zstd",
+]
 
 [[package]]
 name = "sacabase"
