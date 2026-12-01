@@ -1050,20 +1050,63 @@ impl Chain {
 
     /// The version `delta` (made after the versions so far) rebuilds, decoded with `options`
     /// (for deltas from untrusted sources: [`crate::DecodeOptions::max_output`] and
-    /// [`crate::DecodeOptions::max_memory`]); it becomes the latest.
+    /// [`crate::DecodeOptions::max_memory`]); it becomes the latest. The chain keeps it, so this
+    /// returns a copy; [`Chain::read_ref`] returns the kept version itself.
     ///
     /// # Errors
     ///
     /// As [`crate::decode_with`]; [`Error::NeedsEarlier`] for a delta reaching back past the
     /// versions kept.
     pub fn read(&mut self, delta: &[u8], options: crate::DecodeOptions) -> Result<Vec<u8>, Error> {
+        self.read_ref(delta, options).map(<[u8]>::to_vec)
+    }
+
+    /// [`Chain::read`] without the copy: the version, as the chain keeps it (until it changes).
+    ///
+    /// ```
+    /// let mut writer = ndelta::Chain::new(ndelta::Options::default());
+    /// let delta = writer.push(b"Hello World");
+    /// let mut reader = ndelta::Chain::new(ndelta::Options::default());
+    /// assert_eq!(reader.read_ref(&delta, ndelta::DecodeOptions::default()).unwrap(), b"Hello World");
+    /// assert_eq!(reader.latest(), Some(&b"Hello World"[..]));
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`Chain::read`].
+    pub fn read_ref(&mut self, delta: &[u8], options: crate::DecodeOptions) -> Result<&[u8], Error> {
         let history: Vec<Version> = self.versions.iter().map(|v| Version::Data(v)).collect();
         let mut out = Output::plain(Vec::new());
         options.run(|lim| decode_into(&history, delta, lim, &mut out, &mut self.spare))?;
-        let data = out.buf;
+        drop(history);
         self.prints = None;
-        self.remember(data.clone());
-        Ok(data)
+        self.remember(out.buf);
+        Ok(self.versions.back().map_or(&[], Vec::as_slice))
+    }
+
+    /// How many versions it keeps: the latest and the earlier ones the encoder looks back at
+    /// ([`Options::history_window`], [`Options::history_bytes`]); 0 before the first push or read.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.versions.len()
+    }
+
+    /// Whether it keeps no version yet.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.versions.is_empty()
+    }
+
+    /// The latest version (the last pushed or read), if any.
+    #[must_use]
+    pub fn latest(&self) -> Option<&[u8]> {
+        self.versions.back().map(Vec::as_slice)
+    }
+
+    /// The options it encodes with.
+    #[must_use]
+    pub const fn options(&self) -> Options {
+        self.options
     }
 
     /// Keeps `version` as the latest, and of the others those the encoder looks at.

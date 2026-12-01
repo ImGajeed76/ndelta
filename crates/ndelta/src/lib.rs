@@ -1216,6 +1216,49 @@ pub(crate) fn zeroed(len: usize) -> Result<Vec<u8>, Error> {
     Ok(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr, len)) }.into_vec())
 }
 
+/// What a delta needs and rebuilds, read from its headers without decoding it ([`inspect`]):
+/// what a store or tool decides on before decoding. Fields may be added.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Info {
+    /// The bytes it rebuilds ([`decoded_len`]); `None` where telling needs the earlier versions
+    /// it reads, or a layer this build lacks (`features`).
+    pub output_len: Option<usize>,
+    /// The versions it reads: 1, the base alone; `n`, the `n` versions before the new one (a
+    /// delta made after a history, [`Version`]).
+    pub versions_needed: usize,
+    /// Whether it carries a check value of the new data ([`Options::check`]), which decoding
+    /// verifies.
+    pub checked: bool,
+    /// The Cargo features a decoder needs beyond the core for its outer layers, outermost first
+    /// (`"containers"`, `"fonts"`, `"words"`, ...; [`Error::MissingFeature`] names the same): the
+    /// data inside a layer is checked as far as its headers, not listed.
+    pub features: Vec<&'static str>,
+}
+
+/// What `delta`, made against `base_len` bytes (the version just before the new one), needs
+/// and rebuilds, from its headers: no decoding, no memory beyond the report.
+///
+/// ```
+/// let base = b"version one\n".repeat(100);
+/// let new = [&base[..], b"version two\n"].concat();
+/// let delta = ndelta::encode_with(&base[..], &new, ndelta::Options::default().check(true));
+/// let info = ndelta::inspect(base.len(), &delta).unwrap();
+/// assert_eq!(info.output_len, Some(new.len()));
+/// assert_eq!(info.versions_needed, 1);
+/// assert!(info.checked);
+/// ```
+///
+/// # Errors
+///
+/// As [`decoded_len`], for a malformed header or a layer the format does not allow where it
+/// is; a delta that needs earlier versions, or a layer this build lacks, is described.
+pub fn inspect(base_len: usize, delta: &[u8]) -> Result<Info, Error> {
+    let (_, features, versions_needed) = describe(base_len, delta)?;
+    let checked = check::split(delta)?.1.is_some();
+    Ok(Info { output_len: decoded_len(base_len, delta).ok(), versions_needed, checked, features })
+}
+
 /// Not part of the public API (hidden): the command-line tool's `info`. What `delta` is made of,
 /// outermost layer first, the cargo features those layers need in a decoder (beyond the core),
 /// and how many earlier versions it reads (1: the base alone). The layers inside a font, word,

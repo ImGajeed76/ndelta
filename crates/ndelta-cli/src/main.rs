@@ -432,9 +432,10 @@ fn info(a: &Args, base_path: &Path, delta_path: &Path) -> Result<(), Failure> {
     let base_len = usize::try_from(base_len).map_err(|_| Failure::Failed(format!("BASE {} is too large for this system", quoted(base_path))))?;
     let delta = if is_stdin(delta_path) { read_stdin("DELTA")? } else { fs::read(delta_path).map_err(|e| cannot_read("DELTA", delta_path, &e))? };
     let fail = |e: &ndelta::Error| Failure::Failed(decode_error(e, (Some(base_path), delta_path), None, (usize::MAX, None)));
-    let (layers, features, back) = ndelta::describe(base_len, &delta).map_err(|e| fail(&e))?;
+    let info = ndelta::inspect(base_len, &delta).map_err(|e| fail(&e))?;
+    let (layers, ..) = ndelta::describe(base_len, &delta).map_err(|e| fail(&e))?;
     let (rebuilds, missing_feature) = info_rebuilds(ndelta::decoded_len(base_len, &delta)).map_err(|e| fail(&e))?;
-    print_info(a.json, delta.len(), rebuilds, missing_feature, &layers, &features, back)
+    print_info(a.json, delta.len(), rebuilds, missing_feature, &layers, &info.features, info.versions_needed)
 }
 
 /// A layer as `ndelta::describe` names it, in plain words.
@@ -596,8 +597,10 @@ fn after_history(a: &Args) -> Result<(), Failure> {
                 // The version before DELTA: its length describes the delta (a segmented one's
                 // segments); given as a delta, it is rebuilt.
                 let previous_len = previous_len(&history, a.decode_options())?;
-                let (layers, features, back) = ndelta::describe(previous_len, &last_data).map_err(|e| Failure::Failed(decode_error(&e, (None, last), None, (usize::MAX, None))))?;
-                return print_info(a.json, last_data.len(), Some(data.len()), false, &layers, &features, back);
+                let fail = |e: ndelta::Error| Failure::Failed(decode_error(&e, (None, last), None, (usize::MAX, None)));
+                let info = ndelta::inspect(previous_len, &last_data).map_err(fail)?;
+                let (layers, ..) = ndelta::describe(previous_len, &last_data).map_err(fail)?;
+                return print_info(a.json, last_data.len(), Some(data.len()), false, &layers, &info.features, info.versions_needed);
             };
             debug(|| format!("decoded in {}: {} bytes", out::elapsed(start.elapsed()), thousands(data.len() as u64)));
             let base_len = if a.json { previous_len(&history, a.decode_options())? as u64 } else { 0 };
