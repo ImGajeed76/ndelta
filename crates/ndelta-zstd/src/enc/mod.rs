@@ -394,18 +394,23 @@ fn run_jobs<J: Sync, F: Fn(&J) -> Vec<u8> + Sync>(jobs: &[J], threads: usize, f:
     let next = AtomicUsize::new(0);
     // Each part in its job's slot (no sort by job afterwards: less code).
     let done: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(alloc::vec![Vec::new(); jobs.len()]);
+    let work = || {
+        loop {
+            let k = next.fetch_add(1, Ordering::Relaxed);
+            let Some(job) = jobs.get(k) else { break };
+            let part = f(job);
+            if let Some(slot) = done.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(k) {
+                *slot = part;
+            }
+        }
+    };
     std::thread::scope(|scope| {
         for _ in 0..threads {
-            scope.spawn(|| {
-                loop {
-                    let k = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(job) = jobs.get(k) else { break };
-                    let part = f(job);
-                    if let Some(slot) = done.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(k) {
-                        *slot = part;
-                    }
-                }
-            });
+            // A thread the system does not start: this one works beside those running.
+            if std::thread::Builder::new().spawn_scoped(scope, work).is_err() {
+                work();
+                break;
+            }
         }
     });
     done.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner)

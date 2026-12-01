@@ -305,8 +305,20 @@ fn encode(a: &Args, base_path: &Path, new_path: &Path) -> Result<(), Failure> {
     let (new_len, size) = match new_input {
         Some((file, Some(new_len))) if a.stream => {
             debug(|| format!("NEW {}: {} bytes, streamed", quoted(new_path), thousands(new_len)));
-            let size = ndelta::encode_stream(&*base, io::BufReader::new(file), new_len, Box::new(&mut out) as Box<dyn Write + '_>, options).map_err(|e| {
-                if out.closed() || out.write_failed() { out.failure(&e) } else { cannot_read("NEW", new_path, &e) }
+            if usize::try_from(new_len).is_err() {
+                return Err(Failure::Failed(format!("NEW {} is too large for this system", quoted(new_path))));
+            }
+            // An error is the output's, NEW's where reading it failed or it ended early, else the
+            // encoder's own.
+            let mut new = Reading { inner: io::BufReader::new(file), failed: false };
+            let size = ndelta::encode_stream(&*base, &mut new, new_len, Box::new(&mut out) as Box<dyn Write + '_>, options).map_err(|e| {
+                if out.closed() || out.write_failed() {
+                    out.failure(&e)
+                } else if new.failed || e.kind() == io::ErrorKind::UnexpectedEof {
+                    cannot_read("NEW", new_path, &e)
+                } else {
+                    Failure::Failed(format!("cannot encode NEW {}: {}", quoted(new_path), out::why(&e)))
+                }
             })?;
             (new_len, size)
         }
@@ -408,6 +420,18 @@ fn decode(a: &Args, base_path: &Path, delta_path: &Path) -> Result<(), Failure> 
     }
     debug(|| format!("written and in place after {}", out::elapsed(start.elapsed())));
     decoded(a, &name, (base_len as u64, delta_len, written), from_stdin, start.elapsed().as_secs_f64())
+}
+
+/// NEW as the stream encoder reads it, noting whether a read failed.
+struct Reading<R> {
+    inner: R,
+    failed: bool,
+}
+
+impl<R: Read> Read for Reading<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buf).inspect_err(|_| self.failed = true)
+    }
 }
 
 /// What `info` knew about a delta's rebuilt size from `ndelta::decoded_len`: `None` when
@@ -655,18 +679,23 @@ fn decode_list(a: &Args) -> Result<ExitCode, Failure> {
     let count = items.len() as u64;
     let mut progress = Progress::start(!a.quiet, "decoding the list:".to_owned(), Arc::clone(&finished), Some(Box::new(move || Some(count))), Unit::Items);
     let failed = std::sync::Mutex::new(Vec::new());
+    let work = || {
+        let mut decoder = ndelta::Decoder::new();
+        let mut data = Vec::new();
+        while let Some(&(line, item)) = items.get(next.fetch_add(1, Relaxed)) {
+            if let Err(e) = decode_item(list, item, &mut decoder, &mut data, options) {
+                failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((line, e));
+            }
+            finished.fetch_add(1, Relaxed);
+        }
+    };
     std::thread::scope(|scope| {
         for _ in 0..workers {
-            scope.spawn(|| {
-                let mut decoder = ndelta::Decoder::new();
-                let mut data = Vec::new();
-                while let Some(&(line, item)) = items.get(next.fetch_add(1, Relaxed)) {
-                    if let Err(e) = decode_item(list, item, &mut decoder, &mut data, options) {
-                        failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((line, e));
-                    }
-                    finished.fetch_add(1, Relaxed);
-                }
-            });
+            // A thread the system does not start: this one decodes beside those running.
+            if std::thread::Builder::new().spawn_scoped(scope, work).is_err() {
+                work();
+                break;
+            }
         }
     });
     progress.finish();

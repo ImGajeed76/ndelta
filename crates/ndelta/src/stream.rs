@@ -628,8 +628,8 @@ fn run_job(job: Work<'_>, done: &mpsc::Sender<Done>) -> bool {
 
 /// Has each of the `workers` drop its spare tables, and waits until all have.
 fn clear_workers(jobs: &mpsc::Sender<Work<'_>>, workers: usize) -> io::Result<()> {
-    // Without threads this one is the worker.
-    if !crate::sync::THREADS {
+    // Without threads (or none started) this one is the worker.
+    if !crate::sync::THREADS || workers == 0 {
         encode::clear_spare();
         return Ok(());
     }
@@ -966,18 +966,16 @@ fn encode_stream_from(
         // Owned here, so that leaving (also early, on an error) lets the workers finish.
         let (jobs, results) = (jobs, results);
         // A round codes at most `plan` segments, and the stream has `total.div_ceil(segment)`:
-        // more workers would wait for nothing. A thread the system cannot start is an error
-        // here, not a panic.
-        let workers = threads.min(plan).min(total.div_ceil(segment)).max(1);
-        if crate::sync::THREADS {
-            for _ in 0..workers {
-                let (job_queue, done) = (&job_queue, done.clone());
-                std::thread::Builder::new().spawn_scoped(scope, move || work(job_queue, &done))?;
-            }
+        // more workers would wait for nothing. Threads the system does not start leave the jobs
+        // to those running; without threads (or none started) this one codes the round's jobs,
+        // as the workers would, once it has sent them all.
+        let mut workers = 0;
+        while crate::sync::THREADS && workers < threads.min(plan).min(total.div_ceil(segment)).max(1) {
+            let (job_queue, done) = (&job_queue, done.clone());
+            let Ok(_) = std::thread::Builder::new().spawn_scoped(scope, move || work(job_queue, &done)) else { break };
+            workers += 1;
         }
-        // Without threads this one codes the round's jobs, as the workers would, once it has
-        // sent them all.
-        let here = (!crate::sync::THREADS).then(|| done.clone());
+        let here = (workers == 0).then(|| done.clone());
         drop(done);
         let mut reader = Reader { new: &mut new, whole, start: 0, total, segment, pending: VecDeque::new() };
         let mut walker = Walker::new(base, total, options);
@@ -1345,7 +1343,7 @@ fn undo_in_order(
             let earlier = (next..k).filter(|j| !ready.contains_key(j)).find_map(|j| decode(j).err());
             invalid(earlier.unwrap_or(e))
         };
-        while next < parts.len() {
+        'segments: while next < parts.len() {
             if threads == 1 {
                 let k = order.pop_front().ok_or_else(|| invalid(Error::Corrupt))?;
                 let part = decode(k).map_err(|e| first_fault(k, e, &ready, next))?;
@@ -1357,12 +1355,11 @@ fn undo_in_order(
                 while decoding < ahead && (plan.is_none() || decoding == 0 || decoding + ready.len() < ahead) {
                     let Some(k) = order.pop_front() else { break };
                     if workers < threads {
-                        workers += 1;
                         let (queue, results, decode) = (&queue, results.clone(), &decode);
                         let asked = crate::asked();
                         #[cfg(test)]
                         let panic_on = TEST_WORKER_PANIC.get();
-                        scope.spawn(move || {
+                        let spawned = std::thread::Builder::new().spawn_scoped(scope, move || {
                             let _guard = PanicGuard(&results);
                             let _threads = crate::ThreadsScope::new(asked);
                             loop {
@@ -1375,6 +1372,17 @@ fn undo_in_order(
                                 }
                             }
                         });
+                        if spawned.is_ok() {
+                            workers += 1;
+                        } else {
+                            // The system starts no more threads: those running take the
+                            // segments, or (none yet) this one, as on one thread.
+                            threads = workers.max(1);
+                            if workers == 0 {
+                                order.push_front(k);
+                                continue 'segments;
+                            }
+                        }
                     }
                     // Workers only stop once the queue is dropped.
                     let _ = jobs.send(k);
@@ -1702,7 +1710,7 @@ fn decode_in_order<'a>(
     // reading is named in its place, after the segments before it are decoded (as one thread
     // meets it), here and below.
     let (mut first, work, mut failed) = read_ahead(&mut next, segments, sign);
-    let threads = crate::decode_threads(segments, (first.len(), work));
+    let mut threads = crate::decode_threads(segments, (first.len(), work));
     let mut next = move || match (first.pop_front(), failed.take()) {
         (Some(job), failed_later) => {
             failed = failed_later;
@@ -1736,10 +1744,21 @@ fn decode_in_order<'a>(
     let (jobs, queue) = mpsc::channel::<(usize, usize, Segment<'a>)>();
     let queue = Mutex::new(queue);
     let starter = crate::sync::Workers::here();
+    // A segment decoded: on a worker, or on this thread where the system starts none.
+    let decode_job = |(k, at, (cursor, layout, body, len, slice)): (usize, usize, Segment<'a>)| {
+        let part = crate::decode_segment_output(&base[slice.clone()], &body, (layout, len, cursor), buffers.take(), holes, lim);
+        if release {
+            crate::release_input(&body);
+        }
+        if let (Some(sign), Ok(part)) = (sign, &part) {
+            sign.hash_inside(at, &part.buf, false);
+        }
+        (k, part.map(|p| (p, slice)))
+    };
     std::thread::scope(|scope| -> io::Result<()> {
         // Dropped on any return, which ends the workers.
         let jobs = jobs;
-        let buffers = &buffers;
+        let decode_job = &decode_job;
         let (results, decoded) = mpsc::channel();
         // Workers start with the jobs, one per job up to `threads`: a delta of a few segments
         // spawned all of them (a 2.5 MB font in 3 segments: 16 threads, a third of its time).
@@ -1753,12 +1772,11 @@ fn decode_in_order<'a>(
                     Err(()) | Ok(None) => more = false,
                     Ok(Some(job)) => {
                         if workers < threads {
-                            workers += 1;
                             let (queue, results, starter) = (&queue, results.clone(), &starter);
                             let asked = crate::asked();
                             #[cfg(test)]
                             let panic_on = TEST_WORKER_PANIC.get();
-                            scope.spawn(move || {
+                            let spawned = std::thread::Builder::new().spawn_scoped(scope, move || {
                                 let _guard = PanicGuard(&results);
                                 let _working = starter.enter();
                                 let _threads = crate::ThreadsScope::new(asked);
@@ -1768,34 +1786,32 @@ fn decode_in_order<'a>(
                                         .lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                                         .recv();
-                                    let Ok((k, at, (cursor, layout, body, len, slice))) = job else {
+                                    let Ok(job) = job else {
                                         break;
                                     };
                                     #[cfg(test)]
-                                    assert_ne!(panic_on, Some(k), "injected decode worker panic on segment {k}");
-                                    let part = crate::decode_segment_output(
-                                        &base[slice.clone()],
-                                        &body,
-                                        (layout, len, cursor),
-                                        buffers.take(),
-                                        holes,
-                                        lim,
-                                    );
-                                    if release {
-                                        crate::release_input(&body);
-                                    }
-                                    if let (Some(sign), Ok(part)) = (sign, &part) {
-                                        sign.hash_inside(at, &part.buf, false);
-                                    }
-                                    if results.send(Some((k, part.map(|p| (p, slice))))).is_err() {
+                                    assert_ne!(panic_on, Some(job.0), "injected decode worker panic on segment {}", job.0);
+                                    if results.send(Some(decode_job(job))).is_err() {
                                         break;
                                     }
                                 }
                             });
+                            // The system starts no more threads: those running take the
+                            // segments, or (none yet) this one.
+                            match spawned {
+                                Ok(_) => workers += 1,
+                                Err(_) => threads = workers,
+                            }
                         }
-                        // Workers only stop once the queue is dropped.
                         let len = job.3;
-                        let _ = jobs.send((sent, at, job));
+                        if workers == 0 {
+                            let _scope = release.then(crate::ReleaseScope::new);
+                            let (k, part) = decode_job((sent, at, job));
+                            ready.insert(k, part);
+                        } else {
+                            // Workers only stop once the queue is dropped.
+                            let _ = jobs.send((sent, at, job));
+                        }
                         sent += 1;
                         at += len;
                     }

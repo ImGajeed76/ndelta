@@ -762,50 +762,72 @@ fn run_indexed(count: usize, threads: usize, job: &(dyn Fn(usize) + Sync)) {
         }
     };
     std::thread::scope(|scope| {
-        let threads: Vec<_> = (1..threads.min(count)).map(|_| scope.spawn(work)).collect();
+        // Threads the system does not start leave their share to those running and this one
+        // (the indices are taken as they come: the same results).
+        let mut started = Vec::new();
+        for _ in 1..threads.min(count) {
+            let Ok(thread) = std::thread::Builder::new().spawn_scoped(scope, work) else { break };
+            started.push(thread);
+        }
         let working = workers.enter();
         job(0);
         drop(working);
         work();
-        for w in threads {
+        for w in started {
             w.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         }
     });
 }
 
-/// Runs every job, each on a thread of its own with `std` (the last on this one); returns
-/// their results in order.
+/// Runs every job, each on a thread of its own with `std` (the last on this one, which also runs
+/// those whose thread the system does not start); returns their results in order.
 pub(crate) fn run_all<R: Send, F: FnOnce() -> R + Send>(jobs: Vec<F>) -> Vec<R> {
     #[cfg(feature = "std")]
     if THREADS && jobs.len() > 1 {
-        let mut jobs = jobs;
-        let last = jobs.pop();
-        let asked = crate::asked();
-        let others = Workers::here();
-        return std::thread::scope(|scope| {
-            let workers: Vec<_> = jobs
-                .into_iter()
-                .map(|job| {
-                    let others = &others;
-                    scope.spawn(move || {
-                        let _working = others.enter();
-                        let _scope = crate::ThreadsScope::new(asked);
-                        job()
-                    })
-                })
-                .collect();
-            let working = others.enter();
-            let last = last.map(|job| job());
-            drop(working);
-            let mut results: Vec<R> = workers
-                .into_iter()
-                .map(|w| w.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
-                .collect();
-            results.extend(last);
-            results
+        // Each job and its result in slots, so that the threads' code is one function for every
+        // caller ([`run_each`]).
+        type Slot<T> = std::sync::Mutex<Option<T>>;
+        let take = |slot: Slot<R>| slot.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner).expect("every job ran");
+        let jobs: Vec<Slot<F>> = jobs.into_iter().map(|job| std::sync::Mutex::new(Some(job))).collect();
+        let results: Vec<Slot<R>> = jobs.iter().map(|_| std::sync::Mutex::new(None)).collect();
+        run_each(jobs.len(), &|k| {
+            let job = jobs[k].lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().expect("each job runs once");
+            *results[k].lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(job());
         });
+        return results.into_iter().map(take).collect();
     }
     jobs.into_iter().map(|job| job()).collect()
+}
+
+/// Calls `job` for every index below `count` (at least 2), each on a thread of its own, the last
+/// on this one; from the first thread the system does not start, those left run here too.
+#[cfg(feature = "std")]
+#[inline(never)]
+fn run_each(count: usize, job: &(dyn Fn(usize) + Sync)) {
+    let asked = crate::asked();
+    let others = Workers::here();
+    std::thread::scope(|scope| {
+        let (mut started, mut here) = (Vec::new(), count - 1);
+        for k in 0..count - 1 {
+            let others = &others;
+            let spawned = std::thread::Builder::new().spawn_scoped(scope, move || {
+                let _working = others.enter();
+                let _scope = crate::ThreadsScope::new(asked);
+                job(k);
+            });
+            let Ok(thread) = spawned else {
+                here = k;
+                break;
+            };
+            started.push(thread);
+        }
+        let working = others.enter();
+        (here..count).for_each(job);
+        drop(working);
+        for w in started {
+            w.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        }
+    });
 }
 
 #[cfg(test)]

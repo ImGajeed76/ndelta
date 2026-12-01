@@ -401,18 +401,23 @@ fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8,
         datas = vec![None; count];
         let next = std::sync::atomic::AtomicUsize::new(0);
         let results = std::sync::Mutex::new(&mut datas);
+        let work = || {
+            loop {
+                let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(piece) = plain.chunks(size).nth(k) else { break };
+                let data = encode::lzma2(piece, options, limit, false);
+                if let Ok(mut results) = results.lock() {
+                    results[k] = data;
+                }
+            }
+        };
         std::thread::scope(|scope| {
             for _ in 0..threads.min(count) {
-                scope.spawn(|| {
-                    loop {
-                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(piece) = plain.chunks(size).nth(k) else { break };
-                        let data = encode::lzma2(piece, options, limit, false);
-                        if let Ok(mut results) = results.lock() {
-                            results[k] = data;
-                        }
-                    }
-                });
+                // A thread the system does not start: this one works beside those running.
+                if std::thread::Builder::new().spawn_scoped(scope, work).is_err() {
+                    work();
+                    break;
+                }
             }
         });
     }
