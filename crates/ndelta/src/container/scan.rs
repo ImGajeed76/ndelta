@@ -1,0 +1,675 @@
+//! Finding the compressed streams in data: signatures, candidates, limits, the streams found
+//! ahead by several threads, and the skips a delta records.
+
+#[allow(clippy::wildcard_imports)] // a part of the parent module, split by topic
+use super::*;
+
+/// Deflate streams shorter than this stay as they are.
+pub(super) const MIN_STREAM: usize = 32;
+/// Inflating stops at this much plain text per stream, and at `MAX_PLAIN` over all of them,
+/// so that a hostile base cannot make the decoder inflate without end.
+pub(super) const MAX_STREAM_PLAIN: usize = 256 << 20;
+pub(super) const MAX_PLAIN: usize = 1 << 30;
+/// With [`Scan::big`], per stream and over all (bounded by memory: the decoder holds the base's
+/// and the new data's plain texts).
+const MAX_STREAM_PLAIN_BIG: usize = if usize::BITS > 32 { 4 << 30 } else { MAX_STREAM_PLAIN };
+/// The same over all streams in version 2, which also expands xz streams (on 32-bit targets
+/// as much as one allocation can hold: `4 << 30` wrapped to 0 there).
+const MAX_PLAIN_XZ: usize = if usize::BITS > 32 { 4 << 30 } else { isize::MAX as usize };
+
+/// How a stream is compressed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(ndelta_knobs, derive(Debug))]
+pub(super) enum Kind {
+    Deflate = 0,
+    Xz = 1,
+    /// The zlib stream of a PNG's IDAT chunks.
+    Png = 2,
+    /// A deflate stream that zlib's deflate writes with the settings its two bytes name
+    /// (rebuilt by `ndelta_deflate::zlib`, [`Scan::ZLIB`]).
+    Zlib = 3,
+    /// A PNG's stream so written: its chunk sizes, zlib header and the settings.
+    ZlibPng = 4,
+    /// A deflate stream rebuilt from `ndelta_deflate::correct` corrections ([`Scan::CORRECT`]).
+    Corrected = 5,
+    /// A PNG's stream so rebuilt: its chunk sizes, zlib header and the corrections.
+    CorrectedPng = 6,
+    /// A deflate stream rebuilt from corrections that also guess from a stream of the base
+    /// ([`Scan::FOLLOW`]): the index of that stream among the base's, and the corrections.
+    Followed = 7,
+    /// A PNG's stream so rebuilt: the index of the base's stream, its chunk sizes, zlib header
+    /// and the corrections.
+    FollowedPng = 8,
+    /// A zstd frame, rebuilt as the zstd tool writes it at the level and libzstd release its
+    /// two bytes name ([`Scan::ZSTD`]).
+    Zstd = 9,
+    /// A deflate stream zlib's deflate writes with the settings its two bytes name, rebuilt
+    /// following the tokens of a stream of the base (`ndelta_deflate::zlib::deflate_following`,
+    /// [`Scan::ZLIB`]): the index of that stream among the base's, the settings and the
+    /// exceptions (where the base's tokens are not taken).
+    ZlibFollowed = 10,
+}
+
+impl Kind {
+    /// Whether it is a PNG's stream.
+    pub(super) const fn png(self) -> bool {
+        matches!(self, Self::Png | Self::ZlibPng | Self::CorrectedPng | Self::FollowedPng)
+    }
+
+    /// Whether it is compressed by another method than deflate (xz or zstd).
+    pub(super) const fn other_method(self) -> bool {
+        matches!(self, Self::Xz | Self::Zstd)
+    }
+
+    /// Whether it is rebuilt from corrections.
+    pub(super) const fn corrected(self) -> bool {
+        matches!(self, Self::Corrected | Self::CorrectedPng | Self::Followed | Self::FollowedPng)
+    }
+
+    /// Minimum bytes a valid rebuilt stream of this kind occupies in the output.
+    pub(super) const fn min_stream_len(self) -> usize {
+        match self {
+            Self::Xz => 32,
+            Self::Zstd => 5,
+            Self::Png | Self::ZlibPng | Self::CorrectedPng | Self::FollowedPng => 20,
+            Self::Deflate | Self::Zlib | Self::ZlibFollowed | Self::Corrected | Self::Followed => 2,
+        }
+    }
+}
+
+/// A compressed stream in the data: where its compressed bytes are, and its plain text.
+pub(super) struct Stream {
+    pub(super) start: usize,
+    pub(super) len: usize,
+    pub(super) plain: Vec<u8>,
+    pub(super) kind: Kind,
+    /// Where a zip entry's name is in the data.
+    pub(super) name: Option<core::ops::Range<usize>>,
+    /// Whether it is a PDF's zlib stream.
+    pub(super) pdf: bool,
+    /// Where the scan found it (its signature) and where it went on after it.
+    pub(super) scanned: core::ops::Range<usize>,
+}
+
+/// An xz stream's magic bytes.
+pub(super) const XZ_MAGIC: &[u8] = b"\xfd7zXZ\0";
+/// Plain text of xz streams is limited to this per stream (xz archives of whole source trees
+/// run to gigabytes; their deflate counterparts stay below `MAX_STREAM_PLAIN`); zstd frames'
+/// too.
+pub(super) const MAX_XZ_PLAIN: usize = 2 << 30;
+/// A zstd frame's magic bytes.
+pub(super) const ZSTD_MAGIC: &[u8] = &[0x28, 0xb5, 0x2f, 0xfd];
+
+fn u16_at(data: &[u8], i: usize) -> usize {
+    usize::from(data[i]) | usize::from(data[i + 1]) << 8
+}
+
+/// Where the deflate data of a gzip member or zip entry starting at `i` begins.
+pub(super) fn deflate_start(data: &[u8], i: usize) -> Option<usize> {
+    let rest = &data[i..];
+    if rest.len() >= 18 && rest[..3] == [0x1f, 0x8b, 8] {
+        let flags = rest[3];
+        if flags & 0xe0 != 0 {
+            return None;
+        }
+        let mut p = 10;
+        if flags & 4 != 0 {
+            p += 2 + u16_at(rest, p);
+        }
+        for name in [8u8, 16] {
+            if flags & name != 0 {
+                p += rest.get(p..)?.iter().position(|&b| b == 0)? + 1;
+            }
+        }
+        if flags & 2 != 0 {
+            p += 2;
+        }
+        return (p < rest.len()).then_some(i + p);
+    }
+    if rest.len() >= 30 && rest[..4] == *b"PK\x03\x04" && u16_at(rest, 8) == 8 {
+        let p = 30 + u16_at(rest, 26) + u16_at(rest, 28);
+        return (p < rest.len()).then_some(i + p);
+    }
+    None
+}
+
+/// Whether `data` holds a control byte that text does not (other than tab, line ends, form feed
+/// and escape). Every stream the scan expands has some: the gzip, zip, xz and PNG signatures,
+/// and the compressed data of deflate, xz and zstd streams. Data without them is not scanned
+/// (six substring searches, 5% of encoding a text pair), as no real stream is there.
+pub(crate) fn has_control_bytes(data: &[u8]) -> bool {
+    let control = |b: u8| b < 0x20 && !matches!(b, 0x09..=0x0d | 0x1b);
+    // Per block, the smallest of two saturating differences: zero exactly for bytes 0-8 and
+    // 0x0e-0x1f, the control bytes and escape. Branch-free, so vectorized: 0.5 instructions a byte
+    // of text against 1.3 testing 8 bytes at a time. A block with escape is tested byte by byte.
+    let (blocks, rest) = data.as_chunks::<256>();
+    blocks.iter().any(|block| {
+        block.iter().fold(u8::MAX, |low, &b| low.min(b.saturating_sub(8)).min(b.wrapping_sub(0x0e).saturating_sub(0x11))) == 0
+            && block.iter().any(|&b| control(b))
+    }) || rest.iter().any(|&b| control(b))
+}
+
+/// Finds the gzip (`1f 8b 08`) and zip local header (`PK 03 04`) signatures in order, each
+/// with a vectorized substring search that runs at most once over every byte.
+pub(super) struct Signatures<'a> {
+    data: &'a [u8],
+    next: [Option<usize>; 6],
+    /// Which of `SIGNATURES` are searched for: the xz and zstd magics, PDF streams and PNG
+    /// chunks only if the scan includes them.
+    wanted: [bool; 6],
+}
+
+const SIGNATURES: [&[u8]; 6] = [&[0x1f, 0x8b, 8], b"PK\x03\x04", XZ_MAGIC, b"stream", b"IDAT", ZSTD_MAGIC];
+
+impl<'a> Signatures<'a> {
+    pub(super) fn new(data: &'a [u8], scan: Scan) -> Self {
+        let wanted = [true, true, scan.xz, scan.pdf, scan.png, scan.zstd];
+        let mut next = [None; 6];
+        for ((next, signature), &wanted) in next.iter_mut().zip(SIGNATURES).zip(&wanted) {
+            if wanted {
+                *next = ndelta_memmem::find(data, signature);
+            }
+        }
+        Self { data, next, wanted }
+    }
+
+    /// The first signature at or after `from`.
+    pub(super) fn at_or_after(&mut self, from: usize) -> Option<usize> {
+        for ((next, signature), &wanted) in self.next.iter_mut().zip(SIGNATURES).zip(&self.wanted) {
+            if wanted
+                && let Some(at) = *next
+                && at < from
+            {
+                *next = ndelta_memmem::find(self.data.get(from..)?, signature).map(|p| from + p);
+            }
+        }
+        self.next.iter().flatten().min().copied()
+    }
+}
+
+/// Inflates the raw deflate stream at the start of `data`: the bytes it takes and its plain
+/// text, if it is a complete stream of at most `limit` bytes of plain text (`stated`: what it is
+/// said to hold, a hint for the room to make); `over` set where it holds more.
+pub(super) fn inflate(data: &[u8], limit: usize, stated: Option<usize>, over: &mut bool) -> Option<(usize, Vec<u8>)> {
+    let s = match stated {
+        Some(size) => ndelta_deflate::inflate::inflate_sized(data, limit, size),
+        None => ndelta_deflate::inflate::inflate(data, limit),
+    }
+    .map_err(|e| *over |= e == ndelta_deflate::Error::Limit)
+    .ok()?;
+    let mut plain = s.plain.into_owned();
+    plain.shrink_to_fit();
+    Some((s.consumed, plain))
+}
+
+/// Plain text the deflate stream found at `i` may have, and what it is said to have: by its zip
+/// header, or for a gzip file by its last four bytes (its last member's size modulo 4 GiB; a
+/// hint only). With large streams allowed, a zip entry's may be as large as its header says, any
+/// other only the usual size: candidates that fail after inflating gigabytes (a stream inside an
+/// executable of a zip) took 2.4 GB on their way to failing.
+fn stream_limit(data: &[u8], i: usize, pdf: bool, scan: Scan, stream_max: usize) -> (usize, Option<usize>) {
+    let stated = if pdf { None } else { crate::zip::local_entry(&data[i..], 0) };
+    // A size beyond the address space (32-bit targets) as the largest, as on 64-bit targets.
+    let stated = stated.map(|e| usize::try_from(e.size).unwrap_or(usize::MAX));
+    let limit = if scan.big { stated.map_or(MAX_STREAM_PLAIN, |size| size.min(stream_max)) } else { stream_max };
+    let gzip = data.last_chunk().filter(|_| i == 0 && data.starts_with(&[0x1f, 0x8b]));
+    let gzip = gzip.and_then(|&end| usize::try_from(u32::from_le_bytes(end)).ok());
+    (limit, stated.or(gzip).filter(|&size| size > 0))
+}
+
+/// Plain text a scan expands per stream and over all streams.
+pub(super) const fn limits(scan: Scan) -> (usize, usize) {
+    if scan.big {
+        (MAX_STREAM_PLAIN_BIG, MAX_STREAM_PLAIN_BIG)
+    } else if scan.xz || scan.zstd {
+        (MAX_STREAM_PLAIN, MAX_PLAIN_XZ)
+    } else {
+        (MAX_STREAM_PLAIN, MAX_PLAIN)
+    }
+}
+
+/// The compressed streams of `data`, found by the same scan on both sides: deflate streams of
+/// gzip members and zip entries, and as `scan` says xz streams, the zlib streams of PDFs and
+/// those of PNG images.
+///
+/// On `threads`, the stream at every signature is first found ahead, as if all the plain text
+/// allowed were left: with less left, a scan finds the same stream or none (that it is too
+/// large), so the scan below takes those results in order exactly as if it had found them
+/// itself, and passes over those inside a stream it took.
+///
+/// `known`: deflate streams known before (their plain text is taken without inflating).
+/// `skips`: ranges of `data` passed over, in order (a signature in one goes on at its end).
+pub(super) fn streams(data: &[u8], scan: Scan, threads: usize, known: Option<Known<'_>>, skips: &[core::ops::Range<usize>]) -> Vec<Stream> {
+    streams_within(data, scan, threads, known, skips, usize::MAX).unwrap_or_default()
+}
+
+/// [`streams`] within `budget` bytes (`usize::MAX`: no budget), on one thread: the scan's
+/// tables (the copy of `data` the streams are expanded into, twice as it is moved once it
+/// holds them, and, for PNG streams, a chain joined, twice as the next is joined beside it, and
+/// the chunk index, its chunks counted first: three times as it grows), each
+/// stream's plain text three times (as it grows and is expanded) and its entries, and a
+/// candidate inflating at most a third of what is left. A candidate that holds more than that, below what the scan allows it, is too large:
+/// what the scan would find is not known.
+pub(super) fn streams_within(data: &[u8], scan: Scan, threads: usize, known: Option<Known<'_>>, skips: &[core::ops::Range<usize>], budget: usize) -> Result<Vec<Stream>, Error> {
+    let (stream_max, max_plain) = limits(scan);
+    let mut used = 0usize;
+    if budget != usize::MAX {
+        used = data.len().saturating_mul(2);
+        if scan.png {
+            used = used.saturating_add(data.len().saturating_mul(2)).saturating_add(idat_count(data).saturating_mul(3 * size_of::<Chunk>()));
+        }
+    }
+    if used > budget {
+        return Err(Error::TooLarge);
+    }
+    let idat = Idat::new(if scan.png { data } else { &[] });
+    let mut ahead = found_ahead(data, scan, threads, known, skips, &idat);
+    let mut joined = Joined::NEW;
+    let mut found = Vec::new();
+    let mut total = 0;
+    let mut signatures = Signatures::new(data, scan);
+    let mut i = 0;
+    let mut k = 0;
+    let mut skip = Skips::new(skips);
+    while i < data.len() && total < max_plain {
+        let Some(next) = signatures.at_or_after(i) else {
+            break;
+        };
+        i = next;
+        if let Some(end) = skip.over(i) {
+            i = end;
+            continue;
+        }
+        let left = max_plain - total;
+        while ahead.get(k).is_some_and(|a| a.0 < i) {
+            ahead[k].1 = None;
+            k += 1;
+        }
+        let cap = if budget == usize::MAX { budget } else { (budget - used) / 3 };
+        let mut over = false;
+        let stream = match ahead.get_mut(k).filter(|a| a.0 == i).and_then(|a| a.1.take()) {
+            Some(stream) => stream.filter(|s| s.0.plain.len() <= left),
+            None => stream_at(data, i, scan, (stream_max, left, cap), known, (&idat, Some(&mut joined)), &mut over),
+        };
+        if over {
+            return Err(Error::TooLarge);
+        }
+        let Some((stream, end)) = stream else {
+            i += 1;
+            continue;
+        };
+        total += stream.plain.len();
+        used = used.saturating_add(3 * (stream.plain.len() + size_of::<Stream>()) + 48);
+        if used > budget {
+            return Err(Error::TooLarge);
+        }
+        found.push(stream);
+        i = end;
+    }
+    Ok(found)
+}
+
+/// Signatures (where) and the stream found at each (what [`stream_at`] gives with all the
+/// plain text allowed left; `None`: not tried).
+type Ahead = Vec<(usize, Option<Option<(Stream, usize)>>)>;
+
+/// Data at least this long is scanned on more than one thread: a thread costs about as much to
+/// start as inflating a few KiB.
+pub(super) const PARALLEL_SCAN: usize = 1 << 16;
+
+/// The streams at every signature of `data` (see [`streams`]), found on `threads` (none on
+/// one). Large streams' (`Scan::big`) are not: on several threads at once they would take
+/// gigabytes each. Once those found hold as much plain text as a scan takes, the rest are not
+/// tried (a scan stops there).
+fn found_ahead(data: &[u8], scan: Scan, threads: usize, known: Option<Known<'_>>, skips: &[core::ops::Range<usize>], idat: &Idat) -> Ahead {
+    if threads < 2 || scan.big || data.len() < PARALLEL_SCAN {
+        return Vec::new();
+    }
+    let mut at = Vec::new();
+    let mut signatures = Signatures::new(data, scan);
+    let mut from = 0;
+    let mut skip = Skips::new(skips);
+    while let Some(next) = signatures.at_or_after(from) {
+        if let Some(end) = skip.over(next) {
+            from = end;
+            continue;
+        }
+        // Not a PNG stream whose chain joins later chunks: the scan below takes those in order
+        // through one `Joined`, so converging heads share their tail instead of walking it per
+        // head on parallel threads.
+        let chained = || idat.find(next).is_some_and(|k| idat.chunks[k].next != NO_CHUNK);
+        if may_start(data, next, scan) && !(scan.png && data[next..].starts_with(b"IDAT") && chained()) {
+            at.push(next);
+        }
+        from = next + 1;
+    }
+    if at.len() < 2 {
+        return Vec::new();
+    }
+    let (stream_max, max_plain) = limits(scan);
+    let held = core::sync::atomic::AtomicUsize::new(0);
+    let found = crate::parallel(at.len(), threads, |k| {
+        if held.load(core::sync::atomic::Ordering::Relaxed) >= max_plain {
+            return None;
+        }
+        let stream = stream_at(data, at[k], scan, (stream_max, max_plain, usize::MAX), known, (idat, None), &mut false);
+        if let Some((s, _)) = &stream {
+            held.fetch_add(s.plain.len(), core::sync::atomic::Ordering::Relaxed);
+        }
+        Some(stream)
+    });
+    at.into_iter().zip(found).collect()
+}
+
+/// Ranges a scan passes over, met in order.
+struct Skips<'a> {
+    ranges: &'a [core::ops::Range<usize>],
+}
+
+impl<'a> Skips<'a> {
+    fn new(ranges: &'a [core::ops::Range<usize>]) -> Self {
+        Self { ranges }
+    }
+
+    /// The end of the range holding `i`, if one does (`i` never less than before).
+    fn over(&mut self, i: usize) -> Option<usize> {
+        while self.ranges.first().is_some_and(|r| r.end <= i) {
+            self.ranges = &self.ranges[1..];
+        }
+        self.ranges.first().filter(|r| r.start <= i).map(|r| r.end)
+    }
+}
+
+/// Whether a stream may start at the signature at `i`: [`stream_at`]'s tests before it
+/// inflates (a PNG's first IDAT chunk starts with the zlib header).
+pub(super) fn may_start(data: &[u8], i: usize, scan: Scan) -> bool {
+    let rest = &data[i..];
+    if (scan.xz && rest.starts_with(XZ_MAGIC)) || (scan.zstd && rest.starts_with(ZSTD_MAGIC)) {
+        return true;
+    }
+    if scan.png && rest.starts_with(b"IDAT") {
+        #[cfg(any(all(test, feature = "std"), ndelta_research))]
+        count_idat_step(data);
+        return rest.get(4..6).is_some_and(|h| zlib_header(h[0], h[1]));
+    }
+    if scan.pdf && rest.starts_with(b"stream") {
+        return pdf_zlib_start(data, i).is_some();
+    }
+    deflate_start(data, i).is_some()
+}
+
+/// The candidates of `data` in order (scan flag 256): the signatures where a stream may start
+/// ([`may_start`]), found without inflating. A gzip header's name and comment end at the NULs
+/// a memo of those found so far gives ([`Nuls`]), so that data of many gzip headers without one
+/// is walked in linear time, not searched to its end at each.
+pub(super) struct Candidates<'a> {
+    data: &'a [u8],
+    scan: Scan,
+    signatures: Signatures<'a>,
+    from: usize,
+    nuls: Nuls,
+}
+
+impl<'a> Candidates<'a> {
+    pub(super) fn new(data: &'a [u8], scan: Scan) -> Self {
+        Self { data, scan, signatures: Signatures::new(data, scan), from: 0, nuls: Nuls::default() }
+    }
+
+    /// Whether the gzip header at `i` ends before the data does ([`deflate_start`]).
+    fn gzip(&mut self, i: usize) -> bool {
+        let rest = &self.data[i..];
+        if rest.len() < 18 || rest[3] & 0xe0 != 0 {
+            return false;
+        }
+        let flags = rest[3];
+        let mut p = i + 10;
+        if flags & 4 != 0 {
+            p += 2 + u16_at(rest, 10);
+        }
+        for name in [8u8, 16] {
+            if flags & name != 0 {
+                let Some(nul) = self.nuls.at_or_after(self.data, p) else {
+                    return false;
+                };
+                p = nul + 1;
+            }
+        }
+        if flags & 2 != 0 {
+            p += 2;
+        }
+        p < self.data.len()
+    }
+}
+
+impl Iterator for Candidates<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        loop {
+            let i = self.signatures.at_or_after(self.from)?;
+            self.from = i + 1;
+            self.nuls.forget_before(i);
+            let candidate = if self.data[i..].starts_with(&[0x1f, 0x8b, 8]) { self.gzip(i) } else { may_start(self.data, i, self.scan) };
+            if candidate {
+                return Some(i);
+            }
+        }
+    }
+}
+
+/// The NULs of some data found so far, from the current candidate on ([`Candidates::gzip`]):
+/// each byte is searched once. At most those within a gzip header's extra field (64 KiB) of
+/// the candidate are held.
+#[derive(Default)]
+struct Nuls {
+    /// Their positions, in order.
+    found: alloc::collections::VecDeque<usize>,
+    /// The data before this was searched: its NULs not in `found` are before the candidate.
+    searched: usize,
+}
+
+impl Nuls {
+    /// The first NUL of `data` at or after `p`.
+    fn at_or_after(&mut self, data: &[u8], p: usize) -> Option<usize> {
+        let k = self.found.partition_point(|&nul| nul < p);
+        if let Some(&nul) = self.found.get(k) {
+            return Some(nul);
+        }
+        loop {
+            let Some(at) = data.get(self.searched..).and_then(|rest| ndelta_memmem::find_byte(rest, 0)) else {
+                self.searched = self.searched.max(data.len());
+                return None;
+            };
+            let nul = self.searched + at;
+            self.found.push_back(nul);
+            self.searched = nul + 1;
+            if nul >= p {
+                return Some(nul);
+            }
+        }
+    }
+
+    /// Forgets the NULs before `i`: the gzip headers asked about later start at `i` or after.
+    fn forget_before(&mut self, i: usize) {
+        while self.found.front().is_some_and(|&nul| nul < i) {
+            self.found.pop_front();
+        }
+    }
+}
+
+/// The skip list (scan flag 256) of `base`, whose scan without one takes `streams`, for those
+/// `skip` marks: each skipped stream's candidates are skipped and each other stream's first one
+/// is kept; the rest (the scan tries them and finds none, or they are inside a stream it takes)
+/// take whichever mark codes shorter, and the shorter form is written (form 0 on a tie).
+/// Empty where nothing is skipped.
+pub(super) fn skip_list(base: &[u8], scan: Scan, streams: &[Stream], skip: &[bool]) -> Vec<u8> {
+    if !skip.contains(&true) {
+        return Vec::new();
+    }
+    // The candidates whose mark matters, by index, with it (true: skipped).
+    let mut marks: Vec<(usize, bool)> = Vec::new();
+    let mut k = 0;
+    for (j, c) in Candidates::new(base, scan).enumerate() {
+        while streams.get(k).is_some_and(|s| s.scanned.end <= c) {
+            k += 1;
+        }
+        let Some(s) = streams.get(k) else {
+            break;
+        };
+        if if skip[k] { c >= s.scanned.start } else { c == s.scanned.start } {
+            marks.push((j, skip[k]));
+        }
+    }
+    debug_assert_eq!(marks.iter().filter(|m| !m.1).count(), skip.iter().filter(|&&s| !s).count(), "every kept stream starts at a candidate");
+    // Form 0: the kept candidates (the rest skipped).
+    let kept: Vec<usize> = marks.iter().filter(|m| !m.1).map(|m| m.0).collect();
+    let mut list = Vec::new();
+    write_varint(&mut list, (kept.len() as u64) << 1);
+    let mut next = 0;
+    for &j in &kept {
+        write_varint(&mut list, (j - next) as u64);
+        next = j + 1;
+    }
+    // Form 1: runs, alternately kept and skipped, each changing at a candidate whose mark matters.
+    let mut flips = Vec::new();
+    let mut skipping = false;
+    for &(j, skipped) in &marks {
+        if skipped != skipping {
+            flips.push(j);
+            skipping = skipped;
+        }
+    }
+    let mut runs = Vec::new();
+    write_varint(&mut runs, (flips.len() as u64) << 1 | 1);
+    let mut from = 0;
+    for &j in &flips {
+        write_varint(&mut runs, (j - from) as u64);
+        from = j;
+    }
+    if runs.len() < list.len() { runs } else { list }
+}
+
+/// The skip list of a container header (scan flag 256) as the ranges of `base` its scan passes
+/// over: from each run of skipped candidates to the next kept one, or to the base's end. The
+/// candidates are walked up to the one after the last the list names; the memory taken is in
+/// proportion to the list.
+pub(super) fn read_skips(delta: &[u8], pos: &mut usize, base: &[u8], scan: Scan) -> Result<Vec<core::ops::Range<usize>>, Error> {
+    let (flips, runs) = skip_flips(delta, pos)?;
+    let mut ranges = Vec::new();
+    let mut candidates = Candidates::new(base, scan);
+    let (mut f, mut j, mut start) = (0, 0, None);
+    while f < flips.len() {
+        let Some(c) = candidates.next() else {
+            // Past the last candidate: only a flip at the count of candidates is valid, in form
+            // 0 (form 1's runs end before it: the mark after the last run is implied).
+            if runs || flips[f..].iter().any(|&at| at != j) {
+                return Err(Error::Corrupt);
+            }
+            break;
+        };
+        if flips[f] == j {
+            match start.take() {
+                Some(from) => ranges.push(from..c),
+                None => start = Some(c),
+            }
+            f += 1;
+        }
+        j += 1;
+    }
+    if let Some(from) = start {
+        ranges.push(from..base.len());
+    }
+    // Encoders write a list only to skip a stream.
+    if ranges.is_empty() {
+        return Err(Error::Corrupt);
+    }
+    Ok(ranges)
+}
+
+/// The skip list of a container header as the candidate indexes where the mark changes, from
+/// kept at the first (no base needed: [`read_skips`] matches them with the base's candidates).
+pub(super) fn skip_flips(delta: &[u8], pos: &mut usize) -> Result<(Vec<usize>, bool), Error> {
+    let head = read_varint_at(delta, pos)?;
+    trace!("skip list form", head & 1);
+    let count = usize::try_from(head >> 1).map_err(|_| Error::Corrupt)?;
+    // Each entry takes a byte at least.
+    if count > delta.len().saturating_sub(*pos) {
+        return Err(Error::Truncated);
+    }
+    // Form 1 with no run skips nothing (form 0 keeping none is the list skipping all).
+    if head & 1 == 1 && count == 0 {
+        return Err(Error::Corrupt);
+    }
+    // The candidate indexes where the mark changes, from kept at the first.
+    let mut flips: Vec<usize> = Vec::with_capacity(count.saturating_mul(2).saturating_add(1).min(4096));
+    if head & 1 == 0 {
+        // Kept candidates: skipped from the first, kept at each listed one (a flip at an index
+        // flipped at already cancels it).
+        let flip = |flips: &mut Vec<usize>, at: usize| {
+            if flips.last() == Some(&at) {
+                flips.pop();
+            } else {
+                flips.push(at);
+            }
+        };
+        flip(&mut flips, 0);
+        let mut next = 0usize;
+        for _ in 0..count {
+            let at = next.checked_add(read_usize(delta, pos)?).ok_or(Error::Corrupt)?;
+            next = at.checked_add(1).ok_or(Error::Corrupt)?;
+            flip(&mut flips, at);
+            flip(&mut flips, next);
+        }
+    } else {
+        let mut at = 0usize;
+        for e in 0..count {
+            let run = read_usize(delta, pos)?;
+            if e > 0 && run == 0 {
+                return Err(Error::Corrupt);
+            }
+            at = at.checked_add(run).ok_or(Error::Corrupt)?;
+            flips.push(at);
+        }
+    }
+    Ok((flips, head & 1 == 1))
+}
+
+/// The stream at the signature at `i`, if one of at most `left` bytes of plain text is there,
+/// and where the scan goes on after it. Any larger `left` finds the same stream. At most `cap`
+/// bytes are inflated: `over` is set where a candidate holds more, below what `left` allows.
+fn stream_at(
+    data: &[u8],
+    i: usize,
+    scan: Scan,
+    (stream_max, left, cap): (usize, usize, usize),
+    known: Option<Known<'_>>,
+    (idat, joined): (&Idat, Option<&mut Joined>),
+    over: &mut bool,
+) -> Option<(Stream, usize)> {
+    let other = |len, plain, kind| (Stream { start: i, len, plain, kind, name: None, pdf: false, scanned: i..i + len }, i + len);
+    let mut hit = false;
+    let (found, most) = if scan.xz && data[i..].starts_with(XZ_MAGIC) {
+        let most = MAX_XZ_PLAIN.min(left);
+        (xz_inflate(&data[i..], most.min(cap), &mut hit).map(|(len, plain)| other(len, plain, Kind::Xz)), most)
+    } else if scan.zstd && data[i..].starts_with(ZSTD_MAGIC) {
+        let most = MAX_XZ_PLAIN.min(left);
+        (zstd_inflate(&data[i..], most.min(cap), &mut hit).map(|(len, plain)| other(len, plain, Kind::Zstd)), most)
+    } else if scan.png && data[i..].starts_with(b"IDAT") {
+        let most = stream_max.min(left);
+        (png_stream_at(data, i, most.min(cap), idat, joined, &mut hit), most)
+    } else {
+        let pdf = scan.pdf && data[i..].starts_with(b"stream");
+        let start = if pdf { pdf_zlib_start(data, i) } else { deflate_start(data, i) }?;
+        let (limit, stated) = stream_limit(data, i, pdf, scan, stream_max);
+        let most = limit.min(left);
+        let found = match known.and_then(|known| known(&data[start..], most)) {
+            Some(found) => Some(found),
+            None => inflate(&data[start..], most.min(cap), stated, &mut hit),
+        };
+        let name = data[i..].starts_with(b"PK\x03\x04").then(|| i + 30..i + 30 + u16_at(data, i + 26));
+        let found = found.filter(|f| f.0 >= MIN_STREAM).map(|(len, plain)| (Stream { start, len, plain, kind: Kind::Deflate, name, pdf, scanned: i..start + len }, start + len));
+        (found, most)
+    };
+    *over |= hit && cap < most;
+    found
+}
