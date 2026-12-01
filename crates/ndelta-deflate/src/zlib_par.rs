@@ -128,7 +128,7 @@ pub(super) fn splits(settings: Settings, len: usize, piece: usize) -> bool {
 /// settings without lazy matching and short input take one piece.
 ///
 /// # Panics
-/// If the settings are out of range.
+/// If the settings are out of range, or `map` returns other than `n` pieces.
 pub fn deflate_parallel<'a, M>(plain: &'a [u8], settings: Settings, piece: usize, map: M) -> Vec<u8>
 where
     M: Fn(usize, &(dyn Fn(usize) -> Piece<'a> + Sync)) -> Vec<Piece<'a>>,

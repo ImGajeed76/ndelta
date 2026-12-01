@@ -121,14 +121,19 @@ impl<'b> Following<'b> {
         let index_bits = usize::BITS - tokens.len().leading_zeros();
         let index = u32::MAX.checked_shr(32u32.saturating_sub(index_bits)).unwrap_or(0);
         let mut base = Self { plain, starts: Vec::with_capacity(tokens.len()), tokens, table: vec![0; 1 << bits], bits, index_bits, index };
-        // Summed in 64 bits: on 32-bit targets tokens past the text could wrap to its length.
+        // Summed in 64 bits, and checked against the text before it is narrowed or hashed at: on
+        // 32-bit targets tokens past the text could wrap to its length, or hash past the end of
+        // the address space. Tokens that pass the text do not make it.
         let mut pos = 0u64;
         let mut after_copy = false;
         for j in 0..base.tokens.len() {
+            if pos > plain.len() as u64 {
+                return Err(base.tokens);
+            }
             let v = base.tokens[j];
             #[allow(clippy::cast_possible_truncation)]
             base.starts.push(pos as u32);
-            #[allow(clippy::cast_possible_truncation)] // a position past the text finds no bytes
+            #[allow(clippy::cast_possible_truncation)] // within the text (checked above)
             if after_copy
                 && j >= AGREE
                 && let Some(h) = Self::hash(plain, pos as usize)

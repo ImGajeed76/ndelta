@@ -11,8 +11,14 @@
 //!
 //! The approach is preflate's (Dirk Steinke's preflate and its Rust port `preflate-rs`):
 //! predict with a deflate-like matcher, code the differences.
+//!
+//! What the corrections of a stream are made of (`stats`, `Stats`) is reported by research
+//! builds only (`--cfg ndelta_research`): no part of the API.
+//!
+//! ```compile_fail,E0603
+//! let _ = ndelta_deflate::correct::Stats::default();
+//! ```
 
-use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -843,41 +849,52 @@ fn frequencies(tokens: &[Token]) -> ([u32; 286], [u32; 30]) {
     (lit, dist)
 }
 
-/// What the corrections of a stream are made of (research).
-#[derive(Clone, Debug, Default)]
-pub struct Stats {
-    /// Tokens, and the wrong guesses: literal guessed, match came; match guessed, literal
-    /// came; match guessed, another length; another distance; distances not on the chain.
-    pub tokens: usize,
-    #[allow(missing_docs)]
-    pub lit_for_match: usize,
-    #[allow(missing_docs)]
-    pub match_for_lit: usize,
-    #[allow(missing_docs)]
-    pub other_len: usize,
-    #[allow(missing_docs)]
-    pub other_dist: usize,
-    #[allow(missing_docs)]
-    pub off_chain: usize,
-    /// Blocks, dynamic headers not zlib's, of those with other code lengths.
-    pub blocks: usize,
-    #[allow(missing_docs)]
-    pub other_headers: usize,
-    #[allow(missing_docs)]
-    pub other_lengths: usize,
-    /// The predictor's settings.
-    pub settings: String,
-    /// Bytes of runs of right guesses, of wrong guesses, of blocks (kinds, counts), of
-    /// dynamic headers.
-    #[allow(missing_docs)]
-    pub cost: [f64; 4],
-    #[allow(missing_docs)]
-    pub followed: usize,
-    #[allow(missing_docs)]
-    pub followed_wrong: usize,
-    #[allow(missing_docs)]
-    pub untrusted: [usize; 2],
+// Public only in research builds, with `stats`, which returns it (and alone sets its settings'
+// name): the counters are no API.
+#[cfg_attr(not(ndelta_research), allow(unreachable_pub, dead_code))]
+mod made_of {
+    use alloc::string::String;
+
+    /// What the corrections of a stream are made of (research).
+    #[derive(Clone, Debug, Default)]
+    pub struct Stats {
+        /// Tokens, and the wrong guesses: literal guessed, match came; match guessed, literal
+        /// came; match guessed, another length; another distance; distances not on the chain.
+        pub tokens: usize,
+        #[allow(missing_docs)]
+        pub lit_for_match: usize,
+        #[allow(missing_docs)]
+        pub match_for_lit: usize,
+        #[allow(missing_docs)]
+        pub other_len: usize,
+        #[allow(missing_docs)]
+        pub other_dist: usize,
+        #[allow(missing_docs)]
+        pub off_chain: usize,
+        /// Blocks, dynamic headers not zlib's, of those with other code lengths.
+        pub blocks: usize,
+        #[allow(missing_docs)]
+        pub other_headers: usize,
+        #[allow(missing_docs)]
+        pub other_lengths: usize,
+        /// The predictor's settings.
+        pub settings: String,
+        /// Bytes of runs of right guesses, of wrong guesses, of blocks (kinds, counts), of
+        /// dynamic headers.
+        #[allow(missing_docs)]
+        pub cost: [f64; 4],
+        #[allow(missing_docs)]
+        pub followed: usize,
+        #[allow(missing_docs)]
+        pub followed_wrong: usize,
+        #[allow(missing_docs)]
+        pub untrusted: [usize; 2],
+    }
 }
+#[cfg(ndelta_research)]
+pub use made_of::Stats;
+#[cfg(not(ndelta_research))]
+use made_of::Stats;
 
 /// A base stream for [`corrections_reusing`]: its plain text, its tokens (packed, stored
 /// blocks among them: `inflate::inflate_packed`), where every 64th starts, and the tokens
@@ -935,15 +952,20 @@ impl<'a> Base<'a> {
         }
         let bits = (tokens.len().min(1 << 23) * 2).next_power_of_two().trailing_zeros().clamp(10, 24);
         let mut base = Self { plain, tokens, starts: Vec::new(), table: vec![0; 1 << bits], bits };
-        // Summed in 64 bits: on 32-bit targets tokens past the text could wrap to its length.
+        // Summed in 64 bits, and checked against the text before it is narrowed or hashed at: on
+        // 32-bit targets tokens past the text could wrap to its length, or hash past the end of
+        // the address space. Tokens that pass the text do not make it.
         let mut pos = 0u64;
         for j in 0..base.tokens.len() {
+            if pos > plain.len() as u64 {
+                return None;
+            }
             #[allow(clippy::cast_possible_truncation)]
             if j % 64 == 0 {
                 base.starts.push(pos as u32);
             }
             let v = base.tokens[j];
-            #[allow(clippy::cast_possible_truncation)] // a position past the text finds no bytes
+            #[allow(clippy::cast_possible_truncation)] // within the text (checked above)
             if v & STORED == 0
                 && let Some(h) = base.key(plain, pos as usize)
             {
@@ -1805,7 +1827,8 @@ pub fn corrections(raw: &[u8], limit: usize) -> Option<Vec<u8>> {
     corrections_inflated(&stream, raw)
 }
 
-/// As [`corrections`], for a stream already inflated with its tokens.
+/// As [`corrections`], for a stream already inflated with its tokens; `None` also for a stream
+/// whose blocks and tokens are not as an inflate makes them (their fields are public).
 #[must_use]
 pub fn corrections_inflated(stream: &Stream, raw: &[u8]) -> Option<Vec<u8>> {
     corrections_reusing(stream, raw, None)
@@ -1841,7 +1864,7 @@ pub fn corrections_if(stream: &Stream, raw: &[u8], base: Option<&Base<'_>>, pays
 pub fn corrections_if_up_to(stream: &Stream, raw: &[u8], base: Option<&Base<'_>>, pays: &dyn Fn(usize) -> bool, full_try_max: usize) -> Option<Vec<u8>> {
     // The corrections code a copy's length, not its code: such a stream cannot come back,
     // and hash-chain positions are stored as `at as u32 + 1`.
-    if stream.long_258 || stream.plain.len() as u64 >= u64::from(u32::MAX) {
+    if stream.long_258 || stream.plain.len() as u64 >= u64::from(u32::MAX) || !well_formed(stream) {
         return None;
     }
     let dbg = crate::research_switch("NDCHOOSE");
@@ -1901,6 +1924,31 @@ pub fn corrections_if_up_to(stream: &Stream, raw: &[u8], base: Option<&Base<'_>>
         }
     }
     (rebuild(&stream.plain, &out).ok()? == raw).then_some(out)
+}
+
+/// Whether `stream` is made as an inflate makes one ([`inflate_tokens`]), as far as the
+/// corrections rely on it: every coded block's tokens within the stream's, its copies of 3 to 258
+/// bytes from 1 to 32,768 back, a dynamic block's header of 257 to 286 literal/length codes, 1 to
+/// 30 distance codes and 4 to 19 code-length codes, its lengths as many as those codes. A caller's
+/// stream (every field is public) that is not is refused rather than indexed past.
+fn well_formed(stream: &Stream) -> bool {
+    stream.blocks.iter().all(|b| {
+        let header = match &b.coding {
+            Coding::Stored { .. } => return true,
+            Coding::Fixed => true,
+            Coding::Dynamic(h) => {
+                (257..=286).contains(&h.lit_codes)
+                    && (1..=30).contains(&h.dist_codes)
+                    && (4..=19).contains(&h.cl_codes)
+                    && h.lengths.len() == usize::from(h.lit_codes) + usize::from(h.dist_codes)
+            }
+        };
+        let copy = |t: &Token| match *t {
+            Token::Literal(_) => true,
+            Token::Copy { len, dist } => (3..=258).contains(&len) && (1..=32_768).contains(&dist),
+        };
+        header && stream.tokens.get(b.tokens.clone()).is_some_and(|tokens| tokens.iter().all(copy))
+    })
 }
 
 /// How many finalists a stream of `n` bytes of plain text has coded in full: all of a short
