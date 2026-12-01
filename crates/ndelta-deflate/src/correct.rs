@@ -934,24 +934,26 @@ impl<'a> Base<'a> {
         }
         let bits = (tokens.len().min(1 << 23) * 2).next_power_of_two().trailing_zeros().clamp(10, 24);
         let mut base = Self { plain, tokens, starts: Vec::new(), table: vec![0; 1 << bits], bits };
-        let mut pos = 0usize;
+        // Summed in 64 bits: on 32-bit targets tokens past the text could wrap to its length.
+        let mut pos = 0u64;
         for j in 0..base.tokens.len() {
             #[allow(clippy::cast_possible_truncation)]
             if j % 64 == 0 {
                 base.starts.push(pos as u32);
             }
             let v = base.tokens[j];
+            #[allow(clippy::cast_possible_truncation)] // a position past the text finds no bytes
             if v & STORED == 0
-                && let Some(h) = base.key(plain, pos)
+                && let Some(h) = base.key(plain, pos as usize)
             {
                 #[allow(clippy::cast_possible_truncation)]
                 {
                     base.table[h] = j as u32 + 1;
                 }
             }
-            pos += packed_len(v);
+            pos += packed_len(v) as u64;
         }
-        (pos == plain.len()).then_some(base)
+        (pos == plain.len() as u64).then_some(base)
     }
 
     fn key(&self, plain: &[u8], at: usize) -> Option<usize> {

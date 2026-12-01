@@ -116,15 +116,17 @@ impl<'b> Following<'b> {
         let index_bits = usize::BITS - tokens.len().leading_zeros();
         let index = u32::MAX.checked_shr(32u32.saturating_sub(index_bits)).unwrap_or(0);
         let mut base = Self { plain, starts: Vec::with_capacity(tokens.len()), tokens, table: vec![0; 1 << bits], bits, index_bits, index };
-        let mut pos = 0usize;
+        // Summed in 64 bits: on 32-bit targets tokens past the text could wrap to its length.
+        let mut pos = 0u64;
         let mut after_copy = false;
         for j in 0..base.tokens.len() {
             let v = base.tokens[j];
             #[allow(clippy::cast_possible_truncation)]
             base.starts.push(pos as u32);
+            #[allow(clippy::cast_possible_truncation)] // a position past the text finds no bytes
             if after_copy
                 && j >= AGREE
-                && let Some(h) = Self::hash(plain, pos)
+                && let Some(h) = Self::hash(plain, pos as usize)
             {
                 #[allow(clippy::cast_possible_truncation)]
                 {
@@ -133,9 +135,9 @@ impl<'b> Following<'b> {
                 }
             }
             after_copy = v & COPY != 0;
-            pos += packed_len(v);
+            pos += packed_len(v) as u64;
         }
-        if pos == plain.len() { Ok(base) } else { Err(base.tokens) }
+        if pos == plain.len() as u64 { Ok(base) } else { Err(base.tokens) }
     }
 
     /// The packed tokens it was made from.
@@ -202,10 +204,13 @@ impl<'b> Following<'b> {
     /// Of `plain`'s bytes `from..to` (a part, for threads: a stretch across its ends counts as
     /// two).
     pub fn followable(&self, plain: &[u8], from: usize, to: usize) -> usize {
-        let rejoin = AGREE * self.plain.len() / self.tokens.len().max(1) + AHEAD;
+        // In 64 bits: 128 times a 32 MiB base is 2^32.
+        let rejoin = AGREE as u64 * self.plain.len() as u64 / self.tokens.len().max(1) as u64;
+        let rejoin = usize::try_from(rejoin).unwrap_or(usize::MAX).saturating_add(AHEAD);
         let to = to.min(plain.len());
         let (mut total, mut p, mut done) = (0, from.max(KEY), from);
-        while p + KEY <= to {
+        // `p + KEY <= to`, for any `from`.
+        while p <= to.saturating_sub(KEY) {
             let Some(j) = self.lookup(plain, p) else {
                 p += PROBE_STEP;
                 continue;
@@ -229,7 +234,7 @@ impl<'b> Following<'b> {
     /// `plain` (the window back differs there), nor the `rejoin` bytes after its start and
     /// after each such copy.
     fn takes(&self, plain: &[u8], at: usize, (lo, hi): (usize, usize), rejoin: usize) -> usize {
-        let mut j = self.starts.partition_point(|&s| (s as usize) < lo + rejoin);
+        let mut j = self.starts.partition_point(|&s| (s as usize) < lo.saturating_add(rejoin));
         let mut taken = 0;
         while let (Some(&v), Some(&pos)) = (self.tokens.get(j), self.starts.get(j)) {
             let (pos, len) = (pos as usize, packed_len(v));
@@ -240,7 +245,7 @@ impl<'b> Following<'b> {
                 let (dist, x) = (usize::from(dist), at + (pos - lo));
                 let same = x >= dist && pos >= dist && plain.get(x - dist..x - dist + len) == self.plain.get(pos - dist..pos - dist + len);
                 if pos < lo + dist && !same {
-                    j = self.starts.partition_point(|&s| (s as usize) < pos + rejoin);
+                    j = self.starts.partition_point(|&s| (s as usize) < pos.saturating_add(rejoin));
                     continue;
                 }
             }
