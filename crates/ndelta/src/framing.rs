@@ -72,7 +72,7 @@ const SPLICE_AT_END: u64 = 2;
 const SPLICE_AT_START: u64 = 3;
 /// Exp-Golomb parameter of a splice's removed count (less one): on 1,582 single-region edits of
 /// git histories (rails, rust-analyzer, tokio) headers took 4.29 / 4.25 / 4.20 bytes with 0 / 1 / 2.
-const SPLICE_REMOVED_K: u32 = 2;
+pub(crate) const SPLICE_REMOVED_K: u32 = 2;
 
 /// Bits written least significant first.
 struct Bits {
@@ -105,9 +105,9 @@ impl Bits {
 }
 
 /// Reads bits least significant first.
-struct BitReader<'a> {
-    data: &'a [u8],
-    at: usize,
+pub(crate) struct BitReader<'a> {
+    pub(crate) data: &'a [u8],
+    pub(crate) at: usize,
 }
 
 impl BitReader<'_> {
@@ -121,7 +121,7 @@ impl BitReader<'_> {
         Ok(value)
     }
 
-    fn exp_golomb(&mut self, k: u32) -> Result<u64, Error> {
+    pub(crate) fn exp_golomb(&mut self, k: u32) -> Result<u64, Error> {
         let mut n = 0;
         while self.get(1)? == 0 {
             n += 1;
@@ -136,7 +136,7 @@ impl BitReader<'_> {
     }
 
     /// Bytes read, the last one partly.
-    fn bytes(&self) -> usize {
+    pub(crate) fn bytes(&self) -> usize {
         self.at.div_ceil(8)
     }
 }
