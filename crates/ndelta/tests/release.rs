@@ -8,6 +8,7 @@
 //! back unchanged); here it shows any read after the release.
 
 #![cfg(target_os = "linux")]
+#![cfg(feature = "std")]
 #![allow(clippy::unwrap_used, unsafe_code)]
 
 use std::sync::atomic::{AtomicUsize, Ordering};

@@ -1019,6 +1019,7 @@ fn check(name: &str, delta: &[u8]) -> Vec<u8> {
     stored
 }
 
+#[cfg(feature = "std")]
 #[test]
 fn stored_deltas_decode_and_are_written_again() {
     for (name, base, new) in cases() {
@@ -1037,6 +1038,7 @@ fn stored_deltas_decode_and_are_written_again() {
     }
 }
 
+#[cfg(all(feature = "containers", feature = "corrections", feature = "base64", feature = "jvm"))]
 #[test]
 fn stored_layer_deltas_decode_and_are_written_again() {
     for (name, base, new) in layer_cases() {
@@ -1089,6 +1091,7 @@ fn retired_filters_are_refused() {
 }
 
 /// A DEX delta (filter 10) gives its size and layers without decoding: both skip the maps.
+#[cfg(feature = "jvm")]
 #[test]
 fn dex_deltas_tell_their_size_and_layers() {
     let (_, base, new) = layer_cases().into_iter().find(|c| c.0 == "dex").unwrap();
@@ -1104,6 +1107,7 @@ fn dex_deltas_tell_their_size_and_layers() {
 /// Large binary data in segments and through the stream encoder, and large text parsed in
 /// windows: the same stored bytes from 1, 2, 4, 8 and 16 threads (the plan is cut for logical
 /// jobs, not for the threads), on every platform the tests run on.
+#[cfg(feature = "std")]
 #[test]
 fn stored_large_deltas_decode_and_are_written_again() {
     const STREAM_LIMITS: ndelta::Limits = ndelta::Limits::new()
@@ -1158,6 +1162,7 @@ fn stored_large_deltas_decode_and_are_written_again() {
 
 /// The word layer (levels 5 and 6): new paragraphs of the base's words, alone (many) or tried
 /// against the plain delta (a few), and new text with bytes that are code bytes (escaped).
+#[cfg(all(feature = "words", feature = "cm"))]
 #[test]
 fn stored_word_layer_deltas_decode_and_are_written_again() {
     let base = prose(61, 400);

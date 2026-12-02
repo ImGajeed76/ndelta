@@ -766,6 +766,7 @@ fn lines(seed: u32, len: usize) -> Vec<u8> {
 
 /// Deltas carry no check value by default; asked for one ([`ndelta::Options::check`]), every
 /// delta is a checked delta, whatever the size: `0xB0`, the default delta, then the value.
+#[cfg(feature = "std")]
 #[test]
 fn check_values_only_where_asked() {
     for len in [0, 1, 100, 4095, 4096, 50_000] {
@@ -1893,7 +1894,7 @@ fn missing_features_are_named() {
     let base = b"some base text";
     #[cfg(not(feature = "containers"))]
     {
-        assert_eq!(ndelta::decode(base, &[0x10, 4, 0]), Err(ndelta::Error::MissingFeature("containers")));
+        assert_eq!(ndelta::decode(base, &[0x40, 4, 0]), Err(ndelta::Error::MissingFeature("containers")));
         assert_eq!(ndelta::decoded_len(base.len(), &[0x40, 0]), Err(ndelta::Error::MissingFeature("containers")));
     }
     #[cfg(not(feature = "base64"))]
