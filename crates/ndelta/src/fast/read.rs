@@ -1227,7 +1227,10 @@ struct FieldReader<'r, 'a, 't> {
 }
 
 impl crate::fast_approx::Symbols for FieldReader<'_, '_, '_> {
-    #[inline]
+    // Always: in builds of many codegen units (a library user's release profile) the hint alone
+    // left it out of line in `fast_approx::Model::decode`, a call per field (+4-8% of an
+    // executable's level-1 decode).
+    #[inline(always)]
     fn symbol(&mut self, group: usize, ctx: usize) -> Result<usize, Error> {
         let slot = self
             .slots
