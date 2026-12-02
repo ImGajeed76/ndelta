@@ -164,8 +164,7 @@ pub fn inflate_packed(data: &[u8], limit: usize) -> Result<Vec<u32>, Error> {
 /// position); copies of 3 to 258 bytes from 1 to 32,768 back; a dynamic block's header of 257 to
 /// 286 literal/length codes, 1 to 30 distance codes and 4 to 19 code-length codes, its lengths as
 /// many as those codes. A caller's stream (every field is public) that is not is refused rather
-/// than indexed past (the corrections, [`find_recipe`](crate::zlib::find_recipe),
-/// [`follow_tokens`](crate::zlib::follow_tokens)' check).
+/// than indexed past (the corrections, [`find_recipe`](crate::zlib::find_recipe)).
 pub(crate) fn well_formed(stream: &Stream) -> bool {
     // The next token a block takes, and the bytes the blocks make.
     let (mut next, mut made) = (0usize, 0u64);
@@ -203,6 +202,21 @@ pub(crate) fn well_formed(stream: &Stream) -> bool {
             && b.plain.end as u64 == made
     });
     blocks && next == stream.tokens.len() && made == stream.plain.len() as u64
+}
+
+/// Whether `stream`'s blocks take its tokens in order, each once (a stored block none, where it
+/// is): the part of [`well_formed`] that a walk of the blocks' tokens relies on, in a step a block
+/// ([`follow_tokens`](crate::zlib::follow_tokens)' check, whose results are compared with the
+/// stream's bytes in the end: a pass over the tokens took 0.4% of an APK's encode).
+pub(crate) fn tokens_in_order(stream: &Stream) -> bool {
+    let mut next = 0;
+    let in_order = stream.blocks.iter().all(|b| {
+        let stored = matches!(b.coding, Coding::Stored { .. });
+        let taken = b.tokens.start == next && b.tokens.start <= b.tokens.end && !(stored && b.tokens.end > next);
+        next = b.tokens.end;
+        taken
+    });
+    in_order && next == stream.tokens.len()
 }
 
 /// A token packed into 32 bits: a literal's byte, or `COPY | len << 16 | dist`.

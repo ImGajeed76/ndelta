@@ -608,11 +608,6 @@ where
     if let Some((settings, steps)) = find_inflated_counted(inflated, stream, piece_size, map) {
         return Some((Recipe { settings, chunks: None }, steps));
     }
-    // The pieces are found by the blocks' positions: a caller's stream (every field is public)
-    // whose blocks are not where an inflate puts them is refused, not indexed past.
-    if !crate::inflate::well_formed(inflated) {
-        return None;
-    }
     let markers: Vec<usize> = inflated
         .blocks
         .iter()
@@ -621,6 +616,11 @@ where
         .collect();
     let size = *markers.first()?;
     if size < MIN_CHUNK || markers.iter().enumerate().any(|(k, &m)| m != (k + 1) * size) {
+        return None;
+    }
+    // The pieces are found by the blocks' positions: a caller's stream (every field is public)
+    // whose blocks are not where an inflate puts them is refused, not indexed past.
+    if !crate::inflate::well_formed(inflated) {
         return None;
     }
     // The first piece alone: settings that rebuild it, then the whole with and without

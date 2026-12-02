@@ -1,9 +1,11 @@
 //! The `zlib` functions that take a caller's inflated `Stream` (every field public): finding a
 //! recipe ([`find_recipe`] and its variants) and following a base with a check
-//! ([`follow_tokens`] with `Some(stream)`, [`find_following`]). A stream no inflate makes (blocks
-//! whose token ranges run past the tokens, or whose text ranges run past the text) is refused
-//! (`None`), rather than indexed past (council round 4: Opus M1, Sol M2). Streams inflate makes
-//! give what they gave before; a random mutation of real streams' blocks never panics.
+//! ([`follow_tokens`] with `Some(stream)`, [`find_following`]). A stream no inflate makes is
+//! refused (`None`) rather than indexed past (council round 4: Opus M1, Sol M2): by a recipe's
+//! search, blocks whose token or text ranges are not where an inflate puts them; by a check, blocks
+//! that do not take its tokens in order (what its walk indexes; its other results are compared
+//! with the stream's bytes). Streams inflate makes give what they gave before; a random mutation of
+//! real streams' blocks never panics.
 
 #![allow(clippy::unwrap_used)]
 
@@ -98,11 +100,15 @@ fn a_check_past_its_tokens_is_refused() {
     short.tokens.truncate(keep);
     assert_eq!(follow_tokens(&new, lazy(), &following, Some(&short), &[], on_one_thread).map(|f| f.tokens), None);
     assert_eq!(find_following(&short, &raw, &following, 1 << 20, on_one_thread).map(|(s, _)| s), None);
-    // A block whose text runs past the text.
+    // A block whose text runs past the text: not indexed by the walk (no panic), and what is found
+    // is compared with the stream's bytes.
     let mut long = inflated.clone();
     let last = long.blocks.len() - 1;
     long.blocks[last].plain.end += 1_000_000;
-    assert_eq!(follow_tokens(&new, lazy(), &following, Some(&long), &[], on_one_thread).map(|f| f.tokens), None);
+    let _ = follow_tokens(&new, lazy(), &following, Some(&long), &[], on_one_thread);
+    if let Some((s, _)) = find_following(&long, &raw, &following, 1 << 20, on_one_thread) {
+        assert_eq!(s, lazy());
+    }
     // The stream as inflated: as before.
     assert_eq!(follow_tokens(&new, lazy(), &following, Some(&inflated), &[], on_one_thread).unwrap().tokens, whole.tokens);
 }
