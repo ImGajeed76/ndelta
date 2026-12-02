@@ -321,9 +321,13 @@ pub(crate) fn headers_len(base_len: Option<usize>, mut delta: &[u8]) -> Result<O
         if delta.first() == Some(&words::WORDS_BYTE) {
             #[cfg(feature = "words")]
             {
-                // Its inner delta is a core delta, as its decoder requires.
-                core_inner(words::inner(delta)?)?;
-                return base_len.map(|base_len| words::decoded_len(base_len, delta)).transpose();
+                // Its inner delta is a core delta, as its decoder requires; without the base
+                // (below a history layer) its header is read, which needs none.
+                let inner = core_inner(words::inner(delta)?)?;
+                return match base_len {
+                    Some(base_len) => words::decoded_len(base_len, delta).map(Some),
+                    None => core_len_of(None, inner),
+                };
             }
             #[cfg(not(feature = "words"))]
             return Err(Error::MissingFeature("words"));

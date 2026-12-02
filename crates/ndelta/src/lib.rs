@@ -1328,6 +1328,10 @@ fn walk(base_len: usize, delta: &[u8], mut names: Option<&mut Vec<String>>) -> R
                 Ok(_) | Err(Error::MissingFeature(_)) => {}
                 Err(e) => return Err(e),
             }
+        } else if d[0] == history::HISTORY_BYTE {
+            // Only a reference byte stands alone (that version unchanged): this layer's inner
+            // delta is cut off, as its decoder finds.
+            return Err(Error::Truncated);
         }
         d = inner;
         None

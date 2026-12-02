@@ -171,7 +171,8 @@ fn rebuild<'a>(
             }
             for back in refs(delta)?.0 {
                 let Some(j) = k.checked_sub(back) else {
-                    missing = missing.max(n - k + back);
+                    // Past the most a count holds (a reference of the delta's own): that most.
+                    missing = missing.max((n - k).saturating_add(back));
                     continue;
                 };
                 needed[j] = true;
@@ -808,7 +809,8 @@ fn lengths(history: &[Version]) -> Option<Vec<usize>> {
             Version::Delta(delta) if k == 0 && !names_versions(delta) => crate::decoded_len(0, delta).ok()?,
             Version::Delta(delta) => {
                 let (backs, inner) = refs(delta).ok()?;
-                let bases = backs.iter().map(|&b| Some(out[k.checked_sub(b)?])).sum::<Option<usize>>()?;
+                // Declared lengths that do not add up in a `usize` tell nothing either.
+                let bases = backs.iter().try_fold(0usize, |sum, &b| sum.checked_add(out[k.checked_sub(b)?]))?;
                 if inner.is_empty() { bases } else { crate::inner_len(bases, inner).ok()? }
             }
         };
