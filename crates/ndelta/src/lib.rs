@@ -914,26 +914,29 @@ impl Options {
     #[must_use]
     #[cfg(not(ndelta_knobs))]
     pub const fn max_slowdown(self, percent: Option<u16>) -> Self {
-        self.slowdown_cap(percent, true)
+        self.slowdown_cap(percent, encode::level_slowdown_cap(self.own_level()))
     }
 
-    /// [`Options::max_slowdown`] in research builds (not `const`): where `NDT_SLOWCAP` changes the
-    /// levels' caps, a cap asked for is kept as asked, also the level's own, and overrides it.
+    /// [`Options::max_slowdown`] in research builds (not `const`): the cap the level has unasked
+    /// is `NDT_SLOWCAP`'s where that is set (0: none), so a cap asked for is kept as asked
+    /// wherever it differs from that, also the level's own, and overrides the knob.
     #[must_use]
     #[cfg(ndelta_knobs)]
     pub fn max_slowdown(self, percent: Option<u16>) -> Self {
-        self.slowdown_cap(percent, tune::get("SLOWCAP", 0) == 0)
+        let own = encode::level_slowdown_cap(self.own_level());
+        // As the level's configuration reads the knob.
+        self.slowdown_cap(percent, u16::try_from(tune::get("SLOWCAP", own.into())).unwrap_or(u16::MAX))
     }
 
-    /// [`Options::max_slowdown`]; the level's own cap packed as none asked (it does the same, so
-    /// that options that do the same compare equal) where `default_unasked`.
-    const fn slowdown_cap(self, percent: Option<u16>, default_unasked: bool) -> Self {
+    /// [`Options::max_slowdown`]; the cap the level has unasked, `unasked`, packed as none asked
+    /// (it does the same, so that options that do the same compare equal).
+    const fn slowdown_cap(self, percent: Option<u16>, unasked: u16) -> Self {
         let cap = match percent {
             Some(p) if p < 100 => 100,
             Some(p) => p,
             None => 0,
         };
-        if default_unasked && cap == encode::level_slowdown_cap(self.own_level()) {
+        if cap == unasked {
             return Self { tuning: self.tuning & 0xff00_0000, ..self };
         }
         Self { tuning: self.tuning & 0xff00_0000 | 1 << 23 | (self.own_level() as u32) << 16 | cap as u32, ..self }
@@ -1245,22 +1248,25 @@ pub struct Info {
     pub checked: bool,
     /// The Cargo features a decoder needs beyond the core, read from the headers: the same in
     /// every build, outermost first, each once ([`Error::MissingFeature`] names the same). Listed:
-    /// what the layers on the way to the core delta need (filter 5 `"containers"` and `"jvm"`,
-    /// filter 10 `"jvm"`, the word layer `"words"`), what the last layer needs (`"fonts"`,
-    /// `"base64"`, `"zstd"`, or `"containers"` and what its header names: `"xz"`, `"zstd"`,
-    /// `"corrections"`), and `"cm"` where the core delta (whole, one of its segments, or the word
-    /// layer's) codes literals by context mixing; then the same of a segmented core delta's
-    /// archive entries (a streamed archive's changed entries). Not listed: what the deltas inside
-    /// a font, base64 or container layer and filter 14's rows need; their headers are checked as
-    /// the decoders check them, and a decoder lacking a feature one of them needs names it when
-    /// it meets it.
+    /// what the layers on the way to the core delta need (`"containers"` and `"jvm"` for the
+    /// renumbering of DEX and Java class files inside compressed archives, `"jvm"` for that of a
+    /// DEX file, `"words"` for the word layer), what the last layer needs (`"fonts"`, `"base64"`,
+    /// `"zstd"`, or `"containers"` and what its header names: `"xz"`, `"zstd"`, `"corrections"`),
+    /// and `"cm"` where the core delta (whole, one of its segments, or the word layer's) codes
+    /// literals by context mixing; then the same of a segmented core delta's archive entries (a
+    /// streamed archive's changed entries). Not listed: what the deltas inside a font, base64 or
+    /// container layer and the call-site layer's rows (executables' tables) need; their headers
+    /// are checked as the decoders check them, and a decoder lacking a feature one of them needs
+    /// names it when it meets it.
     pub features: Vec<&'static str>,
 }
 
 /// What `delta`, made against `base_len` bytes (the version just before the new one), needs
-/// and rebuilds, read from its headers in one walk: nothing is decoded. Besides the report it
-/// allocates only scratch lists of what the headers count (the inner deltas the layer grammar
-/// walks, a history layer's versions, filter 5's maps), in proportion to the delta's length.
+/// and rebuilds, read from its headers: nothing is decoded. The headers are read in a few passes
+/// (the layer grammar, the lengths, the features), each in time linear in the delta's length.
+/// Besides the report it allocates only scratch lists of what the headers count (the inner
+/// deltas the layer grammar walks, a history layer's versions, a container's manifest, the maps
+/// of DEX and Java class files in archives), in proportion to the delta's length.
 ///
 /// ```
 /// let base = b"version one\n".repeat(100);

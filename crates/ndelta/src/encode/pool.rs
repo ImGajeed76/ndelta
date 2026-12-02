@@ -154,8 +154,11 @@ pub(crate) fn lending<R>(kept: &mut Kept, encode: impl FnOnce() -> R) -> R {
         fn drop(&mut self) {
             #[cfg(feature = "std")]
             LENDING.set(false);
-            self.0.pool = with_lent(Option::take).unwrap_or_default();
+            // The tables back first: the slot, once free, may be another encode's at once.
             with_spare(|spare| core::mem::swap(spare, &mut self.0.slots));
+            #[cfg(all(test, not(feature = "std")))]
+            between_tests::run();
+            self.0.pool = with_lent(Option::take).unwrap_or_default();
         }
     }
     #[cfg(not(feature = "std"))]
@@ -321,5 +324,57 @@ mod lent_slot_tests {
         });
         let capacities = |kept: &Kept| kept.pool.bytes.iter().map(Vec::capacity).collect::<Vec<_>>();
         assert_eq!((capacities(&first), capacities(&second)), (vec![1000], vec![2000]));
+    }
+}
+
+/// Another encode's lending started between the two steps of [`lending`]'s giving back, and
+/// ended after it (without `std` the program has one slot, which any thread's encode may take).
+#[cfg(all(test, not(feature = "std")))]
+mod between_tests {
+    extern crate std;
+    use super::*;
+    use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+    static ARMED: AtomicBool = AtomicBool::new(false);
+    /// 1: the first encode is between its steps; 2: the second is lending; 3: the first is done.
+    static STAGE: AtomicU8 = AtomicU8::new(0);
+
+    fn wait_for(stage: u8) {
+        while STAGE.load(Ordering::Acquire) != stage {
+            core::hint::spin_loop();
+        }
+    }
+
+    /// In the first encode's giving back: lets the second start, and waits until it lends.
+    pub(super) fn run() {
+        if ARMED.swap(false, Ordering::AcqRel) {
+            STAGE.store(1, Ordering::Release);
+            wait_for(2);
+        }
+    }
+
+    /// An encode that starts lending while the first gives back keeps its own spare tables, and
+    /// the first its own (council round 3: Neon L2). Before, the slot was free before the tables
+    /// were back: the two exchanged them.
+    #[test]
+    fn an_encode_lending_meanwhile_keeps_its_own_tables() {
+        let mut first = Kept::default();
+        first.slots.push((Vec::with_capacity(100), 1, 1));
+        let mut second = Kept::default();
+        second.slots.push((Vec::with_capacity(200), 2, 2));
+        ARMED.store(true, Ordering::Release);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                wait_for(1);
+                lending(&mut second, || {
+                    STAGE.store(2, Ordering::Release);
+                    wait_for(3);
+                });
+            });
+            lending(&mut first, || {});
+            STAGE.store(3, Ordering::Release);
+        });
+        let tables = |kept: &Kept| kept.slots.iter().map(|t| (t.0.capacity(), t.1)).collect::<std::vec::Vec<_>>();
+        assert_eq!((tables(&first), tables(&second)), (std::vec![(100, 1)], std::vec![(200, 2)]));
     }
 }

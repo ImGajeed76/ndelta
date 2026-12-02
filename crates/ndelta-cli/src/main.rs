@@ -422,7 +422,8 @@ fn decode(a: &Args, base_path: &Path, delta_path: &Path) -> Result<(), Failure> 
     decoded(a, &name, (base_len as u64, delta_len, written), from_stdin, start.elapsed().as_secs_f64())
 }
 
-/// NEW as the stream encoder reads it, noting whether a read failed.
+/// NEW as the stream encoder reads it, noting whether a read failed (an interrupted one is tried
+/// again).
 struct Reading<R> {
     inner: R,
     failed: bool,
@@ -430,7 +431,12 @@ struct Reading<R> {
 
 impl<R: Read> Read for Reading<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.inner.read(buf).inspect_err(|_| self.failed = true)
+        loop {
+            match self.inner.read(buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                read => return read.inspect_err(|_| self.failed = true),
+            }
+        }
     }
 }
 
@@ -767,5 +773,39 @@ mod tests {
         let text = format_info(false, 128, None, true, &layers, &["containers", "zstd"], 1);
         assert!(text.contains("unknown without the optional parts\n"), "{text}");
         assert!(text.contains("containers, zstd"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod reading_tests {
+    use super::*;
+
+    /// A read the system interrupts is tried again: it is no failed read of NEW, which would
+    /// name NEW for a later error of the encoder's (council round 3: Opus nit).
+    #[test]
+    fn an_interrupted_read_is_tried_again() {
+        struct Interrupting(bool);
+        impl Read for Interrupting {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if std::mem::replace(&mut self.0, false) {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                buf[0] = 7;
+                Ok(1)
+            }
+        }
+        struct Failing;
+        impl Read for Failing {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::PermissionDenied.into())
+            }
+        }
+        let mut new = Reading { inner: Interrupting(true), failed: false };
+        let mut buf = [0u8; 4];
+        assert_eq!(new.read(&mut buf).ok(), Some(1));
+        assert!(!new.failed);
+        let mut new = Reading { inner: Failing, failed: false };
+        assert!(new.read(&mut buf).is_err());
+        assert!(new.failed);
     }
 }
