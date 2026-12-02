@@ -955,6 +955,7 @@ fn layer_cases() -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
 }
 
 /// The cases: name, base, new.
+#[cfg(feature = "std")]
 fn cases() -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
     let base = text(1, 700);
     let mut one = base.clone();

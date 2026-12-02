@@ -356,8 +356,36 @@ mod between_tests {
     /// An encode that starts lending while the first gives back keeps its own spare tables, and
     /// the first its own (council round 3: Neon L2). Before, the slot was free before the tables
     /// were back: the two exchanged them.
+    ///
+    /// It runs alone in a process of its own (this test program run again for this test only):
+    /// without `std` the program has one slot, and another test's encode that held it when the
+    /// hook was armed ran the hook in its own giving back and took the stages over: this test then
+    /// waited for ever (council round 4: Sol M1). The process is given 10 minutes.
     #[test]
     fn an_encode_lending_meanwhile_keeps_its_own_tables() {
+        const ALONE: &str = "NDELTA_TEST_LENDING_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let name = std::format!("{}::an_encode_lending_meanwhile_keeps_its_own_tables", module_path!().split_once("::").map_or("", |(_, m)| m));
+            let mut child = std::process::Command::new(std::env::current_exe().expect("this test program"))
+                .args([name.as_str(), "--exact", "--test-threads=1"])
+                .env(ALONE, "1")
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("the test program run again");
+            let start = std::time::Instant::now();
+            while child.try_wait().expect("the test's process").is_none() {
+                if start.elapsed() > std::time::Duration::from_secs(600) {
+                    let _ = child.kill();
+                    panic!("the test's process did not end in 10 minutes");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let out = child.wait_with_output().expect("the test's output");
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{}{said}{}", out.status, String::from_utf8_lossy(&out.stderr));
+            return;
+        }
         let mut first = Kept::default();
         first.slots.push((Vec::with_capacity(100), 1, 1));
         let mut second = Kept::default();
@@ -374,7 +402,33 @@ mod between_tests {
             lending(&mut first, || {});
             STAGE.store(3, Ordering::Release);
         });
-        let tables = |kept: &Kept| kept.slots.iter().map(|t| (t.0.capacity(), t.1)).collect::<std::vec::Vec<_>>();
-        assert_eq!((tables(&first), tables(&second)), (std::vec![(100, 1)], std::vec![(200, 2)]));
+        let tables = |kept: &Kept| kept.slots.iter().map(|t| (t.0.capacity(), t.1)).collect::<Vec<_>>();
+        assert_eq!((tables(&first), tables(&second)), (vec![(100, 1)], vec![(200, 2)]));
+    }
+
+    /// The test above ends while another encode holds the slot (council round 4: Sol M1). Before,
+    /// its first encode then ran without lending and the hook never ran for it: it waited for ever.
+    #[test]
+    fn the_lending_test_ends_while_another_encode_holds_the_slot() {
+        let (held, done) = (AtomicBool::new(false), AtomicBool::new(false));
+        let mut other = Kept::default();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                lending(&mut other, || {
+                    held.store(true, Ordering::Release);
+                    while !done.load(Ordering::Acquire) {
+                        std::thread::yield_now();
+                    }
+                });
+            });
+            while !held.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            let ended = std::panic::catch_unwind(an_encode_lending_meanwhile_keeps_its_own_tables);
+            done.store(true, Ordering::Release);
+            if let Err(panic) = ended {
+                std::panic::resume_unwind(panic);
+            }
+        });
     }
 }
