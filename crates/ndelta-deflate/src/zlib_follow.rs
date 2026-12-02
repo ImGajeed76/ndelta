@@ -579,7 +579,8 @@ const fn piece_size(len: usize) -> usize {
 /// base's token is not the stream's (in the parse of the piece that met it). The pieces are
 /// followed by `map(n, f)`, which must return `f(0)`, …, `f(n - 1)` in order (on any
 /// threads): the same tokens on any. `None` for settings without lazy matching, a text of 4
-/// GiB or more, or exceptions a decoder did not meet.
+/// GiB or more, exceptions a decoder did not meet, or a `check` whose blocks are not as an
+/// inflate makes them.
 pub fn follow_tokens<'a, M>(plain: &'a [u8], s: Settings, base: &Following<'_>, check: Option<&Stream>, exceptions: &[u32], map: M) -> Option<Followed>
 where
     M: Fn(usize, &(dyn Fn(usize) -> Piece<'a> + Sync)) -> Vec<Piece<'a>>,
@@ -595,7 +596,9 @@ fn follow_in_windows<'a, const COUNT: bool, M>(plain: &'a [u8], s: Settings, bas
 where
     M: Fn(usize, &(dyn Fn(usize) -> Piece<'a> + Sync)) -> Vec<Piece<'a>>,
 {
-    if !s.valid() || !lazy(s) || u32::try_from(plain.len()).is_err() {
+    // A check (a caller's stream: every field is public) whose blocks are not as an inflate makes
+    // them is refused, not indexed past.
+    if !s.valid() || !lazy(s) || u32::try_from(plain.len()).is_err() || check.is_some_and(|c| !crate::inflate::well_formed(c)) {
         return None;
     }
     let n = plain.len();

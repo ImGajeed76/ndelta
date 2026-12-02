@@ -157,6 +157,54 @@ pub fn inflate_packed(data: &[u8], limit: usize) -> Result<Vec<u32>, Error> {
     Inflater::<false, true>::new(data, limit, None).run().map(|r| r.1)
 }
 
+/// Whether `stream` is made as an inflate makes one ([`inflate_tokens`]), as far as the code
+/// that takes a caller's stream relies on it: the blocks take the tokens in order, each once (a
+/// stored block none, where it is); each block's text is where it makes it, and the blocks make
+/// the plain text, no more and no less (counted in 64 bits: stored blocks could sum past a 32-bit
+/// position); copies of 3 to 258 bytes from 1 to 32,768 back; a dynamic block's header of 257 to
+/// 286 literal/length codes, 1 to 30 distance codes and 4 to 19 code-length codes, its lengths as
+/// many as those codes. A caller's stream (every field is public) that is not is refused rather
+/// than indexed past (the corrections, [`find_recipe`](crate::zlib::find_recipe),
+/// [`follow_tokens`](crate::zlib::follow_tokens)' check).
+pub(crate) fn well_formed(stream: &Stream) -> bool {
+    // The next token a block takes, and the bytes the blocks make.
+    let (mut next, mut made) = (0usize, 0u64);
+    let blocks = stream.blocks.iter().all(|b| {
+        let from = made;
+        let header = match &b.coding {
+            Coding::Stored { len, .. } => {
+                made += u64::from(*len);
+                b.tokens.is_empty()
+            }
+            Coding::Fixed => true,
+            Coding::Dynamic(h) => {
+                (257..=286).contains(&h.lit_codes)
+                    && (1..=30).contains(&h.dist_codes)
+                    && (4..=19).contains(&h.cl_codes)
+                    && h.lengths.len() == usize::from(h.lit_codes) + usize::from(h.dist_codes)
+            }
+        };
+        let in_order = b.tokens.start == next;
+        next = b.tokens.end;
+        let copy = |t: &Token| match *t {
+            Token::Literal(_) => {
+                made += 1;
+                true
+            }
+            Token::Copy { len, dist } => {
+                made += u64::from(len);
+                (3..=258).contains(&len) && (1..=32_768).contains(&dist)
+            }
+        };
+        header
+            && in_order
+            && stream.tokens.get(b.tokens.clone()).is_some_and(|tokens| tokens.iter().all(copy))
+            && b.plain.start as u64 == from
+            && b.plain.end as u64 == made
+    });
+    blocks && next == stream.tokens.len() && made == stream.plain.len() as u64
+}
+
 /// A token packed into 32 bits: a literal's byte, or `COPY | len << 16 | dist`.
 #[must_use]
 pub const fn pack(t: Token) -> u32 {

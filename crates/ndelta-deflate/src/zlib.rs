@@ -584,7 +584,8 @@ pub fn reproduces_recipe(plain: &[u8], recipe: Recipe, stream: &[u8]) -> bool {
 
 /// The recipe that rebuilds an inflated stream: zlib's settings ([`find_inflated`]), or for a
 /// stream with an empty stored block every so many plain bytes, deflated in pieces of that
-/// size (with or without dictionaries).
+/// size (with or without dictionaries). `None` also for a stream whose blocks are not as an
+/// inflate makes them.
 #[must_use]
 pub fn find_recipe(inflated: &Stream, stream: &[u8]) -> Option<Recipe> {
     find_recipe_with(inflated, stream, usize::MAX, |n, f| (0..n).map(f).collect())
@@ -606,6 +607,11 @@ where
 {
     if let Some((settings, steps)) = find_inflated_counted(inflated, stream, piece_size, map) {
         return Some((Recipe { settings, chunks: None }, steps));
+    }
+    // The pieces are found by the blocks' positions: a caller's stream (every field is public)
+    // whose blocks are not where an inflate puts them is refused, not indexed past.
+    if !crate::inflate::well_formed(inflated) {
+        return None;
     }
     let markers: Vec<usize> = inflated
         .blocks
