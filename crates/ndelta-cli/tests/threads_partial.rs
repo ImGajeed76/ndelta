@@ -5,7 +5,8 @@
 //! `decode --list` give what they give on one thread. Each runs in a user namespace of its own,
 //! where the soft `RLIMIT_NPROC` counts only its threads, set to its one thread + N (N = 0, 1, 2,
 //! 3, 7; ndelta's `threads_partial.rs` checks that exactly N then start). Where the system offers
-//! no such namespace the test says so and passes.
+//! no such namespace the test says so and passes, or fails where `NDELTA_TEST_THREADS_LIMITED` is
+//! set (the gate).
 
 #![cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"), any(target_pointer_width = "64", target_env = "musl")))]
 #![allow(clippy::unwrap_used, clippy::print_stderr, unsafe_code)]
@@ -106,7 +107,10 @@ fn ndelta(args: &[&str], more: Option<u64>) -> Option<Output> {
     match c.output() {
         Ok(out) => Some(out),
         Err(e) if more.is_some() => {
-            eprintln!("skipped: no user namespace of our own: {e}");
+            // Said past the test harness's capture, and a failure where `NDELTA_TEST_THREADS_LIMITED`
+            // is set (the gate: the guard runs wherever the gate runs, council round 4: Opus L1).
+            assert!(std::env::var_os("NDELTA_TEST_THREADS_LIMITED").is_none(), "NDELTA_TEST_THREADS_LIMITED is set, and no user namespace of our own: {e}");
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("skipped: no user namespace of our own: {e}\n").as_bytes());
             None
         }
         Err(e) => panic!("{e}"),

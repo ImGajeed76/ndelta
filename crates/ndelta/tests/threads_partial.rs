@@ -9,7 +9,7 @@
 //! the soft `RLIMIT_NPROC` counts only that process's threads; the limit is set to the threads
 //! running + N (and the count checked by starting threads until one is refused), then lifted.
 //! Where the system offers no such namespace, or does not refuse (privileged), the test says so
-//! and passes.
+//! and passes, or fails where `NDELTA_TEST_THREADS_LIMITED` is set (the gate).
 
 #![cfg(all(
     feature = "std",
@@ -48,6 +48,10 @@ mod limit {
     const O_WRONLY: i32 = 1;
 
     const CHILD: &str = "NDELTA_TEST_THREADS_PARTIAL";
+    /// Set: a test that cannot limit threads fails rather than skips.
+    const REQUIRED: &str = "NDELTA_TEST_THREADS_LIMITED";
+    /// Set: the tests act as where the system offers no user namespace (to test [`skipped`]).
+    const NO_NAMESPACE: &str = "NDELTA_TEST_THREADS_NO_NAMESPACE";
 
     /// Writes `bytes` to the file at `path`, with system calls only (between fork and exec).
     fn put(path: &core::ffi::CStr, bytes: &[u8]) -> std::io::Result<()> {
@@ -88,10 +92,15 @@ mod limit {
     }
 
     /// Runs `test` of this file again in a child process in a namespace of its own; returns
-    /// whether this is that child. A system without such namespaces: the test is skipped.
+    /// whether this is that child. A system without such namespaces, or that does not refuse: the
+    /// test is skipped ([`skipped`]).
     pub(crate) fn in_child(test: &str) -> bool {
         if std::env::var_os(CHILD).is_some() {
             return true;
+        }
+        if std::env::var_os(NO_NAMESPACE).is_some() {
+            skipped("no user namespace of our own (as asked)");
+            return false;
         }
         let mut c = std::process::Command::new(std::env::current_exe().unwrap());
         c.args(["--exact", test, "--nocapture", "--test-threads=1"]).env(CHILD, "1");
@@ -102,12 +111,20 @@ mod limit {
                 assert!(out.status.success(), "child: {}\n{stdout}\n{stderr}", out.status);
                 println!("{stdout}");
                 if !stdout.contains("threads limited exactly") {
-                    eprintln!("skipped: the system did not refuse threads (privileged?)\n{stdout}");
+                    skipped(&format!("the system did not refuse threads (privileged?)\n{stdout}"));
                 }
             }
-            Err(e) => eprintln!("skipped: no user namespace of our own: {e}"),
+            Err(e) => skipped(&format!("no user namespace of our own: {e}")),
         }
         false
+    }
+
+    /// A test that could not limit threads: said past the test harness's capture (seen in a quiet
+    /// run), and a failure where `NDELTA_TEST_THREADS_LIMITED` is set (the gate: the guard runs
+    /// wherever the gate runs, council round 4: Opus L1).
+    fn skipped(why: &str) {
+        assert!(std::env::var_os(REQUIRED).is_none(), "{REQUIRED} is set, and the test could not limit threads: {why}");
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("skipped: {why}\n").as_bytes());
     }
 
     /// This process's threads.
@@ -371,6 +388,69 @@ fn work_goes_on_where_some_threads_are_refused() {
         }
     }
     println!("threads limited exactly");
+}
+
+/// A decode asked for its threads reads no segments ahead to plan them: their count does not
+/// depend on the segments' work. Before, 16 threads asked for held 32 segments' bodies (the whole
+/// of this delta) before the first worker started, also where the system then started none
+/// (council round 4: Sol L1). The bodies here are as large as the segments (noise).
+#[test]
+fn bodies_are_not_read_ahead_where_threads_are_asked() {
+    if !limit::in_child("bodies_are_not_read_ahead_where_threads_are_asked") {
+        return;
+    }
+    let limit = limit::Limit::new();
+    let (base, new) = (noise(1 << 20, 11), noise(8 << 20, 12));
+    let segment = 256 << 10;
+    let mut delta = Vec::new();
+    let limits = Limits::new().stream_segment_log(18);
+    ndelta::encode_stream(&base[..], &new[..], new.len() as u64, &mut delta, Options::level(1).threads(1).limits(limits)).unwrap();
+    assert!(delta.len() > new.len(), "the bodies are as large as the segments: {}", delta.len());
+    let decode = |threads: usize| {
+        let mut out = Vec::with_capacity(new.len());
+        let held = peak(|| {
+            ndelta::decode_stream(&base, &delta[..], &mut out, DecodeOptions::default().threads(threads)).unwrap();
+        });
+        assert!(out == new, "decoded");
+        held
+    };
+    let one = decode(1);
+    println!("16 threads, none refused: {} bytes held at most", decode(16));
+    for more in [0, 1] {
+        if !limit.allow(more) {
+            return;
+        }
+        let held = decode(16);
+        limit.lift();
+        // A segment's body and its decoded bytes for each segment in flight: on one thread one,
+        // with one worker two ahead (`decode_ahead`) and the one read next.
+        let bound = one + 2 * (2 * more + 1) * segment;
+        println!("{more} threads started: {held} bytes held at most ({one} on one thread, bound {bound})");
+        assert!(held <= bound, "{more} threads started: {held} bytes held, more than {bound}");
+    }
+    println!("threads limited exactly");
+}
+
+/// A test that cannot limit threads says so past the test harness's capture, and fails where the
+/// gate asks for the limit (`NDELTA_TEST_THREADS_LIMITED`): before, it passed in silence, and the
+/// guard did not run where the system offered no user namespace (council round 4: Opus L1).
+#[test]
+fn a_test_that_cannot_limit_threads_is_seen() {
+    let run = |required: bool| {
+        let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+        c.args(["--exact", "work_goes_on_where_some_threads_are_refused", "--test-threads=1"]).env("NDELTA_TEST_THREADS_NO_NAMESPACE", "1");
+        if required {
+            c.env("NDELTA_TEST_THREADS_LIMITED", "1");
+        } else {
+            c.env_remove("NDELTA_TEST_THREADS_LIMITED");
+        }
+        let out = c.output().unwrap();
+        (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    };
+    let (passed, said) = run(false);
+    assert!(passed && said.contains("1 passed") && said.contains("skipped: no user namespace of our own"), "{said}");
+    let (passed, said) = run(true);
+    assert!(!passed && said.contains("NDELTA_TEST_THREADS_LIMITED is set"), "{said}");
 }
 
 /// Bytes allocated and not freed yet, and the most since `PEAK` was last set.

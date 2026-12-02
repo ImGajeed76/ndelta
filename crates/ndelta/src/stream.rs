@@ -1680,13 +1680,16 @@ fn decode_ahead(threads: usize, segment: usize) -> usize {
 /// decoders give back the parts they have read for the last time as they go.
 /// The first segments of `segments`, read ahead of decoding while enough of them (twice the
 /// threads that may decode them) to say how long a segment takes; their work; and the fault that
-/// stopped the reading, if one did.
+/// stopped the reading, if one did. None where the threads were asked for
+/// ([`DecodeOptions::threads`]): their count does not depend on the work ([`crate::decode_threads`]),
+/// and 16 threads asked for held 32 segments' bodies before the first worker started, also where
+/// the system then started none (council round 4: Sol L1).
 fn read_ahead<'a>(
     next: &mut impl FnMut() -> io::Result<Option<Segment<'a>>>,
     segments: usize,
     sign: Option<&Signing>,
 ) -> (VecDeque<Segment<'a>>, u64, Option<io::Error>) {
-    let cap = crate::decode_thread_cap(segments);
+    let cap = if crate::asked_threads() == 0 { crate::decode_thread_cap(segments) } else { 1 };
     let (mut first, mut work) = (VecDeque::new(), 0);
     while cap > 1 && first.len() < segments.min(2 * cap) {
         match next() {

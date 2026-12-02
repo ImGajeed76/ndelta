@@ -4,7 +4,8 @@
 //! may start (N = 0, 1, 2, 3, 7): the test runs again in a child process in a user namespace of
 //! its own, where the soft `RLIMIT_NPROC` counts only that process's threads (as the library's
 //! `threads_partial.rs`). Where the system offers no such namespace, or does not refuse
-//! (privileged), the test says so and passes.
+//! (privileged), the test says so and passes, or fails where `NDELTA_TEST_THREADS_LIMITED` is set
+//! (the gate).
 
 #![cfg(all(
     feature = "std",
@@ -41,6 +42,10 @@ mod limit {
     const O_WRONLY: i32 = 1;
 
     const CHILD: &str = "NDELTA_TEST_THREADS_PARTIAL";
+    /// Set: a test that cannot limit threads fails rather than skips.
+    const REQUIRED: &str = "NDELTA_TEST_THREADS_LIMITED";
+    /// Set: the tests act as where the system offers no user namespace (to test [`skipped`]).
+    const NO_NAMESPACE: &str = "NDELTA_TEST_THREADS_NO_NAMESPACE";
 
     /// Writes `bytes` to the file at `path`, with system calls only (between fork and exec).
     fn put(path: &core::ffi::CStr, bytes: &[u8]) -> std::io::Result<()> {
@@ -81,10 +86,15 @@ mod limit {
     }
 
     /// Runs `test` of this file again in a child process in a namespace of its own; returns
-    /// whether this is that child. A system without such namespaces: the test is skipped.
+    /// whether this is that child. A system without such namespaces, or that does not refuse: the
+    /// test is skipped ([`skipped`]).
     pub(crate) fn in_child(test: &str) -> bool {
         if std::env::var_os(CHILD).is_some() {
             return true;
+        }
+        if std::env::var_os(NO_NAMESPACE).is_some() {
+            skipped("no user namespace of our own (as asked)");
+            return false;
         }
         let mut c = std::process::Command::new(std::env::current_exe().unwrap());
         c.args(["--exact", test, "--nocapture", "--test-threads=1"]).env(CHILD, "1");
@@ -95,12 +105,20 @@ mod limit {
                 assert!(out.status.success(), "child: {}\n{stdout}\n{stderr}", out.status);
                 println!("{stdout}");
                 if !stdout.contains("threads limited exactly") {
-                    eprintln!("skipped: the system did not refuse threads (privileged?)\n{stdout}");
+                    skipped(&format!("the system did not refuse threads (privileged?)\n{stdout}"));
                 }
             }
-            Err(e) => eprintln!("skipped: no user namespace of our own: {e}"),
+            Err(e) => skipped(&format!("no user namespace of our own: {e}")),
         }
         false
+    }
+
+    /// A test that could not limit threads: said past the test harness's capture (seen in a quiet
+    /// run), and a failure where `NDELTA_TEST_THREADS_LIMITED` is set (the gate: the guard runs
+    /// wherever the gate runs, council round 4: Opus L1).
+    fn skipped(why: &str) {
+        assert!(std::env::var_os(REQUIRED).is_none(), "{REQUIRED} is set, and the test could not limit threads: {why}");
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("skipped: {why}\n").as_bytes());
     }
 
     /// This process's threads.
