@@ -1927,14 +1927,21 @@ pub fn corrections_if_up_to(stream: &Stream, raw: &[u8], base: Option<&Base<'_>>
 }
 
 /// Whether `stream` is made as an inflate makes one ([`inflate_tokens`]), as far as the
-/// corrections rely on it: every coded block's tokens within the stream's, its copies of 3 to 258
-/// bytes from 1 to 32,768 back, a dynamic block's header of 257 to 286 literal/length codes, 1 to
-/// 30 distance codes and 4 to 19 code-length codes, its lengths as many as those codes. A caller's
-/// stream (every field is public) that is not is refused rather than indexed past.
+/// corrections rely on it: the coded blocks take the tokens in order, each once; the blocks make
+/// the plain text, no more and no less (counted in 64 bits: stored blocks could sum past a 32-bit
+/// position); copies of 3 to 258 bytes from 1 to 32,768 back; a dynamic block's header of 257 to
+/// 286 literal/length codes, 1 to 30 distance codes and 4 to 19 code-length codes, its lengths as
+/// many as those codes. A caller's stream (every field is public) that is not is refused rather
+/// than indexed past.
 fn well_formed(stream: &Stream) -> bool {
-    stream.blocks.iter().all(|b| {
+    // The next token a coded block takes, and the bytes the blocks make.
+    let (mut next, mut made) = (0usize, 0u64);
+    let blocks = stream.blocks.iter().all(|b| {
         let header = match &b.coding {
-            Coding::Stored { .. } => return true,
+            Coding::Stored { len, .. } => {
+                made += u64::from(*len);
+                return true;
+            }
             Coding::Fixed => true,
             Coding::Dynamic(h) => {
                 (257..=286).contains(&h.lit_codes)
@@ -1943,12 +1950,21 @@ fn well_formed(stream: &Stream) -> bool {
                     && h.lengths.len() == usize::from(h.lit_codes) + usize::from(h.dist_codes)
             }
         };
+        let in_order = b.tokens.start == next;
+        next = b.tokens.end;
         let copy = |t: &Token| match *t {
-            Token::Literal(_) => true,
-            Token::Copy { len, dist } => (3..=258).contains(&len) && (1..=32_768).contains(&dist),
+            Token::Literal(_) => {
+                made += 1;
+                true
+            }
+            Token::Copy { len, dist } => {
+                made += u64::from(len);
+                (3..=258).contains(&len) && (1..=32_768).contains(&dist)
+            }
         };
-        header && stream.tokens.get(b.tokens.clone()).is_some_and(|tokens| tokens.iter().all(copy))
-    })
+        header && in_order && stream.tokens.get(b.tokens.clone()).is_some_and(|tokens| tokens.iter().all(copy))
+    });
+    blocks && next == stream.tokens.len() && made == stream.plain.len() as u64
 }
 
 /// How many finalists a stream of `n` bytes of plain text has coded in full: all of a short
