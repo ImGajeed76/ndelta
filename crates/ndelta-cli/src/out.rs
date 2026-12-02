@@ -187,6 +187,9 @@ pub(crate) struct Output {
     closed: bool,
     /// A write failed (as opposed to a read of an input).
     write_failed: bool,
+    /// The last write was interrupted (`ErrorKind::Interrupted`), which the writer may try again:
+    /// a failure only if no write succeeds after it.
+    interrupted: bool,
     /// Where the bytes written are counted (progress).
     counted: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 }
@@ -410,7 +413,7 @@ impl Output {
         let path = match out {
             Out::Default if io::stdout().is_terminal() => return Err(terminal(command)),
             Out::Default | Out::Stdout => {
-                return Ok(Self { sink: Sink::Stdout(io::BufWriter::new(io::stdout().lock())), name: "stdout".to_owned(), closed: false, write_failed: false, counted: None });
+                return Ok(Self { sink: Sink::Stdout(io::BufWriter::new(io::stdout().lock())), name: "stdout".to_owned(), closed: false, write_failed: false, interrupted: false, counted: None });
             }
             Out::File(path) => path,
         };
@@ -418,7 +421,7 @@ impl Output {
             Prepared::Temp(file, temp) => Sink::Temp { file: Some(io::BufWriter::new(file)), temp },
             Prepared::Direct(file) => Sink::Direct(io::BufWriter::new(file)),
         };
-        Ok(Self { sink, name: path.display().to_string(), closed: false, write_failed: false, counted: None })
+        Ok(Self { sink, name: path.display().to_string(), closed: false, write_failed: false, interrupted: false, counted: None })
     }
 
     /// Counts the bytes written into `counter` (for progress).
@@ -449,9 +452,11 @@ impl Output {
         self.closed
     }
 
-    /// Whether a write to this output failed: an error from the library is then the output's.
+    /// Whether a write to this output failed: an error from the library is then the output's. An
+    /// interrupted write tried again with success is no failure (council round 4: Sol L2: a later
+    /// error reading the delta was put down to the output).
     pub(crate) const fn write_failed(&self) -> bool {
-        self.write_failed
+        self.write_failed || self.interrupted
     }
 
     /// Flushes the output and puts a file in place (its temporary file removed if either
@@ -530,10 +535,14 @@ impl Write for Output {
 
 impl Output {
     fn note<T>(&mut self, r: io::Result<T>) -> io::Result<T> {
-        if let Err(e) = &r {
-            self.write_failed = true;
-            if e.kind() == io::ErrorKind::BrokenPipe && matches!(self.sink, Sink::Stdout(_)) {
-                self.closed = true;
+        match &r {
+            Ok(_) => self.interrupted = false,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => self.interrupted = true,
+            Err(e) => {
+                self.write_failed = true;
+                if e.kind() == io::ErrorKind::BrokenPipe && matches!(self.sink, Sink::Stdout(_)) {
+                    self.closed = true;
+                }
             }
         }
         r
@@ -737,5 +746,29 @@ mod tests {
     #[test]
     fn json_escapes() {
         assert_eq!(json_string("a\"b\\c\n\u{1}é"), "\"a\\\"b\\\\c\\n\\u0001é\"");
+    }
+}
+
+#[cfg(test)]
+mod interrupted_tests {
+    use super::*;
+
+    /// A write the system interrupts and the writer tries again with success is no failed write:
+    /// a later error reading DELTA is DELTA's, not the output's (council round 4: Sol L2). An
+    /// interrupted write not tried again, or any other error, is the output's.
+    #[test]
+    fn an_interrupted_write_tried_again_is_no_failure() {
+        let path = std::env::temp_dir().join(format!("ndelta-interrupted-write-{}", std::process::id()));
+        let Ok(mut out) = Output::open(&Out::File(path.clone()), Command::Decode, &[], true) else { panic!("a scratch output") };
+        let interrupted = || io::Result::<usize>::Err(io::ErrorKind::Interrupted.into());
+        assert!(out.note(interrupted()).is_err());
+        assert!(out.write_failed(), "interrupted, not tried again");
+        assert_eq!(out.write(b"tried again").ok(), Some(11));
+        assert!(!out.write_failed(), "interrupted, then written");
+        assert!(out.note(io::Result::<usize>::Err(io::ErrorKind::PermissionDenied.into())).is_err());
+        assert!(out.note(Ok(0)).is_ok());
+        assert!(out.write_failed(), "a failed write stays failed");
+        drop(out);
+        let _ = fs::remove_file(&path);
     }
 }
