@@ -445,7 +445,7 @@ impl DecodeOptions {
     /// Everything else whose size the delta sets is taken from one budget of `bytes` for the
     /// call, whole for each step and before it is allocated: a container's scan of a base another
     /// layer made rather than the caller's bytes untouched (a filter's copy or the base it filters
-    /// in place, filter 10's remapped copy, the word layer's rewritten base, the call-site rows,
+    /// in place, a DEX base renumbered as the new file, the word layer's rewritten base, the call-site rows,
     /// a history's versions joined or rebuilt, base64's expanded base, a font's transformed one:
     /// its copy and chunk index, and three
     /// times its streams' plain text, a stream stopped past a third of what is left), its inner
@@ -966,7 +966,7 @@ impl Options {
     }
 
     /// Whether the page hashes of signed Mach-O executables are left out of the delta and
-    /// computed again by the decoder (filter 8), where that saves bytes: SHA-256 over the
+    /// computed again by the decoder, where that saves bytes: SHA-256 over the
     /// whole image, about as long as decoding a level 3 delta of it. By default from level 3
     /// (at level 3 weighed against its decoding time, by size alone above); `true` at any level
     /// (by size alone where the level would not take it), `false` at none.
