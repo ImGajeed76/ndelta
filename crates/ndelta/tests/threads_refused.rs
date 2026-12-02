@@ -5,7 +5,7 @@
 //! undone in place, `decode_stream_mut`), each asked for 8 threads in a child process whose
 //! threads are refused.
 
-#![cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"), any(target_pointer_width = "64", target_env = "musl")))]
+#![cfg(all(feature = "std", target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"), any(target_pointer_width = "64", target_env = "musl")))]
 #![allow(clippy::unwrap_used, clippy::print_stdout, unsafe_code)]
 
 use ndelta::{DecodeOptions, Limits, Options};

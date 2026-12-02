@@ -1303,7 +1303,7 @@ fn undo_in_order(
         crate::segment_work(layout, body, units.saturating_mul(segment)) + hash_work(sign, units.saturating_mul(segment))
     });
     let mut threads = crate::decode_threads(parts.len(), (parts.len(), work.sum()));
-    let ahead = decode_ahead(threads, segment);
+    let mut ahead = decode_ahead(threads, segment);
     // The longest segment.
     let widest = parts.iter().map(|p| p.3).max().unwrap_or(0).saturating_mul(segment).min(size);
     let buffers = crate::Buffers::default();
@@ -1344,7 +1344,9 @@ fn undo_in_order(
             invalid(earlier.unwrap_or(e))
         };
         'segments: while next < parts.len() {
-            if threads == 1 {
+            // On this thread once one is left, but never while segments are with a worker: those
+            // are taken below first.
+            if threads == 1 && decoding == 0 {
                 let k = order.pop_front().ok_or_else(|| invalid(Error::Corrupt))?;
                 let part = decode(k).map_err(|e| first_fault(k, e, &ready, next))?;
                 ready.insert(k, part);
@@ -1376,8 +1378,10 @@ fn undo_in_order(
                             workers += 1;
                         } else {
                             // The system starts no more threads: those running take the
-                            // segments, or (none yet) this one, as on one thread.
+                            // segments (as far ahead as for them), or (none yet) this one, as on
+                            // one thread.
                             threads = workers.max(1);
+                            ahead = decode_ahead(threads, segment);
                             if workers == 0 {
                                 order.push_front(k);
                                 continue 'segments;
@@ -1739,7 +1743,7 @@ fn decode_in_order<'a>(
     // Workers decode segments while this thread reads the delta and writes the decoded
     // segments in order: writing a 127 MB binary after each batch of segments, with the
     // workers idle, took as long as decoding it (L1 to a file 0.17 s, to /dev/null 0.09).
-    let ahead = decode_ahead(threads, segment);
+    let mut ahead = decode_ahead(threads, segment);
     let buffers = crate::Buffers::default();
     let (jobs, queue) = mpsc::channel::<(usize, usize, Segment<'a>)>();
     let queue = Mutex::new(queue);
@@ -1797,10 +1801,13 @@ fn decode_in_order<'a>(
                                 }
                             });
                             // The system starts no more threads: those running take the
-                            // segments, or (none yet) this one.
-                            match spawned {
-                                Ok(_) => workers += 1,
-                                Err(_) => threads = workers,
+                            // segments (as far ahead as for them), or (none yet) this one, a
+                            // segment at a time as on one thread.
+                            if spawned.is_ok() {
+                                workers += 1;
+                            } else {
+                                threads = workers;
+                                ahead = if workers == 0 { 1 } else { decode_ahead(workers, segment) };
                             }
                         }
                         let len = job.3;
