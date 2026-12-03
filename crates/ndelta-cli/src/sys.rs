@@ -817,13 +817,28 @@ fn link_or_look(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
 }
 
+/// `path` NUL-terminated in `buf` where it fits, as std's own file calls make it (a heap copy
+/// cost each published file ~900 instructions more than the rename it replaced), else on the
+/// heap; one with a NUL inside is refused.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn c_path<'a>(path: &Path, buf: &'a mut [u8; 512]) -> io::Result<std::borrow::Cow<'a, std::ffi::CStr>> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    if let Some(room) = buf.get_mut(..=bytes.len()) {
+        room[..bytes.len()].copy_from_slice(bytes);
+        room[bytes.len()] = 0;
+        let room: &'a [u8] = room;
+        return std::ffi::CStr::from_bytes_with_nul(room).map(std::borrow::Cow::Borrowed).map_err(|_| io::ErrorKind::InvalidInput.into());
+    }
+    Ok(std::borrow::Cow::Owned(std::ffi::CString::new(bytes)?))
+}
+
 /// The system's rename that does not replace, by the libc that every build links (`syscall`, not
 /// glibc 2.28's `renameat2`). The architectures without a number here use the fallbacks.
 #[cfg(target_os = "linux")]
 mod no_replace {
-    use std::ffi::{CString, c_long};
+    use std::ffi::c_long;
     use std::io;
-    use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
     #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
@@ -853,8 +868,8 @@ mod no_replace {
 
     pub(super) fn rename(from: &Path, to: &Path) -> io::Result<()> {
         let Some(number) = RENAMEAT2 else { return Err(io::ErrorKind::Unsupported.into()) };
-        let from = CString::new(from.as_os_str().as_bytes())?;
-        let to = CString::new(to.as_os_str().as_bytes())?;
+        let (mut a, mut b) = ([0; 512], [0; 512]);
+        let (from, to) = (super::c_path(from, &mut a)?, super::c_path(to, &mut b)?);
         // SAFETY: renameat2 reads two NUL-terminated paths that live through the call.
         #[allow(unsafe_code)]
         let done = unsafe { syscall(number, AT_FDCWD, from.as_ptr(), AT_FDCWD, to.as_ptr(), RENAME_NOREPLACE) };
@@ -864,9 +879,8 @@ mod no_replace {
 
 #[cfg(target_vendor = "apple")]
 mod no_replace {
-    use std::ffi::{CString, c_char, c_int, c_uint};
+    use std::ffi::{c_char, c_int, c_uint};
     use std::io;
-    use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
     const RENAME_EXCL: c_uint = 4;
@@ -877,8 +891,8 @@ mod no_replace {
     }
 
     pub(super) fn rename(from: &Path, to: &Path) -> io::Result<()> {
-        let from = CString::new(from.as_os_str().as_bytes())?;
-        let to = CString::new(to.as_os_str().as_bytes())?;
+        let (mut a, mut b) = ([0; 512], [0; 512]);
+        let (from, to) = (super::c_path(from, &mut a)?, super::c_path(to, &mut b)?);
         // SAFETY: reads two NUL-terminated paths that live through the call.
         #[allow(unsafe_code)]
         let done = unsafe { renamex_np(from.as_ptr(), to.as_ptr(), RENAME_EXCL) };
@@ -951,6 +965,50 @@ mod rename_new_tests {
             std::fs::remove_file(&to).unwrap();
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// The system call's paths: on the stack where they fit, else on the heap (both renamed), one
+/// with a NUL inside refused.
+#[cfg(all(test, any(target_os = "linux", target_vendor = "apple")))]
+mod c_path_tests {
+    #![allow(clippy::unwrap_used)]
+    use std::borrow::Cow;
+    use std::path::Path;
+
+    #[test]
+    fn paths_on_the_stack_or_the_heap() {
+        let mut buf = [0xff; 512];
+        for len in [0, 1, 511] {
+            let name = "a".repeat(len);
+            let c = super::c_path(Path::new(&name), &mut buf).unwrap();
+            assert!(matches!(c, Cow::Borrowed(_)), "{len}");
+            assert_eq!(c.to_bytes(), name.as_bytes());
+        }
+        for len in [512, 5000] {
+            let name = "a".repeat(len);
+            let c = super::c_path(Path::new(&name), &mut buf).unwrap();
+            assert!(matches!(c, Cow::Owned(_)), "{len}");
+            assert_eq!(c.to_bytes(), name.as_bytes());
+        }
+        for name in ["a\0b", "\0", &format!("{}\0", "a".repeat(600))] {
+            assert_eq!(super::c_path(Path::new(name), &mut buf).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        }
+        // A rename whose paths are past the buffer (folders nested past 512 bytes).
+        let mut dir = std::env::temp_dir().join(format!("ndelta-c-path-{}", std::process::id()));
+        let top = dir.clone();
+        let _ = std::fs::remove_dir_all(&top);
+        while dir.as_os_str().len() < 600 {
+            dir.push("x".repeat(60));
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        let (from, to) = (dir.join("from"), dir.join("to"));
+        std::fs::write(&from, b"new").unwrap();
+        super::no_replace::rename(&from, &to).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"new");
+        std::fs::write(&from, b"again").unwrap();
+        assert_eq!(super::no_replace::rename(&from, &to).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        std::fs::remove_dir_all(&top).unwrap();
     }
 }
 
