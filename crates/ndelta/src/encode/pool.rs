@@ -304,16 +304,46 @@ mod lent_slot_tests {
     /// Two `Encoder`s' encodes overlapping on two threads without `std` (one program-wide slot):
     /// each keeps its own memory (council round 2: Neon #11). Before, the second took the slot
     /// from the first, which lost its pool.
+    ///
+    /// It runs alone in a process of its own (this test program run again for this test only), as
+    /// `an_encode_lending_meanwhile_keeps_its_own_tables` does: without `std` the program has one
+    /// slot, and another test's encode on another thread that found it taken gave its vectors to
+    /// the pool lent in it, the first's (C7: `[1000, 32771]`). The process is given 10 minutes.
     #[test]
     fn overlapping_encoders_keep_their_own_memory() {
+        const ALONE: &str = "NDELTA_TEST_OVERLAP_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let name = std::format!("{}::overlapping_encoders_keep_their_own_memory", module_path!().split_once("::").map_or("", |(_, m)| m));
+            let mut child = std::process::Command::new(std::env::current_exe().expect("this test program"))
+                .args([name.as_str(), "--exact", "--test-threads=1"])
+                .env(ALONE, "1")
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("the test program run again");
+            let start = std::time::Instant::now();
+            while child.try_wait().expect("the test's process").is_none() {
+                if start.elapsed() > std::time::Duration::from_secs(600) {
+                    let _ = child.kill();
+                    panic!("the test's process did not end in 10 minutes");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let out = child.wait_with_output().expect("the test's output");
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{}{said}{}", out.status, String::from_utf8_lossy(&out.stderr));
+            return;
+        }
         let mut first = Kept::default();
         first.pool.bytes.push(Vec::with_capacity(1000));
         let mut second = Kept::default();
         second.pool.bytes.push(Vec::with_capacity(2000));
         let both = std::sync::Barrier::new(2);
+        let mut slot = None;
         std::thread::scope(|s| {
             s.spawn(|| {
                 lending(&mut first, || {
+                    slot = with_lent(|lent| lent.as_ref().map(|pool| pool.bytes.iter().map(Vec::capacity).collect::<Vec<_>>()));
                     both.wait();
                     both.wait();
                 });
@@ -322,6 +352,8 @@ mod lent_slot_tests {
             lending(&mut second, || {});
             both.wait();
         });
+        // The slot was the first's: the second's encode found it taken.
+        assert_eq!(slot, Some(vec![1000]), "the pool lent in the slot");
         let capacities = |kept: &Kept| kept.pool.bytes.iter().map(Vec::capacity).collect::<Vec<_>>();
         assert_eq!((capacities(&first), capacities(&second)), (vec![1000], vec![2000]));
     }

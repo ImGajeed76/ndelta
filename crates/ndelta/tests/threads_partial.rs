@@ -394,6 +394,10 @@ fn work_goes_on_where_some_threads_are_refused() {
 /// depend on the segments' work. Before, 16 threads asked for held 32 segments' bodies (the whole
 /// of this delta) before the first worker started, also where the system then started none
 /// (council round 4: Sol L1). The bodies here are as large as the segments (noise).
+///
+/// The bound is a count of segments, not scaled from a one-thread decode measured first: what that
+/// decode held beyond what was held before it varied run to run (33 bytes to 665,049 on i686),
+/// and a low one failed the test (C7).
 #[test]
 fn bodies_are_not_read_ahead_where_threads_are_asked() {
     if !limit::in_child("bodies_are_not_read_ahead_where_threads_are_asked") {
@@ -414,7 +418,6 @@ fn bodies_are_not_read_ahead_where_threads_are_asked() {
         assert!(out == new, "decoded");
         held
     };
-    let one = decode(1);
     println!("16 threads, none refused: {} bytes held at most", decode(16));
     for more in [0, 1] {
         if !limit.allow(more) {
@@ -422,10 +425,12 @@ fn bodies_are_not_read_ahead_where_threads_are_asked() {
         }
         let held = decode(16);
         limit.lift();
-        // A segment's body and its decoded bytes for each segment in flight: on one thread one,
-        // with one worker two ahead (`decode_ahead`) and the one read next.
-        let bound = one + 2 * (2 * more + 1) * segment;
-        println!("{more} threads started: {held} bytes held at most ({one} on one thread, bound {bound})");
+        // A segment's body and its decoded bytes for each segment in flight (on one thread one,
+        // with one worker two ahead (`decode_ahead`) and the one read next), and a segment's size
+        // for the decoder's own state (its reader and tables: about 145 KB here).
+        // Reading all 32 bodies ahead held 8.8 MB with none started.
+        let bound = (2 * (2 * more + 1) + 1) * segment;
+        println!("{more} threads started: {held} bytes held at most (bound {bound})");
         assert!(held <= bound, "{more} threads started: {held} bytes held, more than {bound}");
     }
     println!("threads limited exactly");
