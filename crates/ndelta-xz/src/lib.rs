@@ -309,7 +309,8 @@ pub fn encode(plain: &[u8], params: Params) -> Option<Vec<u8>> {
 /// [`encode`], with the blocks of a multithreaded stream coded on up to `threads` threads,
 /// fewer where their tables would take more than `memory` bytes (the output is the same;
 /// without the `std` feature on one thread); `None` also for a stream of more than `limit`
-/// bytes, given up on one thread as soon as a block or chunk is past them.
+/// bytes, given up on one thread as soon as a block or chunk is past them, on several as soon as
+/// the blocks coded are.
 #[must_use]
 pub fn encode_threads(plain: &[u8], params: Params, (threads, memory): (usize, usize), limit: usize) -> Option<Vec<u8>> {
     let options = encode::Options::preset(params.level, params.extreme);
@@ -375,6 +376,11 @@ pub fn first_block_dict_byte(stream: &[u8]) -> Option<u8> {
     header.get(h).copied()
 }
 
+/// Whether blocks are coded on several threads: not on WebAssembly without atomics, which has no
+/// threads (spawning one panics); the blocks are then coded one by one, the same.
+#[cfg(feature = "std")]
+const PARALLEL: bool = !cfg!(all(target_family = "wasm", not(target_feature = "atomics")));
+
 /// [`encode`] with LZMA2 options of any preset.
 #[allow(clippy::too_many_lines)]
 fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8, u64), threads: usize, limit: usize) -> Option<Vec<u8>> {
@@ -396,18 +402,28 @@ fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8,
     // threads, `Some` (its data, or `None` past the limit, not coded again: council round 5, Sol
     // L1); else here.
     let mut datas: Vec<Option<Option<Vec<u8>>>> = Vec::new();
-    // WebAssembly without atomics has no threads (spawning one panics): the blocks one by one,
-    // the same.
     #[cfg(feature = "std")]
-    if threads > 1 && count > 1 && !cfg!(all(target_family = "wasm", not(target_feature = "atomics"))) {
+    if PARALLEL && threads > 1 && count > 1 {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
         datas = vec![None; count];
-        let next = std::sync::atomic::AtomicUsize::new(0);
+        let next = AtomicUsize::new(0);
+        // At most what the blocks coded put in the stream (a stored block puts more than its
+        // text), and whether one was past the limit alone: once past it, so is the stream, and no
+        // block more is coded (council round 6: Sol M3: every block of an input was coded and
+        // held before the stream was refused).
+        let (held, past) = (AtomicUsize::new(0), AtomicBool::new(false));
         let results = std::sync::Mutex::new(&mut datas);
         let work = || {
-            loop {
-                let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            while !past.load(Relaxed) && held.load(Relaxed) <= limit {
+                let k = next.fetch_add(1, Relaxed);
                 let Some(piece) = plain.chunks(size).nth(k) else { break };
                 let data = encode::lzma2(piece, options, limit, false);
+                match &data {
+                    Some(data) => {
+                        held.fetch_add(data.len().min(piece.len()), Relaxed);
+                    }
+                    None => past.store(true, Relaxed),
+                }
                 if let Ok(mut results) = results.lock() {
                     results[k] = Some(data);
                 }
@@ -422,6 +438,9 @@ fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8,
                 }
             }
         });
+        if past.into_inner() || held.into_inner() > limit {
+            return None;
+        }
     }
     for (k, piece) in plain.chunks(size).enumerate() {
         if out.len() > limit {
@@ -540,26 +559,61 @@ mod threads_tests {
 mod limit_tests {
     use super::*;
 
-    /// A block the threads found past the limit is not coded again on this one (council round 5:
-    /// Sol L1): each of three blocks of noise, past the limit alone, is coded once; the stream is
-    /// refused as before. Without a limit, the stream is what one thread makes.
-    #[test]
-    fn a_block_past_the_limit_is_coded_once() {
+    /// One test at a time counts the blocks coded (`encode::watched`).
+    static WATCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn noise(len: usize) -> Vec<u8> {
         let mut x = 0x9e37_79b9_7f4a_7c15_u64;
-        let plain: Vec<u8> = (0..3 * (256 << 10))
+        (0..len)
             .map(|_| {
                 x ^= x << 13;
                 x ^= x >> 7;
                 x ^= x << 17;
                 x.to_le_bytes()[3]
             })
-            .collect();
+            .collect()
+    }
+
+    /// A block the threads found past the limit is not coded again on this one (council round 5:
+    /// Sol L1): each of three blocks of noise, past the limit alone, is coded once at most (the
+    /// threads stop once one is past it); the stream is refused as before. Without a limit, the
+    /// stream is what one thread makes. Where blocks are not coded on threads, the first block
+    /// alone is coded (council round 6: Sol L7).
+    #[test]
+    fn a_block_past_the_limit_is_coded_once() {
+        let _one = WATCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let plain = noise(3 * (256 << 10));
         let params = Params { level: 1, extreme: false, check: 1, block_size: 256 << 10 };
         encode::watched::watch(&plain);
         assert_eq!(encode_threads(&plain, params, (4, usize::MAX), 100_000), None);
-        assert_eq!(encode::watched::coded(), 3);
+        let coded = encode::watched::coded();
+        assert!(if PARALLEL { (1..=3).contains(&coded) } else { coded == 1 }, "{coded} blocks coded");
         let whole = encode_threads(&plain, params, (4, usize::MAX), usize::MAX);
         assert!(whole.is_some());
         assert_eq!(whole, encode_threads(&plain, params, (1, usize::MAX), usize::MAX));
+    }
+
+    /// Blocks each within the limit, past it together: the threads stop taking blocks once those
+    /// coded are past it, and the stream is refused without coding the rest (council round 6:
+    /// Sol M3: all 64 were coded and held first). At limits about the stream's own size the
+    /// threads' stream is the one thread's, `None` where it is `None`.
+    #[test]
+    fn the_threads_stop_once_the_blocks_are_past_the_limit() {
+        let _one = WATCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (block, threads, limit) = (64 << 10, 4, 256 << 10);
+        let plain = noise(64 * block);
+        let params = Params { level: 1, extreme: false, check: 1, block_size: block as u64 };
+        encode::watched::watch(&plain);
+        assert_eq!(encode_threads(&plain, params, (threads, usize::MAX), limit), None);
+        let coded = encode::watched::coded();
+        // A block of noise puts its text at least: past the limit after `limit / block + 1`
+        // blocks, besides the one each other thread was coding then.
+        let most = if PARALLEL { limit / block + threads } else { limit / block + 1 };
+        assert!(coded <= most, "{coded} blocks coded, more than {most}");
+        let whole = encode_threads(&plain, params, (1, usize::MAX), usize::MAX).expect("a stream without a limit");
+        for limit in [whole.len() + 1, whole.len(), whole.len() - 1, whole.len() - block, whole.len() / 2] {
+            assert_eq!(encode_threads(&plain, params, (threads, usize::MAX), limit), encode_threads(&plain, params, (1, usize::MAX), limit), "limit {limit}");
+        }
+        assert_eq!(encode_threads(&plain, params, (threads, usize::MAX), whole.len()).as_ref(), Some(&whole));
     }
 }
