@@ -1438,8 +1438,16 @@ pub(crate) mod temps {
 /// opened.
 #[cfg(windows)]
 pub(crate) fn file_id(path: &Path) -> Option<(u32, u32, u32)> {
-    use std::ffi::c_void;
     use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    open_file_id(&fs::OpenOptions::new().access_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path).ok()?)
+}
+
+/// [`file_id`] of the open `file` (stdin's, council round 6: Sol M1); `None` where the system
+/// gives none (a console).
+#[cfg(windows)]
+pub(crate) fn open_file_id(file: &fs::File) -> Option<(u32, u32, u32)> {
+    use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
     /// `BY_HANDLE_FILE_INFORMATION` (the three `FILETIME`s as pairs of words).
     #[repr(C)]
@@ -1458,8 +1466,6 @@ pub(crate) fn file_id(path: &Path) -> Option<(u32, u32, u32)> {
     unsafe extern "system" {
         fn GetFileInformationByHandle(file: *mut c_void, info: *mut Info) -> i32;
     }
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    let file = fs::OpenOptions::new().access_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path).ok()?;
     let mut info = Info::default();
     // SAFETY: the handle is open for the call, which writes one `Info`.
     #[allow(unsafe_code)]

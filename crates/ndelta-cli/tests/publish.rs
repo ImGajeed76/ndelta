@@ -154,3 +154,64 @@ fn a_new_name_is_written() {
     }
     assert_eq!(temps(&dir), Vec::<String>::new());
 }
+
+/// An output named as the run's first temporary file would be (`.ndelta-PID-0.tmp`: a launcher
+/// may choose that name, with the PID it starts the tool under) is written whole, not taken for a
+/// file made meanwhile (council round 6: Sol L5: the run removed its finished output and failed).
+#[cfg(unix)]
+#[test]
+fn an_output_named_as_its_temporary_file_is_written() {
+    let (dir, new, _) = setup("own-name");
+    fs::write(dir.join("new"), &new).unwrap();
+    let expected = delta(&dir, &new);
+    let o = Command::new("/bin/sh")
+        .env_clear()
+        .current_dir(&dir)
+        .args(["-c", r#"exec "$0" encode -q base new -o ".ndelta-$$-0.tmp""#, env!("CARGO_BIN_EXE_ndelta")])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&o.stderr));
+    let names = temps(&dir);
+    assert_eq!(names.len(), 1, "{names:?}");
+    assert!(names[0].ends_with("-0.tmp"), "{names:?}");
+    assert_eq!(fs::read(dir.join(&names[0])).unwrap(), expected);
+}
+
+/// An input given as `-`, its file redirected to stdin, is an input like a named one: where the
+/// output is that file and its folder takes no temporary file, the run is refused before the file
+/// is opened to be written (council round 6: Sol M1: a decode emptied the delta it was to read,
+/// an encode put the delta of nothing over NEW).
+#[cfg(unix)]
+#[test]
+fn an_input_from_stdin_is_not_written_in_place() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, new, _) = setup("stdin-input");
+    fs::write(dir.join("new"), &new).unwrap();
+    let expected = delta(&dir, &new);
+    fs::write(dir.join("delta"), &expected).unwrap();
+    let run = |args: &[&str], stdin: &str| {
+        Command::new(env!("CARGO_BIN_EXE_ndelta")).env_clear().current_dir(&dir).args(args).stdin(fs::File::open(dir.join(stdin)).unwrap()).output().unwrap()
+    };
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+    // A user the folder's permissions do not hold (root) writes through a temporary file: nothing
+    // to refuse there.
+    let locked = fs::File::create(dir.join("probe")).is_err();
+    let decoded = run(&["decode", "-q", "-f", "base", "-", "-o", "delta"], "delta");
+    let encoded = run(&["encode", "-q", "-f", "base", "-", "-o", "new"], "new");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    if locked {
+        for o in [&decoded, &encoded] {
+            let err = String::from_utf8_lossy(&o.stderr);
+            assert_eq!(o.status.code(), Some(1), "stderr: {err}");
+            assert!(err.contains("it is also an input"), "stderr: {err}");
+        }
+        assert_eq!(fs::read(dir.join("delta")).unwrap(), expected);
+        assert_eq!(fs::read(dir.join("new")).unwrap(), new);
+    } else {
+        assert_eq!(decoded.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&decoded.stderr));
+        assert_eq!(encoded.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&encoded.stderr));
+        assert_eq!(fs::read(dir.join("delta")).unwrap(), new);
+        assert_eq!(fs::read(dir.join("new")).unwrap(), expected);
+    }
+    assert_eq!(temps(&dir), Vec::<String>::new());
+}

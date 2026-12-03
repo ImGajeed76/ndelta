@@ -359,7 +359,7 @@ pub(crate) fn prepare(path: &Path, inputs: &[&Path], force: bool) -> Result<Prep
     }
     // The target's folder ("" for the current one: the temporary file's name has no "./").
     let dir = target.parent().unwrap_or(Path::new(""));
-    match temp_in(dir) {
+    match temp_in(dir, target.file_name()) {
         Ok((file, temp, slot)) => {
             if let Some(m) = &existing {
                 // The replaced file's permissions (a decoded executable stays executable).
@@ -370,7 +370,7 @@ pub(crate) fn prepare(path: &Path, inputs: &[&Path], force: bool) -> Result<Prep
         // A writable file in a folder that takes no new file: written in place, as before,
         // unless it is one of the inputs (it would be destroyed while it is read).
         Err(e) if existing.is_some() && e.kind() == io::ErrorKind::PermissionDenied => {
-            if inputs.iter().any(|input| same_file(input, &target)) {
+            if inputs.iter().any(|input| same_file(input, &target) || (input.as_os_str() == "-" && stdin_is(&target))) {
                 return Err(fail("it is also an input, and its folder takes no temporary file to write it safely: write to another path"));
             }
             fs::OpenOptions::new().write(true).truncate(true).open(&target).map(Prepared::Direct).map_err(|e| fail(&why(&e)))
@@ -417,16 +417,47 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Whether stdin is the file `target` (device and inode on Unix, volume serial and file index on
+/// Windows): an input given as `-` is read from there, also a file redirected to it (council
+/// round 6: Sol M1: such an input was written in place before it was read).
+fn stdin_is(target: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        use std::os::unix::fs::MetadataExt;
+        let stdin = io::stdin().as_fd().try_clone_to_owned().map(fs::File::from);
+        matches!((stdin.and_then(|file| file.metadata()), fs::metadata(target)), (Ok(x), Ok(y)) if x.dev() == y.dev() && x.ino() == y.ino())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsHandle;
+        let stdin = io::stdin().as_handle().try_clone_to_owned().map(fs::File::from);
+        matches!((stdin.ok().as_ref().and_then(crate::sys::open_file_id), crate::sys::file_id(target)), (Some(x), Some(y)) if x == y)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = target;
+        false
+    }
+}
+
 /// A new file in `dir` (where a rename puts it in place): `.ndelta-PID-K.tmp`, short whatever
-/// the target's name (a name near the file system's limit still has room). Reserves a slot and
-/// installs the signal handlers before creating the file, then marks the slot live only after
+/// the target's name (a name near the file system's limit still has room), never the target's
+/// own name `target`, in any case (Windows, macOS) or with trailing dots or spaces (Windows)
+/// (council round 6: Sol L5: the unfinished output was written at its name). Reserves a slot
+/// and installs the signal handlers before creating the file, then marks the slot live only after
 /// `create_new` succeeds so a pre-existing file is never unlinked; fails cleanly if teardown has
 /// already started.
-fn temp_in(dir: &Path) -> io::Result<(fs::File, PathBuf, Option<usize>)> {
+fn temp_in(dir: &Path, target: Option<&std::ffi::OsStr>) -> io::Result<(fs::File, PathBuf, Option<usize>)> {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let target = target.and_then(std::ffi::OsStr::to_str).map(|name| name.trim_end_matches(['.', ' ']));
     for attempt in 0..=1000u32 {
         let k = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let temp = dir.join(format!(".ndelta-{}-{k}.tmp", std::process::id()));
+        let name = format!(".ndelta-{}-{k}.tmp", std::process::id());
+        if target.is_some_and(|target| target.eq_ignore_ascii_case(&name)) {
+            continue;
+        }
+        let temp = dir.join(name);
         let slot = crate::sys::temps::reserve(&temp)?;
         match fs::OpenOptions::new().write(true).create_new(true).open(&temp) {
             Ok(file) => {
@@ -851,7 +882,7 @@ mod left_name_tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let target = dir.join("out");
-        let (file, path, slot) = super::temp_in(&dir).unwrap();
+        let (file, path, slot) = super::temp_in(&dir, target.file_name()).unwrap();
         drop(file);
         fs::write(&path, b"new").unwrap();
         fs::hard_link(&path, &target).unwrap();
