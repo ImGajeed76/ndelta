@@ -359,7 +359,7 @@ pub(crate) fn prepare(path: &Path, inputs: &[&Path], force: bool) -> Result<Prep
     }
     // The target's folder ("" for the current one: the temporary file's name has no "./").
     let dir = target.parent().unwrap_or(Path::new(""));
-    match temp_in(dir, target.file_name()) {
+    match temp_in(dir, &target) {
         Ok((file, temp, slot)) => {
             if let Some(m) = &existing {
                 // The replaced file's permissions (a decoded executable stays executable).
@@ -441,20 +441,32 @@ fn stdin_is(target: &Path) -> bool {
     }
 }
 
+/// The last part of `target`'s path where it may be a temporary file's name (`.ndelta-` in any
+/// case), without trailing dots or spaces; else `None`. A scan of the path's last bytes, not a
+/// parse of its parts (that cost each published file ~390 instructions).
+fn temp_like(target: &Path) -> Option<&[u8]> {
+    let path = target.as_os_str().as_encoded_bytes();
+    let mut name = path.rsplit(|&b| std::path::is_separator(char::from(b)) || (cfg!(windows) && b == b':')).next()?;
+    while let [rest @ .., b'.' | b' '] = name {
+        name = rest;
+    }
+    (name.len() > 8 && name[..8].eq_ignore_ascii_case(b".ndelta-")).then_some(name)
+}
+
 /// A new file in `dir` (where a rename puts it in place): `.ndelta-PID-K.tmp`, short whatever
-/// the target's name (a name near the file system's limit still has room), never the target's
-/// own name `target`, in any case (Windows, macOS) or with trailing dots or spaces (Windows)
+/// the target's name (a name near the file system's limit still has room), never the name of
+/// `target` itself, in any case (Windows, macOS) or with trailing dots or spaces (Windows)
 /// (council round 6: Sol L5: the unfinished output was written at its name). Reserves a slot
 /// and installs the signal handlers before creating the file, then marks the slot live only after
 /// `create_new` succeeds so a pre-existing file is never unlinked; fails cleanly if teardown has
 /// already started.
-fn temp_in(dir: &Path, target: Option<&std::ffi::OsStr>) -> io::Result<(fs::File, PathBuf, Option<usize>)> {
+fn temp_in(dir: &Path, target: &Path) -> io::Result<(fs::File, PathBuf, Option<usize>)> {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let target = target.and_then(std::ffi::OsStr::to_str).map(|name| name.trim_end_matches(['.', ' ']));
+    let own = temp_like(target);
     for attempt in 0..=1000u32 {
         let k = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let name = format!(".ndelta-{}-{k}.tmp", std::process::id());
-        if target.is_some_and(|target| target.eq_ignore_ascii_case(&name)) {
+        if own.is_some_and(|own| own.eq_ignore_ascii_case(name.as_bytes())) {
             continue;
         }
         let temp = dir.join(name);
@@ -882,7 +894,7 @@ mod left_name_tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let target = dir.join("out");
-        let (file, path, slot) = super::temp_in(&dir, target.file_name()).unwrap();
+        let (file, path, slot) = super::temp_in(&dir, &target).unwrap();
         drop(file);
         fs::write(&path, b"new").unwrap();
         fs::hard_link(&path, &target).unwrap();
@@ -894,5 +906,28 @@ mod left_name_tests {
         assert!(!path.exists());
         assert_eq!(fs::read(&target).unwrap(), b"new");
         fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// The output's own name, compared with the temporary files' names: its last part, in any case,
+/// without trailing dots or spaces (council round 6: Sol L5).
+#[cfg(test)]
+mod temp_like_tests {
+    use std::path::Path;
+
+    #[test]
+    fn the_last_part_like_a_temporary_name() {
+        let like = |path: &str| super::temp_like(Path::new(path)).map(|name| String::from_utf8_lossy(name).into_owned());
+        assert_eq!(like(".ndelta-7-0.tmp").as_deref(), Some(".ndelta-7-0.tmp"));
+        assert_eq!(like("dir/sub/.NDELTA-7-0.TMP. .").as_deref(), Some(".NDELTA-7-0.TMP"));
+        assert_eq!(like("/abs/.ndelta-x").as_deref(), Some(".ndelta-x"));
+        for other in ["out", "dir/.ndelta-", ".ndelta-/out", "dir/x.ndelta-7-0.tmp", ""] {
+            assert_eq!(like(other), None, "{other}");
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(like(r"dir\.ndelta-7-0.tmp").as_deref(), Some(".ndelta-7-0.tmp"));
+            assert_eq!(like("C:.ndelta-7-0.tmp").as_deref(), Some(".ndelta-7-0.tmp"));
+        }
     }
 }
