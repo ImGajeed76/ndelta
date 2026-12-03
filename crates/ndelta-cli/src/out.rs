@@ -220,7 +220,7 @@ impl Temp {
     /// removes it if that fails.
     fn commit(&mut self) -> io::Result<()> {
         let done = if self.replace {
-            fs::rename(&self.path, &self.target)
+            fs::rename(&self.path, &self.target).map(|()| None)
         } else {
             crate::sys::rename_new(&self.path, &self.target).map_err(|e| {
                 if e.kind() == io::ErrorKind::AlreadyExists {
@@ -230,8 +230,25 @@ impl Temp {
                 }
             })
         };
-        self.discard(done.is_err());
-        done
+        self.settle(done)
+    }
+
+    /// After the target is put in place (`Some` error: by a hard link, the temporary name not
+    /// removed) or not.
+    fn settle(&mut self, done: io::Result<Option<io::Error>>) -> io::Result<()> {
+        match done {
+            // The output is written; its temporary name stays recorded, removed again when this
+            // is dropped or by a signal, and is told (council round 6: Sol L4: it was left
+            // silently).
+            Ok(Some(e)) => {
+                note(&format!("{} is written, but its temporary name {} is left: {}", quoted(&self.target), quoted(&self.path), why(&e)));
+                Ok(())
+            }
+            done => {
+                self.discard(done.is_err());
+                done.map(drop)
+            }
+        }
     }
 
     fn discard(&mut self, remove: bool) {
@@ -818,5 +835,33 @@ mod interrupted_tests {
         assert!(out.write_failed(), "a failed write stays failed");
         drop(out);
         let _ = fs::remove_file(&path);
+    }
+}
+
+/// A temporary name left after its output was put in place by a hard link (its removal refused)
+/// stays recorded, and is removed again when the output is dropped (council round 6: Sol L4).
+#[cfg(test)]
+mod left_name_tests {
+    #![allow(clippy::unwrap_used)]
+    use std::fs;
+
+    #[test]
+    fn a_name_left_is_removed_again() {
+        let dir = std::env::temp_dir().join(format!("ndelta-left-name-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("out");
+        let (file, path, slot) = super::temp_in(&dir).unwrap();
+        drop(file);
+        fs::write(&path, b"new").unwrap();
+        fs::hard_link(&path, &target).unwrap();
+        let mut temp = super::Temp { path: path.clone(), target: target.clone(), slot, live: true, replace: false };
+        temp.settle(Ok(Some(std::io::ErrorKind::PermissionDenied.into()))).unwrap();
+        assert!(temp.live);
+        assert!(path.exists());
+        drop(temp);
+        assert!(!path.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -782,39 +782,52 @@ pub(crate) fn read_from(mut file: &fs::File, len: Option<u64>) -> io::Result<Vec
     Ok(data)
 }
 
-/// The temporary outputs now being written, removed when the process is ended by a signal
-/// (SIGINT, SIGTERM, SIGHUP; SIGBUS from a shrinking input) so that none is left beside the
-/// target. Each is held as a C string in a fixed slot, which the handler reads without
-/// allocating or locking (`unlink` is async-signal-safe). The handlers are installed when the
-/// first temporary file is, so runs that write no file pay nothing.
 /// Renames `from` to `to` only where nothing is at `to` (else an `AlreadyExists` error, `from`
 /// left): an output that did not exist when the run began is not put over a file made meanwhile
 /// (council round 5: Sol M2). In one step where the system offers it (Linux
 /// `renameat2(RENAME_NOREPLACE)`, Apple `renamex_np(RENAME_EXCL)`, Windows `MoveFileExW` without
 /// replacing), else where the file system refuses that, a hard link then `from` removed; where
-/// neither works (a file system without either), a look just before the rename.
-pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+/// neither works (a file system without either), a look just before the rename. `Some` error:
+/// put in place by a hard link, but `from`, a second name of it now, could not be removed.
+pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<Option<io::Error>> {
     match no_replace::rename(from, to) {
         Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {}
-        done => return done,
+        done => return done.map(|()| None),
     }
-    link_or_look(from, to)
+    link_or_look(from, to, &FILE_SYSTEM)
 }
 
-/// [`rename_new`] where the system's rename that does not replace is refused.
-fn link_or_look(from: &Path, to: &Path) -> io::Result<()> {
-    match fs::hard_link(from, to) {
-        Ok(()) => {
-            let _ = fs::remove_file(from);
-            return Ok(());
-        }
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
+/// The file system calls [`link_or_look`] makes (a test's own in its tests).
+struct Calls {
+    link: fn(&Path, &Path) -> io::Result<()>,
+    remove: fn(&Path) -> io::Result<()>,
+    look: fn(&Path) -> io::Result<()>,
+    rename: fn(&Path, &Path) -> io::Result<()>,
+}
+
+const FILE_SYSTEM: Calls = Calls {
+    link: |from, to| fs::hard_link(from, to),
+    remove: |path| fs::remove_file(path),
+    look: |path| fs::symlink_metadata(path).map(drop),
+    rename: |from, to| fs::rename(from, to),
+};
+
+/// [`rename_new`] where the system's rename that does not replace is refused. A link refused
+/// because a file is missing (`from`, or the folder) is that error: there is nothing to put in
+/// place. The rename runs only where the look finds nothing at `to`: a look that fails otherwise
+/// is the error, `to` left (council round 6: Sol M2).
+fn link_or_look(from: &Path, to: &Path, calls: &Calls) -> io::Result<Option<io::Error>> {
+    match (calls.link)(from, to) {
+        // `from` is now a second name of `to`: removed, else its error given back.
+        Ok(()) => return Ok((calls.remove)(from).err()),
+        Err(e) if matches!(e.kind(), io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound) => return Err(e),
         Err(_) => {}
     }
-    if fs::symlink_metadata(to).is_ok() {
-        return Err(io::ErrorKind::AlreadyExists.into());
+    match (calls.look)(to) {
+        Ok(()) => Err(io::ErrorKind::AlreadyExists.into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (calls.rename)(from, to).map(|()| None),
+        Err(e) => Err(e),
     }
-    fs::rename(from, to)
 }
 
 /// `path` NUL-terminated in `buf` where it fits, as std's own file calls make it (a heap copy
@@ -858,6 +871,9 @@ mod no_replace {
         target_arch = "loongarch64"
     )))]
     const RENAMEAT2: Option<c_long> = None;
+    /// Whether the system call is made here (else `rename` is `Unsupported`).
+    #[cfg(test)]
+    pub(super) const SUPPORTED: bool = RENAMEAT2.is_some();
     const AT_FDCWD: c_long = -100;
     const RENAME_NOREPLACE: c_long = 1;
 
@@ -883,6 +899,8 @@ mod no_replace {
     use std::io;
     use std::path::Path;
 
+    #[cfg(test)]
+    pub(super) const SUPPORTED: bool = true;
     const RENAME_EXCL: c_uint = 4;
 
     #[allow(unsafe_code)]
@@ -905,6 +923,9 @@ mod no_replace {
     use std::io;
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
+
+    #[cfg(test)]
+    pub(super) const SUPPORTED: bool = true;
 
     #[allow(unsafe_code)]
     #[link(name = "kernel32")]
@@ -930,6 +951,9 @@ mod no_replace {
 
 #[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
 mod no_replace {
+    #[cfg(test)]
+    pub(super) const SUPPORTED: bool = false;
+
     pub(super) fn rename(_: &std::path::Path, _: &std::path::Path) -> std::io::Result<()> {
         Err(std::io::ErrorKind::Unsupported.into())
     }
@@ -940,31 +964,83 @@ mod no_replace {
 #[cfg(test)]
 mod rename_new_tests {
     #![allow(clippy::unwrap_used)]
+    use super::{Calls, FILE_SYSTEM, link_or_look, rename_new};
+    use std::fs;
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ndelta-rename-new-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn a_name_taken_is_left() {
-        let dir = std::env::temp_dir().join(format!("ndelta-rename-new-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch("taken");
         let (from, to) = (dir.join("from"), dir.join("to"));
+        let mut renames: Vec<fn(&Path, &Path) -> io::Result<()>> =
+            vec![|from, to| rename_new(from, to).map(|left| assert!(left.is_none())), |from, to| link_or_look(from, to, &FILE_SYSTEM).map(|left| assert!(left.is_none()))];
         // The system's own call too, where there is one (its number, not a fallback, does it).
-        #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
-        let renames = [super::rename_new, super::link_or_look, super::no_replace::rename];
-        #[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
-        let renames = [super::rename_new, super::link_or_look];
+        if super::no_replace::SUPPORTED {
+            renames.push(super::no_replace::rename);
+        }
         for rename in renames {
-            std::fs::write(&from, b"new").unwrap();
-            std::fs::write(&to, b"taken").unwrap();
-            assert_eq!(rename(&from, &to).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
-            assert_eq!(std::fs::read(&from).unwrap(), b"new");
-            assert_eq!(std::fs::read(&to).unwrap(), b"taken");
-            std::fs::remove_file(&to).unwrap();
+            fs::write(&from, b"new").unwrap();
+            fs::write(&to, b"taken").unwrap();
+            assert_eq!(rename(&from, &to).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read(&from).unwrap(), b"new");
+            assert_eq!(fs::read(&to).unwrap(), b"taken");
+            fs::remove_file(&to).unwrap();
             rename(&from, &to).unwrap();
             assert!(!from.exists());
-            assert_eq!(std::fs::read(&to).unwrap(), b"new");
-            std::fs::remove_file(&to).unwrap();
+            assert_eq!(fs::read(&to).unwrap(), b"new");
+            fs::remove_file(&to).unwrap();
         }
-        std::fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Where hard links are refused, only a look that finds no file lets the rename run: a look
+    /// that fails otherwise leaves the name and is the error (council round 6: Sol M2). A link
+    /// refused because `from` is missing is that error, not a name taken.
+    #[test]
+    fn only_a_name_seen_free_is_taken() {
+        let dir = scratch("look");
+        let (from, to) = (dir.join("from"), dir.join("to"));
+        let unlinked = Calls { link: |_, _| Err(io::ErrorKind::Unsupported.into()), ..FILE_SYSTEM };
+        fs::write(&from, b"new").unwrap();
+        fs::write(&to, b"taken").unwrap();
+        let failed = Calls { look: |_| Err(io::Error::other("the look failed")), ..unlinked };
+        let e = link_or_look(&from, &to, &failed).unwrap_err();
+        assert_eq!((e.kind(), e.to_string()), (io::ErrorKind::Other, "the look failed".to_owned()));
+        assert_eq!(fs::read(&from).unwrap(), b"new");
+        assert_eq!(fs::read(&to).unwrap(), b"taken");
+        assert_eq!(link_or_look(&from, &to, &unlinked).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        fs::remove_file(&to).unwrap();
+        assert!(link_or_look(&from, &to, &unlinked).unwrap().is_none());
+        assert_eq!(fs::read(&to).unwrap(), b"new");
+        // `from` gone, `to` there: the missing file, by each way.
+        assert!(!from.exists());
+        assert_eq!(link_or_look(&from, &to, &FILE_SYSTEM).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(rename_new(&from, &to).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(fs::read(&to).unwrap(), b"new");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A hard link made, `from` (now a second name of `to`) not removed: put in place, and the
+    /// removal's error given back, not dropped (council round 6: Sol L4).
+    #[test]
+    fn a_name_left_after_the_link_is_told() {
+        let dir = scratch("left");
+        let (from, to) = (dir.join("from"), dir.join("to"));
+        fs::write(&from, b"new").unwrap();
+        let kept = Calls { remove: |_| Err(io::ErrorKind::PermissionDenied.into()), ..FILE_SYSTEM };
+        let left = link_or_look(&from, &to, &kept).unwrap();
+        assert_eq!(left.map(|e| e.kind()), Some(io::ErrorKind::PermissionDenied));
+        assert_eq!(fs::read(&to).unwrap(), b"new");
+        assert_eq!(fs::read(&from).unwrap(), b"new");
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
 
@@ -1003,15 +1079,23 @@ mod c_path_tests {
         }
         std::fs::create_dir_all(&dir).unwrap();
         let (from, to) = (dir.join("from"), dir.join("to"));
+        // By the system call where it is made, else by the fallback (council round 6: Sol L6).
+        let rename: fn(&Path, &Path) -> std::io::Result<()> =
+            if super::no_replace::SUPPORTED { super::no_replace::rename } else { |from, to| super::rename_new(from, to).map(drop) };
         std::fs::write(&from, b"new").unwrap();
-        super::no_replace::rename(&from, &to).unwrap();
+        rename(&from, &to).unwrap();
         assert_eq!(std::fs::read(&to).unwrap(), b"new");
         std::fs::write(&from, b"again").unwrap();
-        assert_eq!(super::no_replace::rename(&from, &to).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(rename(&from, &to).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
         std::fs::remove_dir_all(&top).unwrap();
     }
 }
 
+/// The temporary outputs now being written, removed when the process is ended by a signal
+/// (SIGINT, SIGTERM, SIGHUP; SIGBUS from a shrinking input) so that none is left beside the
+/// target. Each is held as a C string in a fixed slot, which the handler reads without
+/// allocating or locking (`unlink` is async-signal-safe). The handlers are installed when the
+/// first temporary file is, so runs that write no file pay nothing.
 #[cfg(unix)]
 pub(crate) mod temps {
     use std::cell::UnsafeCell;
@@ -1348,10 +1432,6 @@ pub(crate) mod temps {
     }
 }
 
-/// Windows: the temporary outputs now being written, removed by a console control handler
-/// (Ctrl+C, Ctrl+Break, the console closed) or by `win::on_in_page_error`. Lock-free fixed
-/// UTF-16 slots (`DeleteFileW`) so the vectored exception handler can clean up without locking
-/// or allocating.
 /// A file's identity on Windows: its volume's serial number and its index there (the same for
 /// every hard link to it, as Unix's device and inode), as `fs::metadata` reads them (a handle
 /// that asks no access, so that a file is read whatever its permissions). `None` if it cannot be
@@ -1387,6 +1467,10 @@ pub(crate) fn file_id(path: &Path) -> Option<(u32, u32, u32)> {
     (done != 0).then_some((info.volume_serial, info.index_high, info.index_low))
 }
 
+/// Windows: the temporary outputs now being written, removed by a console control handler
+/// (Ctrl+C, Ctrl+Break, the console closed) or by `win::on_in_page_error`. Lock-free fixed
+/// UTF-16 slots (`DeleteFileW`) so the vectored exception handler can clean up without locking
+/// or allocating.
 #[cfg(windows)]
 pub(crate) mod temps {
     use std::cell::UnsafeCell;
