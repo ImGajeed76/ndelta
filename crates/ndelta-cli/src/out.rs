@@ -176,9 +176,11 @@ pub(crate) fn library_error(e: &io::Error) -> Option<&ndelta::Error> {
 /// Where a binary output goes: stdout (refused when it is a terminal, unless asked for by
 /// `-o -`), or a file. A file is written to a temporary file in its folder and renamed over it
 /// only once complete ([`Output::finish`], after the inputs are unmapped: Windows refuses to
-/// rename over a mapped file); on any failure, and on SIGINT, SIGTERM or SIGHUP, the temporary
-/// file is removed and the target is left as it was (interrupt-safe; nothing is synced to disk,
-/// so a power loss may still lose either). See [`prepare`] for targets written in place.
+/// rename over a mapped file); a name that was free when the run began is taken only if it still
+/// is (a file made there meanwhile is left as it was and the run fails), unless `-f`; on any
+/// failure, and on SIGINT, SIGTERM or SIGHUP, the temporary file is removed and the target is
+/// left as it was (interrupt-safe; nothing is synced to disk, so a power loss may still lose
+/// either). See [`prepare`] for targets written in place.
 pub(crate) struct Output {
     sink: Sink,
     /// The name the summary uses.
@@ -207,12 +209,27 @@ pub(crate) struct Temp {
     target: PathBuf,
     slot: Option<usize>,
     live: bool,
+    /// Whether the target may be replaced: one that existed (and was to be replaced: `-f`, a yes
+    /// at the terminal), or any with `-f`. Else it is put in place only where its name is still
+    /// free (council round 5: Sol M2: another run's or program's file made meanwhile was replaced).
+    replace: bool,
 }
 
 impl Temp {
-    /// Renames the temporary file over its target; removes it if that fails.
+    /// Renames the temporary file over its target (or to it, where it may not replace one);
+    /// removes it if that fails.
     fn commit(&mut self) -> io::Result<()> {
-        let done = fs::rename(&self.path, &self.target);
+        let done = if self.replace {
+            fs::rename(&self.path, &self.target)
+        } else {
+            crate::sys::rename_new(&self.path, &self.target).map_err(|e| {
+                if e.kind() == io::ErrorKind::AlreadyExists {
+                    io::Error::new(e.kind(), "it was made while this ran, and was left as it was (add -f to overwrite it)")
+                } else {
+                    e
+                }
+            })
+        };
         self.discard(done.is_err());
         done
     }
@@ -331,7 +348,7 @@ pub(crate) fn prepare(path: &Path, inputs: &[&Path], force: bool) -> Result<Prep
                 // The replaced file's permissions (a decoded executable stays executable).
                 let _ = fs::set_permissions(&temp, m.permissions());
             }
-            Ok(Prepared::Temp(file, Temp { path: temp, target, slot, live: true }))
+            Ok(Prepared::Temp(file, Temp { path: temp, target, slot, live: true, replace: force || existing.is_some() }))
         }
         // A writable file in a folder that takes no new file: written in place, as before,
         // unless it is one of the inputs (it would be destroyed while it is read).

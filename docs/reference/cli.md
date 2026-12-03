@@ -151,7 +151,7 @@ Single `BASE` inspects headers without decoding (printing `unknown without the e
 - **Pipes:** any input may be a named pipe or a process substitution (`<(cmd)`), except `NEW` with `--stream`; it is read to its end, never mapped.
 - **Stdout:** Omitting `-o` writes to non-TTY stdout (TTY exits `2`; `-o -` forces TTY output).
 - **Atomic writes:** Regular outputs write to `.ndelta-PID-K.tmp` in the target directory (following symlinks, preserving permissions), then rename after inputs close; temp files are removed on failure, panic, `SIGINT`, `SIGTERM`, or `SIGHUP`. Non-regular outputs (`/dev/null`, FIFOs) write in place.
-- **Overwrites:** Without `-f`, an existing regular file (including a symlink target) prompts `[y/N]` on stderr if stdin and stderr are TTYs and no input is `-`; otherwise exits `1`. Non-regular outputs and `--list` overwrite without prompting.
+- **Overwrites:** Without `-f`, an existing regular file (including a symlink target) prompts `[y/N]` on stderr if stdin and stderr are TTYs and no input is `-`; otherwise exits `1`. Without `-f`, an output that did not exist when the run began is renamed into place only if its name is still free: a file created there meanwhile is kept and the run exits `1`. Non-regular outputs and `--list` overwrite without prompting.
 - **Histories:** `EARLIER...` lists prior versions oldest first, interleaving files and `-d DELTA` (e.g. `v1.txt -d d2 v3.txt NEW`). The encoder considers every version given (within `--history-window` and `--history-bytes`), and a delta may name up to `--history-refs` earlier versions at any distance.
 
 ## JSON output

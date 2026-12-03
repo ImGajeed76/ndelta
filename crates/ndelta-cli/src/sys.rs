@@ -787,6 +787,173 @@ pub(crate) fn read_from(mut file: &fs::File, len: Option<u64>) -> io::Result<Vec
 /// target. Each is held as a C string in a fixed slot, which the handler reads without
 /// allocating or locking (`unlink` is async-signal-safe). The handlers are installed when the
 /// first temporary file is, so runs that write no file pay nothing.
+/// Renames `from` to `to` only where nothing is at `to` (else an `AlreadyExists` error, `from`
+/// left): an output that did not exist when the run began is not put over a file made meanwhile
+/// (council round 5: Sol M2). In one step where the system offers it (Linux
+/// `renameat2(RENAME_NOREPLACE)`, Apple `renamex_np(RENAME_EXCL)`, Windows `MoveFileExW` without
+/// replacing), else where the file system refuses that, a hard link then `from` removed; where
+/// neither works (a file system without either), a look just before the rename.
+pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    match no_replace::rename(from, to) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {}
+        done => return done,
+    }
+    link_or_look(from, to)
+}
+
+/// [`rename_new`] where the system's rename that does not replace is refused.
+fn link_or_look(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::hard_link(from, to) {
+        Ok(()) => {
+            let _ = fs::remove_file(from);
+            return Ok(());
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
+        Err(_) => {}
+    }
+    if fs::symlink_metadata(to).is_ok() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    fs::rename(from, to)
+}
+
+/// The system's rename that does not replace, by the libc that every build links (`syscall`, not
+/// glibc 2.28's `renameat2`). The architectures without a number here use the fallbacks.
+#[cfg(target_os = "linux")]
+mod no_replace {
+    use std::ffi::{CString, c_long};
+    use std::io;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
+    const RENAMEAT2: Option<c_long> = Some(316);
+    #[cfg(target_arch = "x86")]
+    const RENAMEAT2: Option<c_long> = Some(353);
+    #[cfg(target_arch = "arm")]
+    const RENAMEAT2: Option<c_long> = Some(382);
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64"))]
+    const RENAMEAT2: Option<c_long> = Some(276);
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_pointer_width = "64"),
+        target_arch = "x86",
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "loongarch64"
+    )))]
+    const RENAMEAT2: Option<c_long> = None;
+    const AT_FDCWD: c_long = -100;
+    const RENAME_NOREPLACE: c_long = 1;
+
+    #[allow(unsafe_code)]
+    unsafe extern "C" {
+        fn syscall(number: c_long, ...) -> c_long;
+    }
+
+    pub(super) fn rename(from: &Path, to: &Path) -> io::Result<()> {
+        let Some(number) = RENAMEAT2 else { return Err(io::ErrorKind::Unsupported.into()) };
+        let from = CString::new(from.as_os_str().as_bytes())?;
+        let to = CString::new(to.as_os_str().as_bytes())?;
+        // SAFETY: renameat2 reads two NUL-terminated paths that live through the call.
+        #[allow(unsafe_code)]
+        let done = unsafe { syscall(number, AT_FDCWD, from.as_ptr(), AT_FDCWD, to.as_ptr(), RENAME_NOREPLACE) };
+        if done == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+mod no_replace {
+    use std::ffi::{CString, c_char, c_int, c_uint};
+    use std::io;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    const RENAME_EXCL: c_uint = 4;
+
+    #[allow(unsafe_code)]
+    unsafe extern "C" {
+        fn renamex_np(from: *const c_char, to: *const c_char, flags: c_uint) -> c_int;
+    }
+
+    pub(super) fn rename(from: &Path, to: &Path) -> io::Result<()> {
+        let from = CString::new(from.as_os_str().as_bytes())?;
+        let to = CString::new(to.as_os_str().as_bytes())?;
+        // SAFETY: reads two NUL-terminated paths that live through the call.
+        #[allow(unsafe_code)]
+        let done = unsafe { renamex_np(from.as_ptr(), to.as_ptr(), RENAME_EXCL) };
+        if done == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    }
+}
+
+#[cfg(windows)]
+mod no_replace {
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    #[allow(unsafe_code)]
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+    }
+
+    /// `path` as UTF-16 ending in its one NUL (none inside: it would cut the name short).
+    fn wide(path: &Path) -> io::Result<Vec<u16>> {
+        let units: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        if units[..units.len() - 1].contains(&0) { Err(io::ErrorKind::InvalidInput.into()) } else { Ok(units) }
+    }
+
+    /// Without `MOVEFILE_REPLACE_EXISTING`: an existing `to` fails (`ERROR_ALREADY_EXISTS`).
+    pub(super) fn rename(from: &Path, to: &Path) -> io::Result<()> {
+        let (from, to) = (wide(from)?, wide(to)?);
+        // SAFETY: reads two NUL-terminated UTF-16 paths that live through the call.
+        #[allow(unsafe_code)]
+        let done = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) };
+        if done != 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
+mod no_replace {
+    pub(super) fn rename(_: &std::path::Path, _: &std::path::Path) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// A name taken meanwhile is not replaced, by the system's rename or by its fallback (council
+/// round 5: Sol M2).
+#[cfg(test)]
+mod rename_new_tests {
+    #![allow(clippy::unwrap_used)]
+
+    #[test]
+    fn a_name_taken_is_left() {
+        let dir = std::env::temp_dir().join(format!("ndelta-rename-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (from, to) = (dir.join("from"), dir.join("to"));
+        // The system's own call too, where there is one (its number, not a fallback, does it).
+        #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
+        let renames = [super::rename_new, super::link_or_look, super::no_replace::rename];
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
+        let renames = [super::rename_new, super::link_or_look];
+        for rename in renames {
+            std::fs::write(&from, b"new").unwrap();
+            std::fs::write(&to, b"taken").unwrap();
+            assert_eq!(rename(&from, &to).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(std::fs::read(&from).unwrap(), b"new");
+            assert_eq!(std::fs::read(&to).unwrap(), b"taken");
+            std::fs::remove_file(&to).unwrap();
+            rename(&from, &to).unwrap();
+            assert!(!from.exists());
+            assert_eq!(std::fs::read(&to).unwrap(), b"new");
+            std::fs::remove_file(&to).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 #[cfg(unix)]
 pub(crate) mod temps {
     use std::cell::UnsafeCell;
