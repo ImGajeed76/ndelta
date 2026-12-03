@@ -1138,6 +1138,8 @@ pub(crate) fn memory(o: Options, len: usize) -> usize {
 /// the most it may hold (a chunk past the limit at most) is made at once, not grown by doubling
 /// ([`crate::encode_memory`]).
 pub(crate) fn lzma2(data: &[u8], o: Options, limit: usize, room: bool) -> Option<Vec<u8>> {
+    #[cfg(test)]
+    watched::count(data);
     // The range coder's flush writes 5 bytes at least: a block of 5 or fewer is stored (or,
     // empty, the end marker alone) whatever the tables, so none are made.
     if data.len() <= 5 {
@@ -1202,5 +1204,35 @@ pub(crate) fn lzma2(data: &[u8], o: Options, limit: usize, room: bool) -> Option
         need_state_reset = false;
         need_dictionary_reset = false;
         out.extend_from_slice(&e.rc.out);
+    }
+}
+
+/// Tests: how many blocks inside one text [`lzma2`] codes, whatever other tests code meanwhile
+/// (council round 5: Sol L1: a block past the limit was coded twice).
+#[cfg(test)]
+pub(crate) mod watched {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    static START: AtomicUsize = AtomicUsize::new(0);
+    static END: AtomicUsize = AtomicUsize::new(0);
+    static CODED: AtomicUsize = AtomicUsize::new(0);
+
+    /// Counts from now the blocks coded inside `text` (one test at a time watches).
+    pub(crate) fn watch(text: &[u8]) {
+        CODED.store(0, Ordering::SeqCst);
+        START.store(text.as_ptr() as usize, Ordering::SeqCst);
+        END.store(text.as_ptr() as usize + text.len(), Ordering::SeqCst);
+    }
+
+    pub(super) fn count(block: &[u8]) {
+        let at = block.as_ptr() as usize;
+        if !block.is_empty() && (START.load(Ordering::SeqCst)..END.load(Ordering::SeqCst)).contains(&at) {
+            CODED.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// The blocks coded since [`watch`].
+    pub(crate) fn coded() -> usize {
+        CODED.load(Ordering::SeqCst)
     }
 }

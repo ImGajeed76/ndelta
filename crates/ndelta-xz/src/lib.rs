@@ -392,8 +392,10 @@ fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8,
     let mut records = Vec::with_capacity(index_records(plain.len(), size, limit));
     #[cfg(not(feature = "std"))]
     let _ = (threads, count);
-    // The blocks' LZMA2 data, coded independently (on one thread each as it is written).
-    let mut datas: Vec<Option<Vec<u8>>> = Vec::new();
+    // The blocks' LZMA2 data, coded independently (on one thread each as it is written): by the
+    // threads, `Some` (its data, or `None` past the limit, not coded again: council round 5, Sol
+    // L1); else here.
+    let mut datas: Vec<Option<Option<Vec<u8>>>> = Vec::new();
     // WebAssembly without atomics has no threads (spawning one panics): the blocks one by one,
     // the same.
     #[cfg(feature = "std")]
@@ -407,7 +409,7 @@ fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8,
                 let Some(piece) = plain.chunks(size).nth(k) else { break };
                 let data = encode::lzma2(piece, options, limit, false);
                 if let Ok(mut results) = results.lock() {
-                    results[k] = data;
+                    results[k] = Some(data);
                 }
             }
         };
@@ -427,7 +429,7 @@ fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8,
         }
         let start = out.len();
         let data = match datas.get_mut(k).and_then(Option::take) {
-            Some(data) => data,
+            Some(coded) => coded?,
             None => encode::lzma2(piece, options, limit, limit != usize::MAX)?,
         };
         let check_len = check_size(check);
@@ -531,5 +533,33 @@ mod threads_tests {
         } else {
             assert!(encode(b"a", max_params).is_none());
         }
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod limit_tests {
+    use super::*;
+
+    /// A block the threads found past the limit is not coded again on this one (council round 5:
+    /// Sol L1): each of three blocks of noise, past the limit alone, is coded once; the stream is
+    /// refused as before. Without a limit, the stream is what one thread makes.
+    #[test]
+    fn a_block_past_the_limit_is_coded_once() {
+        let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+        let plain: Vec<u8> = (0..3 * (256 << 10))
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x.to_le_bytes()[3]
+            })
+            .collect();
+        let params = Params { level: 1, extreme: false, check: 1, block_size: 256 << 10 };
+        encode::watched::watch(&plain);
+        assert_eq!(encode_threads(&plain, params, (4, usize::MAX), 100_000), None);
+        assert_eq!(encode::watched::coded(), 3);
+        let whole = encode_threads(&plain, params, (4, usize::MAX), usize::MAX);
+        assert!(whole.is_some());
+        assert_eq!(whole, encode_threads(&plain, params, (1, usize::MAX), usize::MAX));
     }
 }
