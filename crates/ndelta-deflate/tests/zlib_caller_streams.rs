@@ -163,3 +163,18 @@ fn random_blocks_never_panic() {
     }
     assert!(refused > 0);
 }
+
+/// Markers near the end of `usize` (council round 5, all three): a caller's empty stored blocks at
+/// `usize::MAX` (and just past half of it) are refused, not multiplied past `usize` in the marker
+/// test before the blocks are checked (a panic where overflow is checked: debug, test, gate).
+#[test]
+fn markers_near_the_end_of_usize_are_refused() {
+    let stored = |at| Block { last: false, coding: Coding::Stored { padding: 0, len: 0 }, tokens: 0..0, plain: at..at };
+    let fixed = |last| Block { last, coding: Coding::Fixed, tokens: 0..0, plain: 0..0 };
+    for (first, second) in [(usize::MAX, usize::MAX), (usize::MAX / 2 + 1, usize::MAX), (usize::MAX / 2 + 1, 0)] {
+        let blocks = vec![fixed(false), stored(first), stored(second), fixed(true)];
+        let stream = Stream { plain: Cow::Owned(vec![0; 10]), blocks, ..Stream::default() };
+        assert_eq!(find_recipe(&stream, b"not a stream that rebuilds"), None);
+        assert_eq!(find_recipe_counted(&stream, b"x", usize::MAX, on_one_thread), None);
+    }
+}

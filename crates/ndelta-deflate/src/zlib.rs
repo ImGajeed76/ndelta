@@ -615,11 +615,12 @@ where
         .map(|b| b.plain.start)
         .collect();
     let size = *markers.first()?;
-    if size < MIN_CHUNK || markers.iter().enumerate().any(|(k, &m)| m != (k + 1) * size) {
+    if size < MIN_CHUNK || markers.iter().enumerate().any(|(k, &m)| (k + 1).checked_mul(size) != Some(m)) {
         return None;
     }
     // The pieces are found by the blocks' positions: a caller's stream (every field is public)
-    // whose blocks are not where an inflate puts them is refused, not indexed past.
+    // whose blocks are not where an inflate puts them is refused, not indexed past (the marker
+    // test above multiplies the positions checked: they are not yet known to be in the text).
     if !crate::inflate::well_formed(inflated) {
         return None;
     }
