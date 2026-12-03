@@ -1294,6 +1294,41 @@ pub(crate) mod temps {
 /// (Ctrl+C, Ctrl+Break, the console closed) or by `win::on_in_page_error`. Lock-free fixed
 /// UTF-16 slots (`DeleteFileW`) so the vectored exception handler can clean up without locking
 /// or allocating.
+/// A file's identity on Windows: its volume's serial number and its index there (the same for
+/// every hard link to it, as Unix's device and inode), as `fs::metadata` reads them (a handle
+/// that asks no access, so that a file is read whatever its permissions). `None` if it cannot be
+/// opened.
+#[cfg(windows)]
+pub(crate) fn file_id(path: &Path) -> Option<(u32, u32, u32)> {
+    use std::ffi::c_void;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    /// `BY_HANDLE_FILE_INFORMATION` (the three `FILETIME`s as pairs of words).
+    #[repr(C)]
+    #[derive(Default)]
+    struct Info {
+        attributes: u32,
+        times: [[u32; 2]; 3],
+        volume_serial: u32,
+        size: [u32; 2],
+        links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+    #[allow(unsafe_code)]
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(file: *mut c_void, info: *mut Info) -> i32;
+    }
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let file = fs::OpenOptions::new().access_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path).ok()?;
+    let mut info = Info::default();
+    // SAFETY: the handle is open for the call, which writes one `Info`.
+    #[allow(unsafe_code)]
+    let done = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) };
+    (done != 0).then_some((info.volume_serial, info.index_high, info.index_low))
+}
+
 #[cfg(windows)]
 pub(crate) mod temps {
     use std::cell::UnsafeCell;

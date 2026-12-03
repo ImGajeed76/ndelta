@@ -379,15 +379,22 @@ fn follow_links(path: &Path) -> PathBuf {
     p
 }
 
-/// Whether `a` and `b` are the same file (device and inode on Unix; elsewhere the same
-/// canonical path).
+/// Whether `a` and `b` are the same file (device and inode on Unix; on Windows volume serial and
+/// file index, or the same canonical path; elsewhere the same canonical path). Two hard links to
+/// one file are the same file (council round 5: Sol M3: on Windows the canonical paths alone took
+/// them for two, and an input was truncated through the other link).
 fn same_file(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         matches!((fs::metadata(a), fs::metadata(b)), (Ok(x), Ok(y)) if x.dev() == y.dev() && x.ino() == y.ino())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        matches!((crate::sys::file_id(a), crate::sys::file_id(b)), (Some(x), Some(y)) if x == y)
+            || matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
     }
@@ -763,6 +770,30 @@ mod tests {
     #[test]
     fn json_escapes() {
         assert_eq!(json_string("a\"b\\c\n\u{1}é"), "\"a\\\"b\\\\c\\n\\u0001é\"");
+    }
+}
+
+/// Hard links are one file (council round 5: Sol M3; the Unix check compared device and inode
+/// already).
+#[cfg(all(test, any(unix, windows)))]
+mod same_file_tests {
+    #![allow(clippy::unwrap_used)]
+
+    #[test]
+    fn hard_links_are_one_file() {
+        let dir = std::env::temp_dir().join(format!("ndelta-same-file-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b, c) = (dir.join("a"), dir.join("b"), dir.join("c"));
+        std::fs::write(&a, b"one file").unwrap();
+        std::fs::hard_link(&a, &b).unwrap();
+        std::fs::write(&c, b"one file").unwrap();
+        assert!(super::same_file(&a, &b));
+        assert!(super::same_file(&b, &a));
+        assert!(super::same_file(&a, &a));
+        assert!(!super::same_file(&a, &c));
+        assert!(!super::same_file(&a, &dir.join("none")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 
