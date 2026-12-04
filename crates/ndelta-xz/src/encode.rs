@@ -24,7 +24,7 @@ pub(crate) const CHUNK_MAX: usize = 1 << 16;
 const UNCOMPRESSED_MAX: usize = 1 << 21;
 
 /// The encoder settings of a preset.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Options {
     pub(crate) props: Props,
     pub(crate) dict_size: u32,
@@ -100,6 +100,7 @@ pub(crate) fn dist_slot(dist: u32) -> u32 {
 }
 
 /// Prices of a length coder, kept current for the normal parser.
+#[cfg_attr(test, derive(PartialEq))]
 struct LenPrices {
     /// Per position state (a fixed number of them: indexes masked to it need no checks).
     prices: Box<[[u32; LEN_SYMBOLS]; POS_STATES_MAX]>,
@@ -146,6 +147,7 @@ impl LenPrices {
 
 /// One position of the normal parser.
 #[derive(Clone, Copy, Default)]
+#[cfg_attr(test, derive(PartialEq))]
 struct Optimal {
     state: State,
     prev_1_is_literal: bool,
@@ -172,6 +174,17 @@ impl Optimal {
     fn is_short_rep(&self) -> bool {
         self.back_prev == 0
     }
+}
+
+/// The prices of fresh probabilities, alike after every reset (the normal parser's): those of a
+/// length (alike in every position state and in both length coders) and of distances.
+#[derive(Clone, Copy)]
+#[cfg_attr(test, derive(PartialEq))]
+struct FreshPrices {
+    len: [u32; LEN_SYMBOLS],
+    dist_slot: [[u32; DIST_SLOTS]; DIST_STATES],
+    dist: [[u32; FULL_DISTANCES as usize]; DIST_STATES],
+    align: [u32; ALIGN_SIZE as usize],
 }
 
 /// The LZMA encoder of one block.
@@ -204,6 +217,9 @@ pub(crate) struct Encoder<'a> {
     /// Indexed modulo its length, so without bounds checks (every index is below it; the
     /// checks were 1.5 KB of the decoder, which rebuilds xz streams).
     opts: Box<[Optimal; OPTS]>,
+    /// Computed once for the encoder and copied at each reset (C12: each block's reset and first
+    /// step computed them again, the most of a block of a few bytes once its tables were kept).
+    fresh: FreshPrices,
 }
 
 impl<'a> Encoder<'a> {
@@ -243,9 +259,67 @@ impl<'a> Encoder<'a> {
                 Ok(opts) => opts,
                 Err(_) => unreachable!(),
             },
+            fresh: FreshPrices {
+                len: [0; LEN_SYMBOLS],
+                dist_slot: [[0; DIST_SLOTS]; DIST_STATES],
+                dist: [[0; FULL_DISTANCES as usize]; DIST_STATES],
+                align: [0; ALIGN_SIZE as usize],
+            },
         };
+        if !o.fast {
+            // The probabilities are fresh: the prices a reset starts from.
+            e.match_len.update(&e.probs.match_len, 0);
+            e.fill_dist_prices();
+            e.fill_align_prices();
+            e.fresh = FreshPrices { len: e.match_len.prices[0], dist_slot: e.dist_slot_prices, dist: e.dist_prices, align: e.align_prices };
+        }
+        #[cfg(test)]
+        crate::mf::setup::add(OPTS);
         e.reset();
         e
+    }
+
+    /// Takes `data`, the next block of a stream with the same options: the encoder
+    /// [`Encoder::new`] makes for it, from the tables of the last block (C12: their setup took
+    /// seconds for a stream of tiny blocks, whatever their size). The parser's steps are reset
+    /// as far as the last block can have written them: the normal parser writes steps at
+    /// offsets from a position to the end of the block at most (`buf_avail_full`).
+    pub(crate) fn next_block(&mut self, data: &'a [u8]) {
+        let written = (self.mf.data.len() + 1).min(OPTS);
+        self.mf.next_block(data, self.opts_cfg.dict_size);
+        self.rc = RangeEncoder::new();
+        self.uncomp_size = 0;
+        self.matches.clear();
+        self.matches_count = 0;
+        self.longest_match_length = 0;
+        self.initialized = false;
+        // The distance prices are left as they are: the reset copies the fresh ones in (the
+        // fast parser never writes them: zero, as in a new encoder).
+        self.opts[..written].fill(Optimal::default());
+        #[cfg(test)]
+        crate::mf::setup::add(written);
+        self.reset();
+    }
+
+    /// Tests: whether this encoder is in the state `other` is in, every table alike, its match
+    /// finder's tables all empty.
+    #[cfg(test)]
+    pub(crate) fn same_as(&self, other: &Self) -> bool {
+        self.rc == other.rc
+            && self.mf.same_and_empty(&other.mf)
+            && self.opts_cfg == other.opts_cfg
+            && (self.uncomp_size, self.state, self.reps) == (other.uncomp_size, other.state, other.reps)
+            && (self.matches.len(), self.matches.capacity()) == (other.matches.len(), other.matches.capacity())
+            && (self.matches_count, self.longest_match_length, self.initialized) == (other.matches_count, other.longest_match_length, other.initialized)
+            && (self.pos_mask, self.literal_mask) == (other.pos_mask, other.literal_mask)
+            && self.probs == other.probs
+            && (self.match_len == other.match_len && self.rep_len == other.rep_len)
+            && (self.dist_slot_prices == other.dist_slot_prices && self.dist_prices == other.dist_prices)
+            && (self.dist_table_size, self.match_price_count) == (other.dist_table_size, other.match_price_count)
+            && (self.align_prices == other.align_prices && self.align_price_count == other.align_price_count)
+            && (self.opts_end_index, self.opts_current_index) == (other.opts_end_index, other.opts_current_index)
+            && self.opts == other.opts
+            && self.fresh == other.fresh
     }
 
     /// liblzma's `lzma_lzma_encoder_reset`: probabilities, state and prices start over.
@@ -253,14 +327,28 @@ impl<'a> Encoder<'a> {
         self.state = State::default();
         self.reps = [0; 4];
         self.probs = Probs::new(self.opts_cfg.props);
-        if !self.opts_cfg.fast {
+        if self.opts_cfg.fast {
+            self.match_price_count = u32::MAX / 2;
+            self.align_price_count = u32::MAX / 2;
+        } else {
+            // The prices of the fresh probabilities: those `update` gives each position state of
+            // both length coders, and those the parser's first step computed (no symbol is coded
+            // before it, and nothing is searched ahead after a reset: C12, the same values).
+            debug_assert_eq!(self.mf.read_ahead, 0);
             for pos_state in 0..=self.pos_mask as usize {
-                self.match_len.update(&self.probs.match_len, pos_state);
-                self.rep_len.update(&self.probs.rep_len, pos_state);
+                for prices in [&mut self.match_len, &mut self.rep_len] {
+                    prices.prices[pos_state] = self.fresh.len;
+                    prices.counters[pos_state] = prices.table_size;
+                }
             }
+            self.dist_slot_prices = self.fresh.dist_slot;
+            self.dist_prices = self.fresh.dist;
+            self.align_prices = self.fresh.align;
+            self.match_price_count = 0;
+            self.align_price_count = 0;
+            #[cfg(test)]
+            crate::mf::setup::add(2 * (self.pos_mask as usize + 1) * LEN_SYMBOLS + size_of::<FreshPrices>() / 4 - LEN_SYMBOLS);
         }
-        self.match_price_count = u32::MAX / 2;
-        self.align_price_count = u32::MAX / 2;
         self.opts_end_index = 0;
         self.opts_current_index = 0;
     }
@@ -1137,7 +1225,11 @@ pub(crate) fn memory(o: Options, len: usize) -> usize {
 /// encoder for one block); `None` once it holds more than `limit` bytes. With `room`, room for
 /// the most it may hold (a chunk past the limit at most) is made at once, not grown by doubling
 /// ([`crate::encode_memory`]).
-pub(crate) fn lzma2(data: &[u8], o: Options, limit: usize, room: bool) -> Option<Vec<u8>> {
+///
+/// The encoder is taken from `kept` (made for the first block) and left there for the next
+/// block of the stream, with the same options; the caller drops it where its tables must not be
+/// held.
+pub(crate) fn lzma2<'a>(data: &'a [u8], o: Options, limit: usize, room: bool, kept: &mut Option<Encoder<'a>>) -> Option<Vec<u8>> {
     #[cfg(test)]
     watched::count(data);
     // The range coder's flush writes 5 bytes at least: a block of 5 or fewer is stored (or,
@@ -1152,7 +1244,14 @@ pub(crate) fn lzma2(data: &[u8], o: Options, limit: usize, room: bool) -> Option
         out.push(0);
         return Some(out);
     }
-    let mut e = Encoder::new(data, o);
+    let e = match kept {
+        Some(e) => {
+            debug_assert_eq!(e.opts_cfg, o);
+            e.next_block(data);
+            e
+        }
+        None => kept.insert(Encoder::new(data, o)),
+    };
     let mut out = Vec::with_capacity(if room { crate::data_room(data.len(), limit) } else { 0 });
     let mut need_properties = true;
     let mut need_state_reset = false;
@@ -1234,5 +1333,116 @@ pub(crate) mod watched {
     /// The blocks coded since [`watch`].
     pub(crate) fn coded() -> usize {
         CODED.load(Ordering::SeqCst)
+    }
+}
+
+/// One encoder through the blocks of a stream (C12): each block coded as by an encoder of its
+/// own, from the state that encoder starts in, with setup work in proportion to the block.
+#[cfg(test)]
+mod reuse_tests {
+    use super::{Encoder, OPTS, Options, lzma2};
+    use alloc::vec::Vec;
+
+    /// Text, runs and noise, `len` bytes.
+    fn mixed(len: usize) -> Vec<u8> {
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let words: [&[u8]; 6] = [b"delta ", b"of ", b"blocks ", b"\n", b"{\"k\": 12, ", b"the "];
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            match x % 7 {
+                0 => out.extend(core::iter::repeat_n(x.to_le_bytes()[2], (x >> 40) as usize % 300)),
+                1 => out.extend_from_slice(&x.to_le_bytes()),
+                _ => out.extend_from_slice(words[(x >> 8) as usize % words.len()]),
+            }
+        }
+        out.truncate(len);
+        out
+    }
+
+    /// The settings to try: the hash chains of presets 0 and 1 (fast parser), and binary trees
+    /// with the normal parser (2e, as in the slow fuzz units, and 6); under Miri preset 0 and 2e
+    /// with a dictionary of 4 KiB (the smallest tables).
+    fn options() -> Vec<Options> {
+        if cfg!(miri) {
+            let mut small = Options::preset(2, true);
+            small.dict_size = 1 << 12;
+            return [Options::preset(0, false), small].into();
+        }
+        [(0, false), (1, false), (2, true), (6, false)].iter().map(|&(level, extreme)| Options::preset(level, extreme)).collect()
+    }
+
+    /// Block lengths: many tiny ones (stored ones of 5 bytes and less among them) and then large
+    /// ones (past the hash table's sixteenth, preset 0's dictionary and an LZMA2 chunk's 2 MiB of
+    /// input), and the other way round.
+    fn lengths() -> [Vec<usize>; 2] {
+        let mut tiny = Vec::new();
+        for k in 0..if cfg!(miri) { 12 } else { 200 } {
+            tiny.push([6, 7, 1, 5, 9, 64, 3, 6, 300, 6, 2, 17][k % 12]);
+        }
+        let large: Vec<usize> = if cfg!(miri) { [700, 40].into() } else { [4_100, (256 << 10) + 3, 3_000, (2 << 20) + 17, 600_000].into() };
+        let mut up = tiny.clone();
+        up.extend(&large);
+        let mut down = large;
+        down.extend(&tiny);
+        [up, down]
+    }
+
+    #[test]
+    fn blocks_through_one_encoder_are_as_through_new_ones() {
+        for lengths in lengths() {
+            let text = mixed(lengths.iter().sum());
+            let mut blocks = Vec::new();
+            let mut at = 0;
+            for &len in &lengths {
+                blocks.push(&text[at..at + len]);
+                at += len;
+            }
+            for o in options() {
+                // The output: one encoder kept through the blocks, a new one for each.
+                let mut kept = None;
+                for (k, block) in blocks.iter().enumerate() {
+                    let fresh = lzma2(block, o, usize::MAX, false, &mut None);
+                    assert!(lzma2(block, o, usize::MAX, false, &mut kept) == fresh, "{o:?}: block {k} of {}", block.len());
+                }
+                // The state the kept encoder takes each block in: a new encoder's.
+                let mut kept: Option<Encoder<'_>> = None;
+                for (k, block) in blocks.iter().enumerate() {
+                    if let Some(e) = kept.as_mut() {
+                        e.next_block(block);
+                        assert!(e.same_as(&Encoder::new(block, o)), "{o:?}: block {k} of {}", block.len());
+                    }
+                    lzma2(block, o, usize::MAX, false, &mut kept);
+                }
+            }
+        }
+    }
+
+    /// A block of a few bytes sets up a few entries for each (C11, item 4: the fuzz unit of 16
+    /// bytes coded 64 KiB of zeros in blocks of 6 at preset 2e, each block clearing a hash table
+    /// of 4.4 MB, 6.5 s): at most 16 for each byte and 4096 a block, besides the tables of a new
+    /// encoder for the first block and for one after each time the stream's buffer grows (the
+    /// encoder is dropped then: [`crate::encode_with`]). Counted on this thread (one thread codes
+    /// the stream).
+    #[test]
+    #[cfg_attr(miri, ignore = "the tables of presets 2 to 6 (4 to 17 MB each) are too much for Miri")]
+    fn tiny_blocks_set_up_in_proportion_to_their_length() {
+        let zeros = alloc::vec![0u8; 64 << 10];
+        for (level, extreme) in [(2, true), (0, false), (1, false), (6, false)] {
+            let o = Options::preset(level, extreme);
+            for block in [6usize, 7, 40, 200] {
+                let params = crate::Params { level, extreme, check: crate::checks::SHA256, block_size: block as u64 };
+                crate::mf::setup::take();
+                let stream = crate::encode_threads(&zeros, params, (1, usize::MAX), usize::MAX).expect("a stream");
+                let written = crate::mf::setup::take();
+                // The stream's buffer starts at a third of the text and doubles.
+                let growths = (stream.len() / (zeros.len() / 3 + 64)).checked_ilog2().map_or(0, |g| g as usize + 1);
+                let new = crate::mf::MatchFinder::memory(o.mf, o.dict_size, block) / 4 + OPTS + 4096;
+                let most = new * (1 + growths) + zeros.len().div_ceil(block) * (16 * block + 4096);
+                assert!(written <= most, "preset {level} extreme {extreme}, blocks of {block}: {written} entries set up, more than {most}");
+            }
+        }
     }
 }

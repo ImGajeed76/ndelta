@@ -94,6 +94,7 @@ pub(crate) fn direct_price(bits: u32) -> u32 {
 }
 
 /// The range encoder, writing to `out`.
+#[cfg_attr(test, derive(PartialEq))]
 pub(crate) struct RangeEncoder {
     low: u64,
     cache_size: u64,

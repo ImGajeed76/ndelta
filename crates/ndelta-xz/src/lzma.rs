@@ -56,6 +56,7 @@ impl Props {
 
 /// Probabilities of a length coder.
 #[derive(Clone)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(crate) struct LenProbs {
     pub(crate) choice: u16,
     pub(crate) choice2: u16,
@@ -78,6 +79,7 @@ impl LenProbs {
 
 /// All probabilities of an LZMA coder.
 #[derive(Clone)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(crate) struct Probs {
     /// `0x300` per literal context (`lc + lp` bits).
     pub(crate) literal: Vec<u16>,

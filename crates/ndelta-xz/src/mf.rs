@@ -108,6 +108,8 @@ impl<'a> MatchFinder<'a> {
         } else {
             4 + nice_len / 4
         };
+        #[cfg(test)]
+        setup::add(hash_count as usize + sons);
         Self {
             data,
             read_pos: 0,
@@ -122,6 +124,71 @@ impl<'a> MatchFinder<'a> {
             nice_len,
             kind,
         }
+    }
+
+    /// Takes `data`, the next block of a stream, with the same settings (`dict_size` among
+    /// them): the match finder [`MatchFinder::new`] makes for it (every entry empty, the same
+    /// sizes, offset and cyclic size), from the tables of the last block. The hash table follows
+    /// the dictionary, not the block (4 MiB and more from preset 2): made again for each block,
+    /// it made a stream of tiny blocks cost seconds (C11, item 4). Only the entries the last
+    /// block can have written are cleared, those at the hashes of its positions (computed
+    /// again), or the whole table where that costs less; the cyclic buffer follows the block,
+    /// and is cleared, or made again at another block's size.
+    pub(crate) fn next_block(&mut self, data: &'a [u8], dict_size: u32) {
+        // A position takes three hashes and clears scattered entries, about what clearing 16
+        // entries in one pass over the table takes: past a sixteenth of the table, one pass.
+        const PASS_PER_POSITION: usize = 16;
+        // Entries are written only at positions with `hash_bytes` bytes left (`find_raw`,
+        // `skip_one`), at the slots of their hashes; normalizing keeps an entry in its slot.
+        let positions = (self.data.len() + 1).saturating_sub(self.kind.hash_bytes() as usize);
+        if positions.saturating_mul(PASS_PER_POSITION) < self.hash.len() {
+            for at in 0..positions {
+                self.read_pos = at;
+                let (h2, h3, hv) = self.hashes();
+                self.hash[h2 as usize] = EMPTY;
+                if self.kind == Kind::Hc3 {
+                    self.hash[(FIX_3_HASH_SIZE + hv) as usize] = EMPTY;
+                } else {
+                    self.hash[(FIX_3_HASH_SIZE + h3) as usize] = EMPTY;
+                    self.hash[(FIX_4_HASH_SIZE + hv) as usize] = EMPTY;
+                }
+            }
+            #[cfg(test)]
+            setup::add(positions * if self.kind == Kind::Hc3 { 2 } else { 3 });
+        } else {
+            self.hash.fill(EMPTY);
+            #[cfg(test)]
+            setup::add(self.hash.len());
+        }
+        let cyclic_size = dict_size.min(u32::try_from(data.len()).unwrap_or(u32::MAX)) + 1;
+        let sons = if self.kind == Kind::Bt4 { cyclic_size as usize * 2 } else { cyclic_size as usize };
+        if self.son.len() == sons {
+            self.son.fill(EMPTY);
+        } else {
+            // The old buffer goes first: no more memory than a new match finder's.
+            self.son = Vec::new();
+            self.son = vec![EMPTY; sons];
+        }
+        #[cfg(test)]
+        setup::add(sons);
+        self.data = data;
+        self.read_pos = 0;
+        self.read_ahead = 0;
+        self.offset = cyclic_size;
+        self.cyclic_pos = 0;
+        self.cyclic_size = cyclic_size;
+    }
+
+    /// Tests: whether this match finder is in the state `other` is in, every entry of its
+    /// tables alike, and its tables all empty.
+    #[cfg(test)]
+    pub(crate) fn same_and_empty(&self, other: &Self) -> bool {
+        core::ptr::eq(self.data, other.data)
+            && (self.read_pos, self.read_ahead, self.offset, self.cyclic_pos, self.cyclic_size) == (other.read_pos, other.read_ahead, other.offset, other.cyclic_pos, other.cyclic_size)
+            && (self.hash_mask, self.depth, self.nice_len, self.kind) == (other.hash_mask, other.depth, other.nice_len, other.kind)
+            && self.hash == other.hash
+            && self.son == other.son
+            && self.hash.iter().chain(&self.son).all(|&h| h == EMPTY)
     }
 
     /// Bytes after `read_pos`.
@@ -444,5 +511,26 @@ impl<'a> MatchFinder<'a> {
                 len0 = len;
             }
         }
+    }
+}
+
+/// Tests: the table entries a block's setup writes on this thread (match finder tables made or
+/// cleared, parser steps reset, length prices computed or copied), to bound the setup of a block
+/// by its length.
+#[cfg(test)]
+pub(crate) mod setup {
+    use core::cell::Cell;
+
+    std::thread_local! {
+        static WRITTEN: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn add(entries: usize) {
+        WRITTEN.with(|w| w.set(w.get().saturating_add(entries)));
+    }
+
+    /// The entries written on this thread since the last call.
+    pub(crate) fn take() -> usize {
+        WRITTEN.with(|w| w.replace(0))
     }
 }

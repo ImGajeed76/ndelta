@@ -89,6 +89,8 @@ for set in $SETS; do
         run plain memmem-nostd "" -p ndelta-memmem --no-default-features
         run plain sha256 "" -p ndelta-sha256
         run plain sais "" -p ndelta-sais
+        # One xz encoder kept through a stream's blocks, its tables cleared as a new one's (C12).
+        run plain xz-reuse "" -p ndelta-xz --lib -- --exact encode::reuse_tests::blocks_through_one_encoder_are_as_through_new_ones
         run plain inflate "" -p ndelta-deflate --lib -- inflate::tests::stored_fixed_and_dynamic inflate::tests::errors \
             inflate::tests::racing_threads_share_one_fixed_table inflate::tests::huffman_trees_reject_oversubscribed_and_incomplete_lengths
         run plain lib "" -p ndelta --lib -- "${LIB_UNITS[@]}"

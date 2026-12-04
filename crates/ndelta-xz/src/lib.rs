@@ -425,10 +425,12 @@ fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8,
         let (held, past) = (AtomicUsize::new(0), AtomicBool::new(false));
         let results = std::sync::Mutex::new(&mut datas);
         let work = || {
+            // One encoder a thread, from block to block (C12).
+            let mut kept = None;
             while !past.load(Relaxed) && held.load(Relaxed) <= limit {
                 let k = next.fetch_add(1, Relaxed);
                 let Some(piece) = plain.chunks(size).nth(k) else { break };
-                let data = encode::lzma2(piece, options, limit, false);
+                let data = encode::lzma2(piece, options, limit, false, &mut kept);
                 match &data {
                     Some(data) => {
                         held.fetch_add(data.len().min(piece.len()), Relaxed);
@@ -457,6 +459,10 @@ fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8,
             return None;
         }
     }
+    // The encoder, from block to block (C12); dropped where the stream grows and after the last
+    // block, so that the stream never grows beside its tables (as before, when each block's
+    // encoder was dropped at its end).
+    let mut kept = None;
     for (k, piece) in plain.chunks(size).enumerate() {
         if out.len() > limit {
             return None;
@@ -464,8 +470,11 @@ fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8,
         let start = out.len();
         let data = match datas.get_mut(k).and_then(Option::take) {
             Some(coded) => coded?,
-            None => encode::lzma2(piece, options, limit, limit != usize::MAX)?,
+            None => encode::lzma2(piece, options, limit, limit != usize::MAX, &mut kept)?,
         };
+        if k + 1 == count {
+            kept = None;
+        }
         let check_len = check_size(check);
         // The multithreaded encoder sizes the header for the largest block before coding,
         // and stores a block that does not fit its buffer.
@@ -483,8 +492,12 @@ fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8,
         // The whole block against the limit before it is written (past it, the stream is too
         // large: `out` grows no further than the limit).
         let compressed = if stored { lzma2_bound(piece.len() as u64) as usize } else { data.len() };
-        if out.len() + (header.len() + compressed).next_multiple_of(4) + check_len > limit {
+        let block_len = (header.len() + compressed).next_multiple_of(4) + check_len;
+        if out.len() + block_len > limit {
             return None;
+        }
+        if out.capacity() - out.len() < block_len {
+            kept = None;
         }
         let header_len = header.len();
         out.extend_from_slice(&header);
