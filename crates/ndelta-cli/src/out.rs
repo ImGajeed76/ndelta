@@ -277,6 +277,21 @@ pub(crate) enum Prepared {
     Direct(fs::File),
 }
 
+/// An input of a run: a file, or stdin (`-` on the command line; a `--list` item's `-` is a file
+/// of that name: council round 7: Sol L2).
+#[derive(Clone, Copy)]
+pub(crate) enum Source<'a> {
+    File(&'a Path),
+    Stdin,
+}
+
+impl<'a> Source<'a> {
+    /// A path of the command line: `-` is stdin.
+    pub(crate) fn of(path: &'a Path) -> Self {
+        if path.as_os_str() == "-" { Self::Stdin } else { Self::File(path) }
+    }
+}
+
 /// Whether an existing output file is replaced.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Replace {
@@ -291,10 +306,10 @@ pub(crate) enum Replace {
 impl Replace {
     /// `-f`, else ask where a person can answer: stdin and stderr terminals, no input read from
     /// stdin.
-    pub(crate) fn of(force: bool, inputs: &[&Path]) -> Self {
+    pub(crate) fn of(force: bool, inputs: &[Source<'_>]) -> Self {
         if force {
             Self::Yes
-        } else if io::stdin().is_terminal() && io::stderr().is_terminal() && !inputs.iter().any(|p| p.as_os_str() == "-") {
+        } else if io::stdin().is_terminal() && io::stderr().is_terminal() && !inputs.iter().any(|input| matches!(input, Source::Stdin)) {
             Self::Ask
         } else {
             Self::No
@@ -322,7 +337,7 @@ fn confirm(path: &Path) -> bool {
 /// before; a dangling link's target is created), a read-only file refused. `inputs`: the files
 /// read, which may not be written in place. The error is why it cannot be written.
 #[inline(never)]
-pub(crate) fn prepare(path: &Path, inputs: &[&Path], force: bool) -> Result<Prepared, String> {
+pub(crate) fn prepare(path: &Path, inputs: &[Source<'_>], force: bool) -> Result<Prepared, String> {
     let fail = |why: &str| why.to_owned();
     let text = path.as_os_str();
     if text.is_empty() {
@@ -370,7 +385,10 @@ pub(crate) fn prepare(path: &Path, inputs: &[&Path], force: bool) -> Result<Prep
         // A writable file in a folder that takes no new file: written in place, as before,
         // unless it is one of the inputs (it would be destroyed while it is read).
         Err(e) if existing.is_some() && e.kind() == io::ErrorKind::PermissionDenied => {
-            if inputs.iter().any(|input| same_file(input, &target) || (input.as_os_str() == "-" && stdin_is(&target))) {
+            if inputs.iter().any(|input| match input {
+                Source::File(path) => same_file(path, &target),
+                Source::Stdin => stdin_is(&target),
+            }) {
                 return Err(fail("it is also an input, and its folder takes no temporary file to write it safely: write to another path"));
             }
             fs::OpenOptions::new().write(true).truncate(true).open(&target).map(Prepared::Direct).map_err(|e| fail(&why(&e)))
@@ -418,8 +436,8 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 /// Whether stdin is the file `target` (device and inode on Unix, volume serial and file index on
-/// Windows): an input given as `-` is read from there, also a file redirected to it (council
-/// round 6: Sol M1: such an input was written in place before it was read).
+/// Windows): an input given as `-` on the command line is read from there, also a file redirected
+/// to it (council round 6: Sol M1: such an input was written in place before it was read).
 fn stdin_is(target: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -456,17 +474,22 @@ fn temp_like(target: &Path) -> Option<&[u8]> {
 /// A new file in `dir` (where a rename puts it in place): `.ndelta-PID-K.tmp`, short whatever
 /// the target's name (a name near the file system's limit still has room), never the name of
 /// `target` itself, in any case (Windows, macOS) or with trailing dots or spaces (Windows)
-/// (council round 6: Sol L5: the unfinished output was written at its name). Reserves a slot
-/// and installs the signal handlers before creating the file, then marks the slot live only after
-/// `create_new` succeeds so a pre-existing file is never unlinked; fails cleanly if teardown has
-/// already started.
+/// (council round 6: Sol L5: the unfinished output was written at its name), nor of an output of
+/// the `--list` ([`OUTPUTS`]). Reserves a slot and installs the signal handlers before creating
+/// the file, then marks the slot live only after `create_new` succeeds so a pre-existing file is
+/// never unlinked; fails cleanly if teardown has already started.
 fn temp_in(dir: &Path, target: &Path) -> io::Result<(fs::File, PathBuf, Option<usize>)> {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let own = temp_like(target);
-    for attempt in 0..=1000u32 {
+    let outputs = OUTPUTS.get().map_or(&[][..], Vec::as_slice);
+    // Names tried: a file there already (1,000 of them, then the error); a name skipped is none
+    // (council round 7: Sol L1, Neon L1: the last skipped, the loop ended in a panic).
+    let mut tried = 0u32;
+    loop {
         let k = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let name = format!(".ndelta-{}-{k}.tmp", std::process::id());
-        if own.is_some_and(|own| own.eq_ignore_ascii_case(name.as_bytes())) {
+        let name_of = |output: &[u8]| output.eq_ignore_ascii_case(name.as_bytes());
+        if own.is_some_and(name_of) || outputs.iter().any(|output| name_of(output)) {
             continue;
         }
         let temp = dir.join(name);
@@ -482,18 +505,29 @@ fn temp_in(dir: &Path, target: &Path) -> io::Result<(fs::File, PathBuf, Option<u
             }
             Err(e) => {
                 crate::sys::temps::cancel(slot);
-                if e.kind() != io::ErrorKind::AlreadyExists || attempt == 1000 {
+                tried += 1;
+                if e.kind() != io::ErrorKind::AlreadyExists || tried > 1000 {
                     return Err(e);
                 }
             }
         }
     }
-    unreachable!()
+}
+
+/// The names of a `--list`'s outputs that may be temporary files' (as [`temp_like`] has them),
+/// which no temporary file takes: an item put its output at another item's temporary file while
+/// that was written, which then moved it to its own name, both successful (council round 7: Sol
+/// M2). A link that leads to such a name is skipped by its own item alone (its target's name).
+static OUTPUTS: std::sync::OnceLock<Vec<Box<[u8]>>> = std::sync::OnceLock::new();
+
+/// Records the outputs of a `--list` (see [`OUTPUTS`]) before any is written.
+pub(crate) fn outputs_of_list(outputs: impl Iterator<Item = PathBuf>) {
+    let _ = OUTPUTS.set(outputs.filter_map(|output| temp_like(&output).map(Box::from)).collect());
 }
 
 impl Output {
     /// The output `out` of `command`, which reads `inputs` (see [`prepare`]).
-    pub(crate) fn open(out: &Out, command: Command, inputs: &[&Path], force: bool) -> Result<Self, Failure> {
+    pub(crate) fn open(out: &Out, command: Command, inputs: &[Source<'_>], force: bool) -> Result<Self, Failure> {
         let path = match out {
             Out::Default if io::stdout().is_terminal() => return Err(terminal(command)),
             Out::Default | Out::Stdout => {
@@ -635,7 +669,7 @@ impl Output {
 
 /// Writes `data` to the file `path` whole, then puts it in place (the `--list` items; `inputs`
 /// as for [`prepare`]). The error is why it could not.
-pub(crate) fn write_whole(path: &Path, data: &[u8], inputs: &[&Path]) -> Result<(), String> {
+pub(crate) fn write_whole(path: &Path, data: &[u8], inputs: &[Source<'_>]) -> Result<(), String> {
     let fail = |e: &io::Error| why(e);
     match prepare(path, inputs, true)? {
         Prepared::Direct(mut file) => file.write_all(data).map_err(|e| fail(&e)),
@@ -846,7 +880,13 @@ mod same_file_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (a, b, c) = (dir.join("a"), dir.join("b"), dir.join("c"));
         std::fs::write(&a, b"one file").unwrap();
-        std::fs::hard_link(&a, &b).unwrap();
+        // A file system without hard links (FAT, exFAT) has no second name to compare (council
+        // round 7: Sol L3).
+        if let Err(e) = std::fs::hard_link(&a, &b) {
+            eprintln!("skipped: no hard link in {} ({e})", dir.display());
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
         std::fs::write(&c, b"one file").unwrap();
         assert!(super::same_file(&a, &b));
         assert!(super::same_file(&b, &a));
@@ -882,7 +922,8 @@ mod interrupted_tests {
 }
 
 /// A temporary name left after its output was put in place by a hard link (its removal refused)
-/// stays recorded, and is removed again when the output is dropped (council round 6: Sol L4).
+/// stays recorded, and is removed again when the output is dropped (council round 6: Sol L4). The
+/// output is a copy here: the file system may make no hard links (council round 7: Sol L3).
 #[cfg(test)]
 mod left_name_tests {
     #![allow(clippy::unwrap_used)]
@@ -890,6 +931,9 @@ mod left_name_tests {
 
     #[test]
     fn a_name_left_is_removed_again() {
+        // Not beside the slots' tests, whose `remove_all` unlinks every live temporary file.
+        #[cfg(unix)]
+        let _guard = crate::sys::temps::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = std::env::temp_dir().join(format!("ndelta-left-name-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -897,7 +941,7 @@ mod left_name_tests {
         let (file, path, slot) = super::temp_in(&dir, &target).unwrap();
         drop(file);
         fs::write(&path, b"new").unwrap();
-        fs::hard_link(&path, &target).unwrap();
+        fs::copy(&path, &target).unwrap();
         let mut temp = super::Temp { path: path.clone(), target: target.clone(), slot, live: true, replace: false };
         temp.settle(Ok(Some(std::io::ErrorKind::PermissionDenied.into()))).unwrap();
         assert!(temp.live);

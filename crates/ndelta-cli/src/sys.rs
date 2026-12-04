@@ -976,6 +976,26 @@ mod rename_new_tests {
         dir
     }
 
+    /// Whether the system's rename that does not replace works in `dir`: made here, and not
+    /// refused by the kernel, a sandbox or the file system (else told; `rename_new` falls back)
+    /// (council round 7: Sol L3).
+    pub(super) fn native_here(dir: &Path) -> bool {
+        let (a, b) = (dir.join("native-a"), dir.join("native-b"));
+        fs::write(&a, b"probe").unwrap();
+        let done = if super::no_replace::SUPPORTED { super::no_replace::rename(&a, &b) } else { Err(io::ErrorKind::Unsupported.into()) };
+        let _ = (fs::remove_file(&a), fs::remove_file(&b));
+        done.inspect_err(|e| eprintln!("skipped: the system's rename that does not replace, in {} ({e})", dir.display())).is_ok()
+    }
+
+    /// Whether `dir`'s file system makes hard links (FAT and exFAT do not; else told).
+    fn links_here(dir: &Path) -> bool {
+        let (a, b) = (dir.join("link-a"), dir.join("link-b"));
+        fs::write(&a, b"probe").unwrap();
+        let done = fs::hard_link(&a, &b);
+        let _ = (fs::remove_file(&a), fs::remove_file(&b));
+        done.inspect_err(|e| eprintln!("skipped: hard links, in {} ({e})", dir.display())).is_ok()
+    }
+
     #[test]
     fn a_name_taken_is_left() {
         let dir = scratch("taken");
@@ -983,7 +1003,7 @@ mod rename_new_tests {
         let mut renames: Vec<fn(&Path, &Path) -> io::Result<()>> =
             vec![|from, to| rename_new(from, to).map(|left| assert!(left.is_none())), |from, to| link_or_look(from, to, &FILE_SYSTEM).map(|left| assert!(left.is_none()))];
         // The system's own call too, where there is one (its number, not a fallback, does it).
-        if super::no_replace::SUPPORTED {
+        if native_here(&dir) {
             renames.push(super::no_replace::rename);
         }
         for rename in renames {
@@ -1020,22 +1040,26 @@ mod rename_new_tests {
         fs::remove_file(&to).unwrap();
         assert!(link_or_look(&from, &to, &unlinked).unwrap().is_none());
         assert_eq!(fs::read(&to).unwrap(), b"new");
-        // `from` gone, `to` there: the missing file, by each way.
+        // `from` gone, `to` there: the missing file, by each way, as the link tells it (a sandbox
+        // that refuses every link cannot; a file system without links, such as FAT, can).
         assert!(!from.exists());
-        assert_eq!(link_or_look(&from, &to, &FILE_SYSTEM).unwrap_err().kind(), io::ErrorKind::NotFound);
-        assert_eq!(rename_new(&from, &to).unwrap_err().kind(), io::ErrorKind::NotFound);
+        if links_here(&dir) {
+            assert_eq!(link_or_look(&from, &to, &FILE_SYSTEM).unwrap_err().kind(), io::ErrorKind::NotFound);
+            assert_eq!(rename_new(&from, &to).unwrap_err().kind(), io::ErrorKind::NotFound);
+        }
         assert_eq!(fs::read(&to).unwrap(), b"new");
         fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A hard link made, `from` (now a second name of `to`) not removed: put in place, and the
-    /// removal's error given back, not dropped (council round 6: Sol L4).
+    /// removal's error given back, not dropped (council round 6: Sol L4). The link is a copy here:
+    /// the file system may make no hard links (council round 7: Sol L3).
     #[test]
     fn a_name_left_after_the_link_is_told() {
         let dir = scratch("left");
         let (from, to) = (dir.join("from"), dir.join("to"));
         fs::write(&from, b"new").unwrap();
-        let kept = Calls { remove: |_| Err(io::ErrorKind::PermissionDenied.into()), ..FILE_SYSTEM };
+        let kept = Calls { link: |from, to| fs::copy(from, to).map(drop), remove: |_| Err(io::ErrorKind::PermissionDenied.into()), ..FILE_SYSTEM };
         let left = link_or_look(&from, &to, &kept).unwrap();
         assert_eq!(left.map(|e| e.kind()), Some(io::ErrorKind::PermissionDenied));
         assert_eq!(fs::read(&to).unwrap(), b"new");
@@ -1079,9 +1103,10 @@ mod c_path_tests {
         }
         std::fs::create_dir_all(&dir).unwrap();
         let (from, to) = (dir.join("from"), dir.join("to"));
-        // By the system call where it is made, else by the fallback (council round 6: Sol L6).
+        // By the system call where it is made and works, else by the fallback (council round 6:
+        // Sol L6; round 7: Sol L3).
         let rename: fn(&Path, &Path) -> std::io::Result<()> =
-            if super::no_replace::SUPPORTED { super::no_replace::rename } else { |from, to| super::rename_new(from, to).map(drop) };
+            if super::rename_new_tests::native_here(&dir) { super::no_replace::rename } else { |from, to| super::rename_new(from, to).map(drop) };
         std::fs::write(&from, b"new").unwrap();
         rename(&from, &to).unwrap();
         assert_eq!(std::fs::read(&to).unwrap(), b"new");
@@ -1307,8 +1332,11 @@ pub(crate) mod temps {
         }
     }
 
+    /// Held by the tests of the slots, and by any other test with a live slot: `remove_all` unlinks
+    /// every live file and makes `reserve` fail for a moment (council round 7: a live temporary
+    /// name of another test's was removed while it was checked).
     #[cfg(test)]
-    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// More outputs at once than a chunk holds (a `--list` run on many cores) all get a slot,
     /// each its own, and are forgotten again.
