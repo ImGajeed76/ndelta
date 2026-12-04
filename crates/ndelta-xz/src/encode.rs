@@ -269,9 +269,9 @@ impl<'a> Encoder<'a> {
         if !o.fast {
             // The probabilities are fresh: the prices a reset starts from.
             e.match_len.update(&e.probs.match_len, 0);
-            e.fill_dist_prices();
-            e.fill_align_prices();
-            e.fresh = FreshPrices { len: e.match_len.prices[0], dist_slot: e.dist_slot_prices, dist: e.dist_prices, align: e.align_prices };
+            e.fresh.len = e.match_len.prices[0];
+            dist_prices(&e.probs, e.dist_table_size, &mut e.fresh.dist_slot, &mut e.fresh.dist);
+            align_prices(&e.probs, &mut e.fresh.align);
         }
         #[cfg(test)]
         crate::mf::setup::add(OPTS);
@@ -675,34 +675,12 @@ impl<'a> Encoder<'a> {
     }
 
     fn fill_dist_prices(&mut self) {
-        for dist_state in 0..DIST_STATES {
-            let slot_prices = &mut self.dist_slot_prices[dist_state];
-            for slot in 0..self.dist_table_size {
-                slot_prices[slot as usize] = bittree_price(&self.probs.pos_slot[dist_state], 6, slot);
-            }
-            for slot in END_POS_MODEL_INDEX..self.dist_table_size {
-                slot_prices[slot as usize] += direct_price(((slot >> 1) - 1) - ALIGN_BITS);
-            }
-            for i in 0..START_POS_MODEL_INDEX {
-                self.dist_prices[dist_state][i as usize] = slot_prices[i as usize];
-            }
-        }
-        for i in START_POS_MODEL_INDEX..FULL_DISTANCES {
-            let slot = dist_slot(i);
-            let footer_bits = (slot >> 1) - 1;
-            let base = (2 | (slot & 1)) << footer_bits;
-            let price = reverse_price(&self.probs.pos_special[(base - slot) as usize..], footer_bits, i - base);
-            for dist_state in 0..DIST_STATES {
-                self.dist_prices[dist_state][i as usize] = price + self.dist_slot_prices[dist_state][slot as usize];
-            }
-        }
+        dist_prices(&self.probs, self.dist_table_size, &mut self.dist_slot_prices, &mut self.dist_prices);
         self.match_price_count = 0;
     }
 
     fn fill_align_prices(&mut self) {
-        for i in 0..ALIGN_SIZE {
-            self.align_prices[i as usize] = reverse_price(&self.probs.pos_align, ALIGN_BITS, i);
-        }
+        align_prices(&self.probs, &mut self.align_prices);
         self.align_price_count = 0;
     }
 
@@ -1188,6 +1166,41 @@ impl<'a> Encoder<'a> {
         }
         let (back, len) = self.backward(cur);
         (back, len)
+    }
+}
+
+/// The prices of distances (of their slots, and of the distances below `FULL_DISTANCES`).
+/// [`Encoder::new`] calls it besides the parser (C12): the parser calls the method
+/// `fill_dist_prices` alone, so that its code stays as it was (with the method called from
+/// `new` as well, the library's xz rebuilds took up to 0.5% more instructions).
+fn dist_prices(probs: &Probs, dist_table_size: u32, slot_prices: &mut [[u32; DIST_SLOTS]; DIST_STATES], prices: &mut [[u32; FULL_DISTANCES as usize]; DIST_STATES]) {
+    for dist_state in 0..DIST_STATES {
+        let slot_prices = &mut slot_prices[dist_state];
+        for slot in 0..dist_table_size {
+            slot_prices[slot as usize] = bittree_price(&probs.pos_slot[dist_state], 6, slot);
+        }
+        for slot in END_POS_MODEL_INDEX..dist_table_size {
+            slot_prices[slot as usize] += direct_price(((slot >> 1) - 1) - ALIGN_BITS);
+        }
+        for i in 0..START_POS_MODEL_INDEX {
+            prices[dist_state][i as usize] = slot_prices[i as usize];
+        }
+    }
+    for i in START_POS_MODEL_INDEX..FULL_DISTANCES {
+        let slot = dist_slot(i);
+        let footer_bits = (slot >> 1) - 1;
+        let base = (2 | (slot & 1)) << footer_bits;
+        let price = reverse_price(&probs.pos_special[(base - slot) as usize..], footer_bits, i - base);
+        for dist_state in 0..DIST_STATES {
+            prices[dist_state][i as usize] = price + slot_prices[dist_state][slot as usize];
+        }
+    }
+}
+
+/// The prices of the align bits of distances (as [`dist_prices`]).
+fn align_prices(probs: &Probs, prices: &mut [u32; ALIGN_SIZE as usize]) {
+    for i in 0..ALIGN_SIZE {
+        prices[i as usize] = reverse_price(&probs.pos_align, ALIGN_BITS, i);
     }
 }
 
