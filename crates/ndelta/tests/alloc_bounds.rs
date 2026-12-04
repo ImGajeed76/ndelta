@@ -2914,3 +2914,40 @@ fn xz_blocks_past_the_limit_take_no_table() {
         assert!(peak < 1 << 20, "encode_threads on {threads} threads: peak {peak}");
     }
 }
+
+/// Council round 8 (Sol M3): a block takes 22 bytes of the stream at least (20 in the blocks, two
+/// of its index record), so 1 Mi blocks of one byte cannot fit a limit of 21 bytes a block: the
+/// stream is refused before its index records (16 bytes a block) and the threads' table are
+/// allocated. A stream that fits is the same under a limit of its own length, and refused under
+/// one byte less. On a 32-bit target, Sol's own case.
+#[cfg(feature = "xz")]
+#[test]
+fn xz_index_records_past_the_limit_take_no_table() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let params = ndelta_xz::Params { level: 0, extreme: false, check: ndelta_xz::checks::NONE, block_size: 1 };
+    // Sol's case on a 32-bit target, where the records alone were past what a `Vec` holds (a
+    // capacity overflow): 140 MiB in blocks of one byte, under 3,000,000,000 bytes or no limit.
+    #[cfg(target_pointer_width = "32")]
+    {
+        let plain = vec![0u8; 140 << 20];
+        for (threads, limit) in [(1, 3_000_000_000), (2, 3_000_000_000), (1, usize::MAX), (2, usize::MAX)] {
+            assert_eq!(ndelta_xz::encode_threads(&plain, params, (threads, usize::MAX), limit), None);
+        }
+    }
+    let plain = vec![0u8; 1 << 20];
+    let limit = 21 * plain.len();
+    for threads in [1, 2] {
+        let baseline = reset_peak();
+        let r = ndelta_xz::encode_threads(&plain, params, (threads, usize::MAX), limit);
+        let peak = peak_delta(baseline);
+        eprintln!("encode_threads, blocks of one byte, threads {threads}: peak {peak}");
+        assert_eq!(r, None);
+        assert!(peak < 1 << 20, "encode_threads on {threads} threads: peak {peak}");
+    }
+    let plain = &plain[..1000];
+    for threads in [1, 2] {
+        let whole = ndelta_xz::encode_threads(plain, params, (threads, usize::MAX), usize::MAX).unwrap();
+        assert_eq!(ndelta_xz::encode_threads(plain, params, (threads, usize::MAX), whole.len()).as_ref(), Some(&whole));
+        assert_eq!(ndelta_xz::encode_threads(plain, params, (threads, usize::MAX), whole.len() - 1), None);
+    }
+}

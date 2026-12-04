@@ -390,11 +390,15 @@ fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8,
     // The blocks: one, or of the block size.
     let size = if params.block_size == 0 { plain.len() } else { usize::try_from(params.block_size).ok()? }.max(1);
     let count = plain.len().div_ceil(size);
-    // A block takes 20 bytes of the stream at least (a header of 12, LZMA2 data of 5 padded to
-    // 8): blocks that cannot fit the limit are refused before anything is allocated, the stream's
-    // header past it too (council round 7: Sol M1, Neon M1: a table of 24 bytes a block was
-    // allocated for blocks of one byte before anything was checked).
-    if count > limit / 20 {
+    // A block takes 22 bytes of the stream at least (a header of 12, LZMA2 data of 5 padded to
+    // 8, and its index record's two numbers of a byte each): blocks that cannot fit the limit
+    // are refused before anything is allocated, the stream's header past it too (council round
+    // 7: Sol M1, Neon M1: a table of 24 bytes a block was allocated for blocks of one byte before
+    // anything was checked). The limit is at most what a `Vec` holds, so the index records (16
+    // bytes a block) and the threads' table (three words a block) never ask for more than that
+    // (council round 8: Sol M3: the index records were 20 bytes a block past the floor of 20,
+    // gigabytes for a stream past the limit, and a capacity overflow on 32-bit targets).
+    if count > limit.min(isize::MAX.unsigned_abs()) / 22 {
         return None;
     }
     let mut out = Vec::with_capacity((plain.len() / 3 + 64).min(1 << 20));
