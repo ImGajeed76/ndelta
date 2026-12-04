@@ -216,26 +216,6 @@ fn an_input_from_stdin_is_not_written_in_place() {
     assert_eq!(temps(&dir), Vec::<String>::new());
 }
 
-/// Where every temporary name a run may take is in use, it fails with an error, also when the
-/// last one it would try is its own output's name (council round 7: Sol L1, Neon L1: that name
-/// skipped, the run panicked). Its output is not written, and the files in the way are left.
-#[cfg(unix)]
-#[test]
-fn temporary_names_used_up_are_an_error() {
-    let (dir, new, _) = setup("names-used-up");
-    fs::write(dir.join("new"), &new).unwrap();
-    // Candidates 0-999 and 1001 taken; 1000 is the output's own name.
-    let script = r#"i=0; while [ $i -lt 1000 ]; do : > ".ndelta-$$-$i.tmp"; i=$((i+1)); done; : > ".ndelta-$$-1001.tmp"; exec "$0" encode -q base new -o ".ndelta-$$-1000.tmp""#;
-    let o = Command::new("/bin/sh").env_clear().current_dir(&dir).args(["-c", script, env!("CARGO_BIN_EXE_ndelta")]).output().unwrap();
-    let err = String::from_utf8_lossy(&o.stderr);
-    assert_eq!(o.status.code(), Some(1), "stderr: {err}");
-    assert!(err.contains("cannot write") && !err.contains("bug"), "stderr: {err}");
-    let names = temps(&dir);
-    assert_eq!(names.len(), 1001, "the output written, or a file in the way removed");
-    assert!(names.iter().all(|n| fs::read(dir.join(n)).unwrap().is_empty()));
-    assert!(!names.iter().any(|n| n.ends_with("-1000.tmp")));
-}
-
 /// `-` is stdin on the command line only: a `--list` item's BASE named `-` is that file, and an
 /// output redirected to stdin there is no input of the item; on the command line, a file named
 /// `-` beside the run is not the input read from stdin (council round 7: Sol L2: the item was
@@ -330,5 +310,53 @@ fn list_outputs_named_as_temporary_files_keep_their_data() {
     let wrong: Vec<&String> = outputs.iter().zip(&news).filter(|(out, new)| fs::read(dir.join(out)).ok().as_ref() != Some(*new)).map(|(out, _)| out).collect();
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(o.status.code() == Some(0) && wrong.is_empty(), "exit {:?}, outputs not their items' data: {wrong:?}, stderr: {err}", o.status.code());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `--list` items whose outputs are links, made before the run, to the names other items'
+/// temporary files would have if they were numbered (`.ndelta-PID-K.tmp`), decoded on several
+/// threads beside items with other names: each output, through its link, holds its own item's
+/// data (council round 8: Sol M1: an item followed its link over another item's temporary file
+/// while that was being written, which then moved it to its own name: two outputs swapped, a link
+/// left dangling, both items successful).
+#[cfg(unix)]
+#[test]
+fn list_outputs_linked_to_temporary_names_keep_their_data() {
+    let dir = scratch("list-linked-temporary-names");
+    let base: Vec<u8> = (0..1u32 << 16).flat_map(u32::to_le_bytes).collect();
+    fs::write(dir.join("base"), &base).unwrap();
+    let items = 400;
+    let news: Vec<Vec<u8>> = (0..items)
+        .map(|i: u32| {
+            let mut new = base.clone();
+            new[..4].copy_from_slice(&i.to_le_bytes());
+            new
+        })
+        .collect();
+    for (i, new) in news.iter().enumerate() {
+        fs::write(dir.join(format!("delta{i}")), ndelta::encode_with(&base[..], new, ndelta::Options::level(1))).unwrap();
+    }
+    let mut run = Command::new(env!("CARGO_BIN_EXE_ndelta"))
+        .env_clear()
+        .current_dir(&dir)
+        .args(["decode", "-q", "--threads", "8", "--list", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Every other item's output a link to the name the item before it would have numbered (from 0
+    // in the order the items start), made once the run's number is known, before it reads the list.
+    let outputs: Vec<String> = (0..items).map(|i| if i % 2 == 0 { format!("out{i}") } else { format!("link{i}") }).collect();
+    for i in (1..items).step_by(2) {
+        std::os::unix::fs::symlink(format!(".ndelta-{}-{}.tmp", run.id(), i - 1), dir.join(format!("link{i}"))).unwrap();
+    }
+    let list: Vec<String> = outputs.iter().enumerate().map(|(i, out)| format!("base\tdelta{i}\t{out}\n")).collect();
+    run.stdin.take().unwrap().write_all(list.concat().as_bytes()).unwrap();
+    let o = run.wait_with_output().unwrap();
+    let wrong: Vec<&String> = outputs.iter().zip(&news).filter(|(out, new)| fs::read(dir.join(out)).ok().as_ref() != Some(*new)).map(|(out, _)| out).collect();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.code() == Some(0) && wrong.is_empty(), "exit {:?}, outputs not their items' data: {wrong:?}, stderr: {err}", o.status.code());
+    assert!((1..items).step_by(2).all(|i| fs::symlink_metadata(dir.join(format!("link{i}"))).unwrap().file_type().is_symlink()));
     fs::remove_dir_all(&dir).unwrap();
 }

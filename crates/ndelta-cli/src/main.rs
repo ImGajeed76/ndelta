@@ -671,7 +671,6 @@ fn decode_list(a: &Args) -> Result<ExitCode, Failure> {
         .filter(|(_, line)| !line.is_empty())
         .collect();
     debug(|| format!("{}; list {}: {} items", settings(a), quoted(list), items.len()));
-    out::outputs_of_list(items.iter().filter_map(|(_, item)| item.rsplit(|&b| b == b'\t').next().and_then(list_path)));
     let start = Instant::now();
     let threads = a.threads;
     let cores = || std::thread::available_parallelism().map_or(1, std::num::NonZero::get);

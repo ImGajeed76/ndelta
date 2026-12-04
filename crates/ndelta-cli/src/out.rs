@@ -362,7 +362,7 @@ pub(crate) fn prepare(path: &Path, inputs: &[&Path], dash_is_stdin: bool, force:
     }
     // The target's folder ("" for the current one: the temporary file's name has no "./").
     let dir = target.parent().unwrap_or(Path::new(""));
-    match temp_in(dir, &target) {
+    match temp_in(dir) {
         Ok((file, temp, slot)) => {
             if let Some(m) = &existing {
                 // The replaced file's permissions (a decoded executable stays executable).
@@ -444,43 +444,51 @@ fn stdin_is(target: &Path) -> bool {
     }
 }
 
-/// The last part of `target`'s path where it may be a temporary file's name (`.ndelta-` in any
-/// case), without trailing dots or spaces; else `None`. A scan of the path's last bytes, not a
-/// parse of its parts (that cost each published file ~390 instructions). Generic: each caller
-/// its own copy, inlined there (a `--list`'s outputs are `PathBuf`s), so that [`temp_in`]'s
-/// stays inside `prepare`, which order.txt places (one copy apart was 64 KiB more of the program
-/// read by every run that writes a file).
-fn temp_like<P: AsRef<Path> + ?Sized>(target: &P) -> Option<&[u8]> {
-    let path = target.as_ref().as_os_str().as_encoded_bytes();
-    let mut name = path.rsplit(|&b| std::path::is_separator(char::from(b)) || (cfg!(windows) && b == b':')).next()?;
-    while let [rest @ .., b'.' | b' '] = name {
-        name = rest;
+/// A new file in `dir` (where a rename puts it in place): `.ndelta-PID-R.tmp`, short whatever
+/// the target's name (a name near the file system's limit still has room), `R` 64 bits no other
+/// program can guess, as `mkstemp`'s are: a count plus 64 bits the system's random source gave
+/// once a thread ([`SEED`]), hashed (std's `DefaultHasher`). A file or link at a name chosen
+/// beforehand, the output's own or another's, is then never a name taken, and no name needs
+/// checking (council round 8: Sol M1: names numbered from 0 were guessed by a link that made two
+/// items of a `--list` swap their outputs; Sol M2: their check against every output of a list
+/// was quadratic). Reserves a slot and installs the signal handlers before creating the file,
+/// then marks the slot live only after `create_new` succeeds so a pre-existing file is never
+/// unlinked; fails cleanly if teardown has already started. After 1,000 names in use, the last
+/// one's error.
+fn temp_in(dir: &Path) -> io::Result<(fs::File, PathBuf, Option<usize>)> {
+    use std::hash::BuildHasher;
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let mut seed = SEED.get();
+    if seed == 0 {
+        let mut bytes = [0; 8];
+        let read = cfg!(unix) && fs::File::open("/dev/urandom").and_then(|mut f| io::Read::read_exact(&mut f, &mut bytes)).is_ok();
+        seed = if read { u64::from_ne_bytes(bytes) } else { std::hash::RandomState::new().hash_one(0u8) };
+        SEED.set(seed);
     }
-    (name.len() > 8 && name[..8].eq_ignore_ascii_case(b".ndelta-")).then_some(name)
-}
-
-/// A new file in `dir` (where a rename puts it in place): `.ndelta-PID-K.tmp`, short whatever
-/// the target's name (a name near the file system's limit still has room), never the name of
-/// `target` itself, in any case (Windows, macOS) or with trailing dots or spaces (Windows)
-/// (council round 6: Sol L5: the unfinished output was written at its name), nor of an output of
-/// the `--list` ([`OUTPUTS`]). Reserves a slot and installs the signal handlers before creating
-/// the file, then marks the slot live only after `create_new` succeeds so a pre-existing file is
-/// never unlinked; fails cleanly if teardown has already started.
-fn temp_in(dir: &Path, target: &Path) -> io::Result<(fs::File, PathBuf, Option<usize>)> {
-    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let own = temp_like(target);
-    let outputs = OUTPUTS.get().map_or(&[][..], Vec::as_slice);
-    // Names tried: a file there already (1,000 of them, then the error); a name skipped is none
-    // (council round 7: Sol L1, Neon L1: the last skipped, the loop ended in a panic).
     let mut tried = 0u32;
     loop {
-        let k = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let name = format!(".ndelta-{}-{k}.tmp", std::process::id());
-        let name_of = |output: &[u8]| output.eq_ignore_ascii_case(name.as_bytes());
-        if own.is_some_and(name_of) || outputs.iter().any(|output| name_of(output)) {
-            continue;
+        let count = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as u64;
+        let bits = std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default().hash_one(seed.wrapping_add(count));
+        #[cfg(test)]
+        let bits = FIXED_BITS.get().unwrap_or(bits);
+        // The name made in a buffer (with `format!` each published file cost ~1,100 instructions more).
+        let mut name = [0u8; 39];
+        name[..8].copy_from_slice(b".ndelta-");
+        let pid = std::process::id();
+        let end = 9 + pid.checked_ilog10().unwrap_or(0) as usize;
+        let mut rest = pid;
+        for digit in name[8..end].iter_mut().rev() {
+            #[allow(clippy::cast_possible_truncation)] // a digit
+            let low = (rest % 10) as u8;
+            *digit = b'0' + low;
+            rest /= 10;
         }
-        let temp = dir.join(name);
+        name[end] = b'-';
+        for (pair, byte) in name[end + 1..end + 17].as_chunks_mut::<2>().0.iter_mut().zip(bits.to_be_bytes()) {
+            *pair = [b"0123456789abcdef"[usize::from(byte >> 4)], b"0123456789abcdef"[usize::from(byte & 15)]];
+        }
+        name[end + 17..end + 21].copy_from_slice(b".tmp");
+        let temp = dir.join(std::str::from_utf8(&name[..end + 21]).unwrap_or_default());
         let slot = crate::sys::temps::reserve(&temp)?;
         match fs::OpenOptions::new().write(true).create_new(true).open(&temp) {
             Ok(file) => {
@@ -502,15 +510,15 @@ fn temp_in(dir: &Path, target: &Path) -> io::Result<(fs::File, PathBuf, Option<u
     }
 }
 
-/// The names of a `--list`'s outputs that may be temporary files' (as [`temp_like`] has them),
-/// which no temporary file takes: an item put its output at another item's temporary file while
-/// that was written, which then moved it to its own name, both successful (council round 7: Sol
-/// M2). A link that leads to such a name is skipped by its own item alone (its target's name).
-static OUTPUTS: std::sync::OnceLock<Vec<Box<[u8]>>> = std::sync::OnceLock::new();
-
-/// Records the outputs of a `--list` (see [`OUTPUTS`]) before any is written.
-pub(crate) fn outputs_of_list(outputs: impl Iterator<Item = PathBuf>) {
-    let _ = OUTPUTS.set(outputs.filter_map(|output| temp_like(&output).map(Box::from)).collect());
+thread_local! {
+    /// The temporary names' 64 random bits, read once a thread (0: not yet) from `/dev/urandom`
+    /// by the file calls every run that writes a file makes, else (Windows; a system without it)
+    /// from std's `RandomState`, whose own calls are not in the text order: they cost each run
+    /// 128 KB more memory.
+    static SEED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The random bits of every temporary name this thread makes, where a test sets them.
+    #[cfg(test)]
+    static FIXED_BITS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 impl Output {
@@ -926,7 +934,7 @@ mod left_name_tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let target = dir.join("out");
-        let (file, path, slot) = super::temp_in(&dir, &target).unwrap();
+        let (file, path, slot) = super::temp_in(&dir).unwrap();
         drop(file);
         fs::write(&path, b"new").unwrap();
         fs::copy(&path, &target).unwrap();
@@ -941,25 +949,30 @@ mod left_name_tests {
     }
 }
 
-/// The output's own name, compared with the temporary files' names: its last part, in any case,
-/// without trailing dots or spaces (council round 6: Sol L5).
+/// Where every temporary name a run may take is in use, the run fails with the last one's error,
+/// and the file in the way is left (council round 7: Sol L1, Neon L1: the run panicked). The
+/// random bits fixed: every name is the one taken.
 #[cfg(test)]
-mod temp_like_tests {
-    use std::path::Path;
+mod used_up_tests {
+    #![allow(clippy::unwrap_used)]
+    use std::fs;
 
     #[test]
-    fn the_last_part_like_a_temporary_name() {
-        let like = |path: &str| super::temp_like(Path::new(path)).map(|name| String::from_utf8_lossy(name).into_owned());
-        assert_eq!(like(".ndelta-7-0.tmp").as_deref(), Some(".ndelta-7-0.tmp"));
-        assert_eq!(like("dir/sub/.NDELTA-7-0.TMP. .").as_deref(), Some(".NDELTA-7-0.TMP"));
-        assert_eq!(like("/abs/.ndelta-x").as_deref(), Some(".ndelta-x"));
-        for other in ["out", "dir/.ndelta-", ".ndelta-/out", "dir/x.ndelta-7-0.tmp", ""] {
-            assert_eq!(like(other), None, "{other}");
-        }
-        #[cfg(windows)]
-        {
-            assert_eq!(like(r"dir\.ndelta-7-0.tmp").as_deref(), Some(".ndelta-7-0.tmp"));
-            assert_eq!(like("C:.ndelta-7-0.tmp").as_deref(), Some(".ndelta-7-0.tmp"));
-        }
+    fn temporary_names_used_up_are_an_error() {
+        // Not beside the slots' tests, which refuse new temporary files while exiting.
+        #[cfg(unix)]
+        let _guard = crate::sys::temps::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = std::env::temp_dir().join(format!("ndelta-used-up-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let taken = dir.join(format!(".ndelta-{}-{:016x}.tmp", std::process::id(), 7));
+        fs::write(&taken, b"taken").unwrap();
+        super::FIXED_BITS.set(Some(7));
+        let made = super::temp_in(&dir).map(drop);
+        super::FIXED_BITS.set(None);
+        assert_eq!(made.unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&taken).unwrap(), b"taken");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
