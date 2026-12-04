@@ -2884,3 +2884,33 @@ fn contract_holds_for_containers_in_derived_bases() {
         peak_within(&format!("B-1 versions joined, threads {threads}"), most, || format!("{:?}", ndelta::decode_with(&history[..], &joined, opts)));
     }
 }
+
+/// Council round 7 (Sol M1, Neon M1): an xz piece of 4 MiB in blocks of one byte rebuilt on
+/// several threads under a small `max_output` alone, and the same stream asked of
+/// `ndelta_xz::encode_threads`: its blocks (20 bytes each in the stream at least) cannot fit the
+/// limit, refused before a table of them (24 bytes a block on 64-bit targets, 96 MiB here).
+#[cfg(feature = "xz")]
+#[test]
+fn xz_blocks_past_the_limit_take_no_table() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let plain = vec![0u8; 4 << 20];
+    // Preset 0, no check, blocks of one byte (XzParams: preset, check, block size).
+    let these = [0u8, 0, 1];
+    let delta = pieces_delta(0, 1, &[(&plain, &these)], 2600);
+    for threads in [2, 8] {
+        let baseline = reset_peak();
+        let r = ndelta::decode_with(b"", &delta, ndelta::DecodeOptions::default().max_output(2600).threads(threads));
+        let peak = peak_delta(baseline);
+        eprintln!("xz blocks of one byte, threads {threads}: peak {peak}, {:?}", r.as_ref().map(Vec::len));
+        assert_eq!(r, Err(ndelta::Error::Corrupt));
+        assert!(peak < 3 * plain.len(), "decode on {threads} threads: peak {peak}");
+
+        let params = ndelta_xz::Params { level: 0, extreme: false, check: ndelta_xz::checks::NONE, block_size: 1 };
+        let baseline = reset_peak();
+        let r = ndelta_xz::encode_threads(&plain, params, (threads, usize::MAX), 2600);
+        let peak = peak_delta(baseline);
+        eprintln!("encode_threads, threads {threads}: peak {peak}");
+        assert_eq!(r, None);
+        assert!(peak < 1 << 20, "encode_threads on {threads} threads: peak {peak}");
+    }
+}

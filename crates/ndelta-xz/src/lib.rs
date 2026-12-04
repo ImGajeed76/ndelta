@@ -387,14 +387,21 @@ fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8,
     let params = Params { level: 0, extreme: false, check, block_size };
     check_of(check, b"")?;
     let check = params.check;
+    // The blocks: one, or of the block size.
+    let size = if params.block_size == 0 { plain.len() } else { usize::try_from(params.block_size).ok()? }.max(1);
+    let count = plain.len().div_ceil(size);
+    // A block takes 20 bytes of the stream at least (a header of 12, LZMA2 data of 5 padded to
+    // 8): blocks that cannot fit the limit are refused before anything is allocated, the stream's
+    // header past it too (council round 7: Sol M1, Neon M1: a table of 24 bytes a block was
+    // allocated for blocks of one byte before anything was checked).
+    if count > limit / 20 {
+        return None;
+    }
     let mut out = Vec::with_capacity((plain.len() / 3 + 64).min(1 << 20));
     out.extend_from_slice(&HEADER_MAGIC);
     let flags = [0, check];
     out.extend_from_slice(&flags);
     out.extend_from_slice(&check::crc32(0, &flags).to_le_bytes());
-    // The blocks: one, or of the block size.
-    let size = if params.block_size == 0 { plain.len() } else { usize::try_from(params.block_size).ok()? }.max(1);
-    let count = plain.len().div_ceil(size);
     let mut records = Vec::with_capacity(index_records(plain.len(), size, limit));
     #[cfg(not(feature = "std"))]
     let _ = (threads, count);
@@ -431,7 +438,11 @@ fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8,
         };
         std::thread::scope(|scope| {
             for _ in 0..threads.min(count) {
-                // A thread the system does not start: this one works beside those running.
+                // No thread more once the stream is past the limit; a thread the system does not
+                // start: this one works beside those running.
+                if past.load(Relaxed) || held.load(Relaxed) > limit {
+                    break;
+                }
                 if std::thread::Builder::new().spawn_scoped(scope, work).is_err() {
                     work();
                     break;
