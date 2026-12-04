@@ -277,21 +277,6 @@ pub(crate) enum Prepared {
     Direct(fs::File),
 }
 
-/// An input of a run: a file, or stdin (`-` on the command line; a `--list` item's `-` is a file
-/// of that name: council round 7: Sol L2).
-#[derive(Clone, Copy)]
-pub(crate) enum Source<'a> {
-    File(&'a Path),
-    Stdin,
-}
-
-impl<'a> Source<'a> {
-    /// A path of the command line: `-` is stdin.
-    pub(crate) fn of(path: &'a Path) -> Self {
-        if path.as_os_str() == "-" { Self::Stdin } else { Self::File(path) }
-    }
-}
-
 /// Whether an existing output file is replaced.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Replace {
@@ -306,10 +291,10 @@ pub(crate) enum Replace {
 impl Replace {
     /// `-f`, else ask where a person can answer: stdin and stderr terminals, no input read from
     /// stdin.
-    pub(crate) fn of(force: bool, inputs: &[Source<'_>]) -> Self {
+    pub(crate) fn of(force: bool, inputs: &[&Path]) -> Self {
         if force {
             Self::Yes
-        } else if io::stdin().is_terminal() && io::stderr().is_terminal() && !inputs.iter().any(|input| matches!(input, Source::Stdin)) {
+        } else if io::stdin().is_terminal() && io::stderr().is_terminal() && !inputs.iter().any(|p| p.as_os_str() == "-") {
             Self::Ask
         } else {
             Self::No
@@ -335,9 +320,12 @@ fn confirm(path: &Path) -> bool {
 /// Prepares to write the file `path`, before any work, so that a path that cannot be written
 /// fails at once: its links followed (the file a link names is written, the link kept, as
 /// before; a dangling link's target is created), a read-only file refused. `inputs`: the files
-/// read, which may not be written in place. The error is why it cannot be written.
+/// read, which may not be written in place; `-` among them is stdin where `dash_is_stdin` (the
+/// command line), else a file of that name (a `--list` item) (council round 7: Sol L2: a list's
+/// file named `-` was taken for stdin, and the command line's `-` for a file of that name). The
+/// error is why it cannot be written.
 #[inline(never)]
-pub(crate) fn prepare(path: &Path, inputs: &[Source<'_>], force: bool) -> Result<Prepared, String> {
+pub(crate) fn prepare(path: &Path, inputs: &[&Path], dash_is_stdin: bool, force: bool) -> Result<Prepared, String> {
     let fail = |why: &str| why.to_owned();
     let text = path.as_os_str();
     if text.is_empty() {
@@ -385,10 +373,7 @@ pub(crate) fn prepare(path: &Path, inputs: &[Source<'_>], force: bool) -> Result
         // A writable file in a folder that takes no new file: written in place, as before,
         // unless it is one of the inputs (it would be destroyed while it is read).
         Err(e) if existing.is_some() && e.kind() == io::ErrorKind::PermissionDenied => {
-            if inputs.iter().any(|input| match input {
-                Source::File(path) => same_file(path, &target),
-                Source::Stdin => stdin_is(&target),
-            }) {
+            if inputs.iter().any(|input| if dash_is_stdin && input.as_os_str() == "-" { stdin_is(&target) } else { same_file(input, &target) }) {
                 return Err(fail("it is also an input, and its folder takes no temporary file to write it safely: write to another path"));
             }
             fs::OpenOptions::new().write(true).truncate(true).open(&target).map(Prepared::Direct).map_err(|e| fail(&why(&e)))
@@ -461,9 +446,12 @@ fn stdin_is(target: &Path) -> bool {
 
 /// The last part of `target`'s path where it may be a temporary file's name (`.ndelta-` in any
 /// case), without trailing dots or spaces; else `None`. A scan of the path's last bytes, not a
-/// parse of its parts (that cost each published file ~390 instructions).
-fn temp_like(target: &Path) -> Option<&[u8]> {
-    let path = target.as_os_str().as_encoded_bytes();
+/// parse of its parts (that cost each published file ~390 instructions). Generic: each caller
+/// its own copy, inlined there (a `--list`'s outputs are `PathBuf`s), so that [`temp_in`]'s
+/// stays inside `prepare`, which order.txt places (one copy apart was 64 KiB more of the program
+/// read by every run that writes a file).
+fn temp_like<P: AsRef<Path> + ?Sized>(target: &P) -> Option<&[u8]> {
+    let path = target.as_ref().as_os_str().as_encoded_bytes();
     let mut name = path.rsplit(|&b| std::path::is_separator(char::from(b)) || (cfg!(windows) && b == b':')).next()?;
     while let [rest @ .., b'.' | b' '] = name {
         name = rest;
@@ -527,7 +515,7 @@ pub(crate) fn outputs_of_list(outputs: impl Iterator<Item = PathBuf>) {
 
 impl Output {
     /// The output `out` of `command`, which reads `inputs` (see [`prepare`]).
-    pub(crate) fn open(out: &Out, command: Command, inputs: &[Source<'_>], force: bool) -> Result<Self, Failure> {
+    pub(crate) fn open(out: &Out, command: Command, inputs: &[&Path], force: bool) -> Result<Self, Failure> {
         let path = match out {
             Out::Default if io::stdout().is_terminal() => return Err(terminal(command)),
             Out::Default | Out::Stdout => {
@@ -535,7 +523,7 @@ impl Output {
             }
             Out::File(path) => path,
         };
-        let sink = match prepare(path, inputs, force).map_err(|why| Failure::Failed(format!("cannot write {}: {why}", quoted(path))))? {
+        let sink = match prepare(path, inputs, true, force).map_err(|why| Failure::Failed(format!("cannot write {}: {why}", quoted(path))))? {
             Prepared::Temp(file, temp) => Sink::Temp { file: Some(io::BufWriter::new(file)), temp },
             Prepared::Direct(file) => Sink::Direct(io::BufWriter::new(file)),
         };
@@ -669,9 +657,9 @@ impl Output {
 
 /// Writes `data` to the file `path` whole, then puts it in place (the `--list` items; `inputs`
 /// as for [`prepare`]). The error is why it could not.
-pub(crate) fn write_whole(path: &Path, data: &[u8], inputs: &[Source<'_>]) -> Result<(), String> {
+pub(crate) fn write_whole(path: &Path, data: &[u8], inputs: &[&Path]) -> Result<(), String> {
     let fail = |e: &io::Error| why(e);
-    match prepare(path, inputs, true)? {
+    match prepare(path, inputs, false, true)? {
         Prepared::Direct(mut file) => file.write_all(data).map_err(|e| fail(&e)),
         Prepared::Temp(mut file, mut temp) => {
             file.write_all(data).map_err(|e| fail(&e))?;

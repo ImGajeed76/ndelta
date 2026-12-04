@@ -18,7 +18,7 @@ use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
 use cli::{Args, Command, Parsed};
-use out::{Failure, Output, Source, cannot_read, debug, decode_error, library_error, quoted, say, thousands};
+use out::{Failure, Output, cannot_read, debug, decode_error, library_error, quoted, say, thousands};
 use progress::{Progress, Unit};
 use sys::Input;
 
@@ -290,7 +290,7 @@ fn encode(a: &Args, base_path: &Path, new_path: &Path) -> Result<(), Failure> {
     };
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     sys::malloc::tune(base.len() as u64 + new_input.as_ref().and_then(|n| n.1).unwrap_or(0));
-    let mut out = Output::open(&a.out, Command::Encode, &[Source::of(base_path), Source::of(new_path)], a.force)?;
+    let mut out = Output::open(&a.out, Command::Encode, &[base_path, new_path], a.force)?;
     debug(|| format!("output: {}", out.how()));
     // Research (knobs builds): a panic with the temporary output open and partly written, to check that
     // the panic hook removes it (under the dist profile's panic = "abort", nothing unwinds).
@@ -374,7 +374,7 @@ fn decode(a: &Args, base_path: &Path, delta_path: &Path) -> Result<(), Failure> 
         sys::malloc::tune(total);
         sys::malloc::output_pages(total);
     }
-    let mut out = Output::open(&a.out, Command::Decode, &[Source::of(base_path), Source::of(delta_path)], a.force)?;
+    let mut out = Output::open(&a.out, Command::Decode, &[base_path, delta_path], a.force)?;
     debug(|| format!("output: {}", out.how()));
     let base_len = base.bytes().len();
     let written_so_far = Arc::new(AtomicU64::new(0));
@@ -588,7 +588,7 @@ fn after_history(a: &Args) -> Result<(), Failure> {
     // most of the time was page faults).
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     sys::malloc::tune(files.iter_mut().map(|file| file.bytes().len() as u64).sum::<u64>() + last_data.len() as u64);
-    let inputs: Vec<Source> = a.paths.iter().map(|path| Source::of(path)).collect();
+    let inputs: Vec<&Path> = a.paths.iter().map(PathBuf::as_path).collect();
     let history: Vec<ndelta::Version> = files
         .iter_mut()
         .enumerate()
@@ -753,7 +753,7 @@ fn decode_item(list: &Path, item: &[u8], decoder: &mut ndelta::Decoder, data: &m
     let delta_bytes = sys::open_input(&delta).and_then(|(f, len)| sys::read_from(&f, len)).map_err(|e| format!("{}: {}", delta.display(), out::why(&e)))?;
     decoder.decode_into(&base_file.bytes()[..], &delta_bytes, options, data).map_err(|e| format!("{}: {e}", delta.display()))?;
     drop(base_file);
-    out::write_whole(&out, data, &[Source::File(&base), Source::File(&delta)]).map_err(|why| format!("{}: {why}", out.display()))
+    out::write_whole(&out, data, &[&base, &delta]).map_err(|why| format!("{}: {why}", out.display()))
 }
 
 #[cfg(test)]
