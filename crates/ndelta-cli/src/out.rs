@@ -902,6 +902,10 @@ mod interrupted_tests {
     /// interrupted write not tried again, or any other error, is the output's.
     #[test]
     fn an_interrupted_write_tried_again_is_no_failure() {
+        // Not beside the slots' tests, which refuse new temporary files while exiting (council
+        // round 8: Sol L1, Neon L1).
+        #[cfg(unix)]
+        let _guard = crate::sys::temps::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let path = std::env::temp_dir().join(format!("ndelta-interrupted-write-{}", std::process::id()));
         let Ok(mut out) = Output::open(&Out::File(path.clone()), Command::Decode, &[], true) else { panic!("a scratch output") };
         let interrupted = || io::Result::<usize>::Err(io::ErrorKind::Interrupted.into());

@@ -978,13 +978,34 @@ mod rename_new_tests {
 
     /// Whether the system's rename that does not replace works in `dir`: made here, and not
     /// refused by the kernel, a sandbox or the file system (else told; `rename_new` falls back)
-    /// (council round 7: Sol L3).
+    /// (council round 7: Sol L3). Any other error is the call's own, and fails the test (council
+    /// round 8: Opus L1: a broken call was a skip, every publish then on the fallback).
     pub(super) fn native_here(dir: &Path) -> bool {
         let (a, b) = (dir.join("native-a"), dir.join("native-b"));
         fs::write(&a, b"probe").unwrap();
         let done = if super::no_replace::SUPPORTED { super::no_replace::rename(&a, &b) } else { Err(io::ErrorKind::Unsupported.into()) };
         let _ = (fs::remove_file(&a), fs::remove_file(&b));
-        done.inspect_err(|e| eprintln!("skipped: the system's rename that does not replace, in {} ({e})", dir.display())).is_ok()
+        match done {
+            Ok(()) => true,
+            Err(e) if refused(&e) => {
+                eprintln!("skipped: the system's rename that does not replace, in {} ({e})", dir.display());
+                false
+            }
+            Err(e) => panic!("the system's rename that does not replace, in {}: {e}", dir.display()),
+        }
+    }
+
+    /// The errors of a system that refuses the call: none made here (`Unsupported`), or `ENOSYS`
+    /// (a kernel without it, a sandbox), `EPERM` (a sandbox's filter), `EINVAL` (a file system
+    /// without the flag; on Apple systems `ENOTSUP`).
+    fn refused(e: &io::Error) -> bool {
+        #[cfg(target_os = "linux")]
+        const REFUSED: &[i32] = &[38, 1, 22];
+        #[cfg(target_vendor = "apple")]
+        const REFUSED: &[i32] = &[78, 1, 22, 45];
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+        const REFUSED: &[i32] = &[];
+        e.raw_os_error().map_or(e.kind() == io::ErrorKind::Unsupported, |code| REFUSED.contains(&code))
     }
 
     /// Whether `dir`'s file system makes hard links (FAT and exFAT do not; else told).
