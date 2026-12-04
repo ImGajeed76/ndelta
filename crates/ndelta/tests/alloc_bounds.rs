@@ -114,7 +114,7 @@ fn container_max_memory_and_max_output_bound_heap_allocations() {
         let opts = ndelta::DecodeOptions::default().max_output(64).max_memory(Some(64 << 10)).threads(1);
         let before = ALLOCATED_BYTES.load(Ordering::Relaxed);
         let r = ndelta::decode_with(b"", &delta, opts);
-        let used = ALLOCATED_BYTES.load(Ordering::Relaxed) - before;
+        let used = ALLOCATED_BYTES.load(Ordering::Relaxed).wrapping_sub(before);
         assert_eq!(r, Err(ndelta::Error::TooLarge), "flags={flags} new_len={new_len} plain={plain} corr={corr}");
         assert!(
             used < 64 << 10,
@@ -152,7 +152,7 @@ fn container_max_memory_and_max_output_bound_heap_allocations() {
             .threads(1);
         let before = ALLOCATED_BYTES.load(Ordering::Relaxed);
         let r = ndelta::decode_with(b"", &delta, bounded_opts);
-        let used = ALLOCATED_BYTES.load(Ordering::Relaxed) - before;
+        let used = ALLOCATED_BYTES.load(Ordering::Relaxed).wrapping_sub(before);
         assert_eq!(r, Err(ndelta::Error::TooLarge), "{label} with max_memory");
         assert!(used < 64 << 10, "{label} allocated {used} bytes under max_memory(64 KiB)");
 
@@ -162,7 +162,7 @@ fn container_max_memory_and_max_output_bound_heap_allocations() {
         let output_only = ndelta::DecodeOptions::default().max_output(usize::try_from(new_len).unwrap()).threads(1);
         let before = ALLOCATED_BYTES.load(Ordering::Relaxed);
         let r = ndelta::decode_with(b"", &trunc, output_only);
-        let used = ALLOCATED_BYTES.load(Ordering::Relaxed) - before;
+        let used = ALLOCATED_BYTES.load(Ordering::Relaxed).wrapping_sub(before);
         assert_eq!(r, Err(ndelta::Error::Truncated), "{label} truncated under max_output alone");
         assert!(used < 64 << 10, "{label} truncated allocated {used} bytes under max_output alone");
 
@@ -171,7 +171,7 @@ fn container_max_memory_and_max_output_bound_heap_allocations() {
         let baseline = reset_peak();
         let before = ALLOCATED_BYTES.load(Ordering::Relaxed);
         let r = ndelta::decode_with(b"", &delta, output_only);
-        let used = ALLOCATED_BYTES.load(Ordering::Relaxed) - before;
+        let used = ALLOCATED_BYTES.load(Ordering::Relaxed).wrapping_sub(before);
         let peak = peak_delta(baseline);
         assert_eq!(r, Err(ndelta::Error::Corrupt), "{label} under max_output alone");
         assert!(
@@ -197,7 +197,7 @@ fn container_empty_zstd_and_corrected_path_b_bound_heap_allocations() {
         delta.extend_from_slice(&body);
         let before = ALLOCATED_BYTES.load(Ordering::Relaxed);
         let got = ndelta::decode_with(b"", &delta, ndelta::DecodeOptions::default().max_output(64).threads(1)).unwrap();
-        let used = ALLOCATED_BYTES.load(Ordering::Relaxed) - before;
+        let used = ALLOCATED_BYTES.load(Ordering::Relaxed).wrapping_sub(before);
         assert_eq!(got, expected);
         assert!(used < 64 << 10, "empty zstd -21 allocated {used} bytes");
     }
@@ -220,7 +220,7 @@ fn container_empty_zstd_and_corrected_path_b_bound_heap_allocations() {
         for threads in [1, 2] {
             let before = ALLOCATED_BYTES.load(Ordering::Relaxed);
             let r = ndelta::decode_with(b"", &delta, ndelta::DecodeOptions::default().max_output(2 * pieces).threads(threads));
-            let used = ALLOCATED_BYTES.load(Ordering::Relaxed) - before;
+            let used = ALLOCATED_BYTES.load(Ordering::Relaxed).wrapping_sub(before);
             assert_eq!(r, Err(ndelta::Error::Corrupt));
             assert!(
                 used < 2 << 20,
