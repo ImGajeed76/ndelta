@@ -3005,3 +3005,64 @@ fn xz_blocks_past_the_limit_with_their_check_take_no_table() {
         }
     }
 }
+
+/// Council round 10 (Sol M1): a block of at most 5 bytes is stored, its LZMA2 data 4 bytes more
+/// than its text, so a block of 5 bytes with SHA-256 takes 58 bytes of the stream (a header of 12,
+/// data of 9 padded to 12, the check of 32, its index record of 2), more than the floor of 54 for
+/// every length: 8 Mi such blocks cannot fit a limit of 432 MiB, and are refused before the index
+/// records (128 MiB) and the threads' table (192 MiB) are allocated and the blocks coded and held.
+/// Each check under a limit of a byte a block less than its blocks of 5 bytes take, blocks of 64
+/// bytes (coded: 12 bytes of data at least) with SHA-256, on the direct API and in a container's
+/// rebuild. On a 32-bit target, Sol's case past what a `Vec` holds: 37 Mi blocks of 5 bytes with
+/// SHA-256, within 54 bytes a block of `isize::MAX`.
+#[cfg(feature = "xz")]
+#[test]
+fn xz_blocks_past_the_limit_by_their_length_take_no_table() {
+    use ndelta_xz::checks::{CRC32, CRC64, NONE, SHA256};
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let encoded_within = |label: &str, plain: &[u8], (check, block_size): (u8, u64), (threads, limit): (usize, usize)| {
+        let params = ndelta_xz::Params { level: 0, extreme: false, check, block_size };
+        let baseline = reset_peak();
+        let r = ndelta_xz::encode_threads(plain, params, (threads, usize::MAX), limit);
+        let peak = peak_delta(baseline);
+        eprintln!("{label}, check {check}, blocks of {block_size}, threads {threads}, limit {limit}: peak {peak}, {:?}", r.as_ref().map(Vec::len));
+        assert_eq!(r, None, "{label}, check {check}, threads {threads}, limit {limit}");
+        assert!(peak < 1 << 20, "{label}, check {check}, threads {threads}, limit {limit}: peak {peak}");
+    };
+    // Sol's case: 40 MiB in blocks of 5 bytes, SHA-256, a limit of 432 MiB.
+    let plain = vec![0u8; 40 << 20];
+    for threads in [1, 2] {
+        encoded_within("Sol's case", &plain, (SHA256, 5), (threads, 432 << 20));
+    }
+    // Each check: 1 Mi blocks of 5 bytes under a byte a block less than they take.
+    let fives = &plain[..5 << 20];
+    for (check, takes) in [(NONE, 26), (CRC32, 30), (CRC64, 34), (SHA256, 58)] {
+        for threads in [1, 2] {
+            encoded_within("1 Mi blocks of 5 bytes", fives, (check, 5), (threads, (takes - 1) * (1 << 20)));
+        }
+    }
+    // Blocks of 64 bytes: 256 Ki of them, a header of 12, data of 12 at least, SHA-256, a record of 2.
+    for threads in [1, 2] {
+        encoded_within("256 Ki blocks of 64 bytes", &plain[..16 << 20], (SHA256, 64), (threads, 57 << 18));
+    }
+    // A container's rebuild of 1 Mi blocks of 5 bytes, SHA-256 (XzParams: preset, check, block size).
+    let new_len = 57 << 20;
+    let delta = pieces_delta(0, 1, &[(fives, &[0, SHA256, 5])], new_len);
+    for threads in [2, 8] {
+        let baseline = reset_peak();
+        let r = ndelta::decode_with(b"", &delta, ndelta::DecodeOptions::default().max_output(new_len).threads(threads));
+        let peak = peak_delta(baseline);
+        eprintln!("container, blocks of 5 bytes, SHA-256, threads {threads}: peak {peak}, {:?}", r.as_ref().map(Vec::len));
+        assert_eq!(r, Err(ndelta::Error::Corrupt));
+        // The piece's text and the core decoder's own (about 2 MiB).
+        assert!(peak < fives.len() + (3 << 20), "container on {threads} threads: peak {peak}");
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        drop(plain);
+        let plain = vec![0u8; 185 << 20];
+        for (threads, limit) in [(1, usize::MAX), (2, usize::MAX), (1, 3_000_000_000), (2, 3_000_000_000)] {
+            encoded_within("32-bit", &plain, (SHA256, 5), (threads, limit));
+        }
+    }
+}

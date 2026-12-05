@@ -57,10 +57,33 @@ fn check_size(check: u8) -> usize {
     }
 }
 
-/// The bytes a block takes of a stream with a check of id `check` at least: a header of 12, LZMA2
-/// data of 5 padded to 8, its check, and its index record's two numbers of a byte each.
-fn block_floor(check: u8) -> usize {
-    22 + check_size(check)
+/// The bytes a block of `len` bytes (at least one) takes of a stream with a check of id `check`
+/// at least (council round 10: Sol M1: a floor of 22 bytes and the check for every length was
+/// too low for blocks of 5 bytes, stored in 9): [`block_taking`] its LZMA2 data at the least it
+/// can be. That is exact for a block of at most 5 bytes, always stored: a chunk's header of 3,
+/// the text and the end marker. A longer block takes a stored chunk of the same at least, or a
+/// coded one of 11 (a header of 6 with the properties, the range coder's flush of 5) and the end
+/// marker; two chunks or more take more than either.
+fn block_least(len: usize, check: u8) -> usize {
+    block_taking(1 + len.saturating_add(3).min(11), len, check)
+}
+
+/// The bytes a block of `len` bytes whose LZMA2 data takes `data` bytes takes of a stream with a
+/// check of id `check` at least: a header of 12 (one without sizes), the data, padded to a
+/// multiple of four, its check, and its index record (its unpadded size and `len`).
+fn block_taking(data: usize, len: usize, check: u8) -> usize {
+    let unpadded = (12 + data).saturating_add(check_size(check));
+    (12 + data).next_multiple_of(4).saturating_add(check_size(check)).saturating_add(varint_len(unpadded as u64) + varint_len(len as u64))
+}
+
+/// [`block_least`] summed over the blocks of a stream of `plain_len` bytes in blocks of `size`
+/// (at least one): those of `size` and the last, shorter one (saturating).
+fn blocks_least(plain_len: usize, size: usize, check: u8) -> usize {
+    let last = match plain_len % size {
+        0 => 0,
+        rest => block_least(rest, check),
+    };
+    (plain_len / size).saturating_mul(block_least(size, check)).saturating_add(last)
 }
 
 /// The check of `data` with id `check`, if supported.
@@ -401,17 +424,19 @@ fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8,
     // The blocks: one, or of the block size.
     let size = if params.block_size == 0 { plain.len() } else { usize::try_from(params.block_size).ok()? }.max(1);
     let count = plain.len().div_ceil(size);
-    // A block takes 22 bytes of the stream and its check at least (`block_floor`): blocks that
-    // cannot fit the limit are refused before anything is allocated, the stream's header past it
-    // too (council round 7: Sol M1, Neon M1: a table of 24 bytes a block was allocated for blocks
-    // of one byte before anything was checked). The limit is at most what a `Vec` holds, so the
-    // index records (16 bytes a block) and the threads' table (three words a block) never ask for
-    // more than that (council round 8: Sol M3: the index records were 20 bytes a block past the
-    // floor of 20, gigabytes for a stream past the limit, and a capacity overflow on 32-bit
-    // targets; council round 9: Sol M1: blocks of one byte with SHA-256, 54 bytes each, under 22
-    // bytes a block of the limit took hundreds of MiB of tables and were all coded and held).
-    let floor = block_floor(check);
-    if count > limit.min(isize::MAX.unsigned_abs()) / floor {
+    // The blocks take `least` bytes of the stream at least (`block_least`, 22 and the check a
+    // block at least): blocks that cannot fit the limit are refused before anything is allocated,
+    // the stream's header past it too (council round 7: Sol M1, Neon M1: a table of 24 bytes a
+    // block was allocated for blocks of one byte before anything was checked). The limit is at
+    // most what a `Vec` holds, so the index records (16 bytes a block) and the threads' table
+    // (three words a block) never ask for more than that (council round 8: Sol M3: the index
+    // records were 20 bytes a block past the floor of 20, gigabytes for a stream past the limit,
+    // and a capacity overflow on 32-bit targets; council round 9: Sol M1: blocks of one byte with
+    // SHA-256, 54 bytes each, under 22 bytes a block of the limit; council round 10: Sol M1: blocks
+    // of 5 bytes with SHA-256, 58 bytes each, under 54: hundreds of MiB of tables, every block
+    // coded and held).
+    let least = blocks_least(plain.len(), size, check);
+    if least > limit.min(isize::MAX.unsigned_abs()) {
         return None;
     }
     let mut out = Vec::with_capacity((plain.len() / 3 + 64).min(1 << 20));
@@ -419,7 +444,7 @@ fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8,
     let flags = [0, check];
     out.extend_from_slice(&flags);
     out.extend_from_slice(&check::crc32(0, &flags).to_le_bytes());
-    let mut records = Vec::with_capacity(index_records(plain.len(), size, limit, floor));
+    let mut records = Vec::with_capacity(index_records(plain.len(), size, limit, block_least(size, check)));
     #[cfg(not(feature = "std"))]
     let _ = (threads, count);
     // The blocks' LZMA2 data, coded independently (on one thread each as it is written): by the
@@ -431,11 +456,13 @@ fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8,
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
         datas = vec![None; count];
         let next = AtomicUsize::new(0);
-        // At most what the blocks coded put in the stream (a stored block puts more than its
-        // text), and whether one was past the limit alone: once past it, so is the stream, and no
-        // block more is coded (council round 6: Sol M3: every block of an input was coded and
-        // held before the stream was refused).
-        let (held, past) = (AtomicUsize::new(0), AtomicBool::new(false));
+        // At most what the blocks put in the stream: the least of each (`least`), and for each
+        // block coded what its data takes past that (if the block is stored instead, its bound,
+        // more than its text); and whether one was past the limit alone. Once past it, so is the
+        // stream, and no block more is coded (council round 6: Sol M3: every block of an input
+        // was coded and held before the stream was refused; council round 10: Sol M1: the blocks'
+        // headers, checks and records were not counted).
+        let (held, past) = (AtomicUsize::new(least), AtomicBool::new(false));
         let results = std::sync::Mutex::new(&mut datas);
         let work = || {
             // One encoder a thread, from block to block (C12).
@@ -446,7 +473,12 @@ fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8,
                 let data = encode::lzma2(piece, options, limit, false, &mut kept);
                 match &data {
                     Some(data) => {
-                        held.fetch_add(data.len().min(piece.len()), Relaxed);
+                        let len = piece.len();
+                        let more = block_taking(data.len().min(lzma2_bound(len as u64) as usize), len, check).saturating_sub(block_least(len, check));
+                        // Past `usize::MAX` (the sum wraps), past the limit.
+                        if held.fetch_add(more, Relaxed).checked_add(more).is_none() {
+                            past.store(true, Relaxed);
+                        }
                     }
                     None => past.store(true, Relaxed),
                 }
@@ -658,6 +690,32 @@ mod limit_tests {
         assert_eq!(encode_threads(&plain, params, (threads, usize::MAX), whole.len()).as_ref(), Some(&whole));
     }
 
+    /// The threads count what the blocks put in the stream besides their data (council round 10:
+    /// Sol M1): 4096 blocks of 64 bytes of noise with SHA-256, stored in 68 bytes, take 114 bytes
+    /// each (a header of 12, the data padded to 80, the check, a record of 2), their least 58.
+    /// Under a limit of 80 bytes a block (past the least of the blocks, under their texts with
+    /// their headers) the threads stop once those coded are past it with the least of the rest,
+    /// after about 1,610 blocks; they coded all 4,096 before. At the stream's own length it is the
+    /// same as on one thread, and `None` one byte under it.
+    #[test]
+    fn the_threads_count_the_blocks_headers_and_checks() {
+        let _one = WATCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (block, count, threads) = (64, 4096, 4);
+        let plain = noise(block * count);
+        let params = Params { level: 0, extreme: false, check: checks::SHA256, block_size: block as u64 };
+        encode::watched::watch(&plain);
+        assert_eq!(encode_threads(&plain, params, (threads, usize::MAX), 80 * count), None);
+        let coded = encode::watched::coded();
+        if PARALLEL {
+            assert!(coded <= count / 2, "{coded} blocks coded");
+        }
+        let whole = encode_threads(&plain, params, (1, usize::MAX), usize::MAX).expect("a stream without a limit");
+        // The blocks of 112 bytes, the index (its records of 2 bytes, padded) and the footer.
+        assert_eq!(whole.len(), 12 + 112 * count + (1 + 2 + 2 * count).next_multiple_of(4) + 4 + 12);
+        assert_eq!(encode_threads(&plain, params, (threads, usize::MAX), whole.len()).as_ref(), Some(&whole));
+        assert_eq!(encode_threads(&plain, params, (threads, usize::MAX), whole.len() - 1), None);
+    }
+
     /// The streams the refusal of blocks past the limit with their check (council round 9: Sol
     /// M1) keeps: every check, on one thread and on several, blocks of one byte (a block takes 22
     /// bytes and its check, a few bytes more for the whole stream) and others, the same under a
@@ -693,5 +751,90 @@ mod limit_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod least_tests {
+    use super::*;
+
+    /// Each block of the xz `stream` (a check of `check_len` bytes) in order: its text's length,
+    /// and the bytes it takes of the stream (the block and its index record), read from the index;
+    /// together the blocks are all between the stream's header and its index.
+    fn blocks_taken(stream: &[u8], check_len: usize) -> Vec<(usize, usize)> {
+        let n = stream.len();
+        let index_start = n - 12 - (u32_at(stream, n - 8).expect("a footer") as usize + 1) * 4;
+        let mut at = index_start + 1;
+        let count = read_varint(stream, &mut at).expect("the blocks' count");
+        let mut padded = 0;
+        let blocks = (0..count)
+            .map(|_| {
+                let start = at;
+                let unpadded = read_varint(stream, &mut at).expect("a block's unpadded size") as usize;
+                let len = read_varint(stream, &mut at).expect("a block's length") as usize;
+                let block = (unpadded - check_len).next_multiple_of(4) + check_len;
+                padded += block;
+                (len, block + (at - start))
+            })
+            .collect();
+        assert_eq!(padded, index_start - 12);
+        blocks
+    }
+
+    fn noise(len: usize) -> Vec<u8> {
+        let mut x = 0x2545_f491_4f6c_dd1d_u64;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x.to_le_bytes()[5]
+            })
+            .collect()
+    }
+
+    /// The least a block takes of a stream (council round 10: Sol M1) against real streams: every
+    /// block length from 1 to 4 KiB and lengths about the stored chunks' 64 KiB, the coded chunks'
+    /// 2 MiB and the dictionaries of presets 0 and 1; text that codes to as little as it can
+    /// (zeros: presets 0 and 9e, the fast and the best parser) and to more than itself (noise,
+    /// stored: preset 0); presets 0 and 6 for the long lengths; every check this crate computes
+    /// (the others refuse every stream); one block (a header without sizes) and blocks of the
+    /// length with a shorter last one. Each block takes its least at least, exactly that if it
+    /// holds 5 bytes or fewer in a stream of such blocks, and [`blocks_least`] is the sum.
+    #[test]
+    fn blocks_take_their_least_at_least() {
+        let (zeros, noise) = (vec![0u8; (1 << 21) + 2], noise((1 << 21) + 2));
+        let spots = [65_535, 65_536, 65_537, 131_072, 262_143, 262_144, 262_145, 1 << 20, (1 << 21) - 1, 1 << 21, (1 << 21) + 1];
+        let (mut blocks, mut exact) = (0usize, 0usize);
+        for len in (1..=4096).chain(spots) {
+            let presets: [&[(u8, bool)]; 2] = if len <= 4096 { [&[(0, false), (9, true)], &[(0, false)]] } else { [&[(0, false), (6, false)]; 2] };
+            for (text, presets) in [&zeros, &noise].into_iter().zip(presets) {
+                for &(level, extreme) in presets {
+                    for check in 0..=15 {
+                        for (block_size, plain) in [(0, &text[..len]), (len as u64, &text[..if len <= 1024 { 2 * len + 1 } else { len + 1 }])] {
+                            let params = Params { level, extreme, check, block_size };
+                            let Some(stream) = encode(plain, params) else {
+                                assert!(check_of(check, b"").is_none(), "check {check}");
+                                continue;
+                            };
+                            let label = alloc::format!("{len} B blocks of {block_size}, preset {level}{extreme:?}, check {check}");
+                            let taken = blocks_taken(&stream, check_size(check));
+                            let size = if block_size == 0 { plain.len() } else { len };
+                            assert_eq!(blocks_least(plain.len(), size, check), taken.iter().map(|&(l, _)| block_least(l, check)).sum::<usize>(), "{label}");
+                            for &(l, t) in &taken {
+                                let least = block_least(l, check);
+                                assert!(least <= t, "{label}: a block of {l} takes {t}, less than {least}");
+                                if l <= 5 && size <= 5 {
+                                    assert_eq!(least, t, "{label}: a block of {l}");
+                                    exact += 1;
+                                }
+                                blocks += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        std::eprintln!("{blocks} blocks, {exact} of them exactly their least");
     }
 }
