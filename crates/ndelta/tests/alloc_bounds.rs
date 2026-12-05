@@ -3066,3 +3066,73 @@ fn xz_blocks_past_the_limit_by_their_length_take_no_table() {
         }
     }
 }
+
+/// Council round 11: the least of a stream counted what its blocks take at the least of a coded
+/// chunk of 11 bytes, a header of 12 for every block and none of the stream's own bytes. A coded
+/// first chunk is 12 bytes at least (Neon M1: the range coder shifts once after its first literal,
+/// before its flush of 5), so a block of 9 bytes or more with SHA-256 takes 62 bytes, not 58; the
+/// stream's header, index (its indicator, the blocks' count and its CRC) and footer take 29 bytes
+/// and the count's (Sol M1); a block of 128 bytes or more has a header of 16 at least, its sizes
+/// two bytes each on both of its paths (Sol M1). Streams past the limit by those bytes alone are
+/// refused before the index records and the threads' table are allocated and the blocks coded:
+/// Sol's 8 Mi blocks of 5 bytes under 58 bytes a block, Neon's 8 Mi blocks of 9 bytes under 58 and
+/// 62 bytes a block less 1 MiB, each check under a byte a block less than blocks of 9 bytes take
+/// and under exactly what they take, blocks of 128 bytes with SHA-256 under 62 and 66 bytes a
+/// block, a container's rebuild of blocks of 9 bytes; on a 32-bit target, Neon's 35 Mi blocks of
+/// 9 bytes with SHA-256, within 58 bytes a block of `isize::MAX`.
+#[cfg(feature = "xz")]
+#[test]
+fn xz_streams_past_the_limit_by_their_own_bytes_take_no_table() {
+    use ndelta_xz::checks::{CRC32, CRC64, NONE, SHA256};
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let encoded_within = |label: &str, plain: &[u8], (check, block_size): (u8, u64), (threads, limit): (usize, usize)| {
+        let params = ndelta_xz::Params { level: 0, extreme: false, check, block_size };
+        let baseline = reset_peak();
+        let r = ndelta_xz::encode_threads(plain, params, (threads, usize::MAX), limit);
+        let peak = peak_delta(baseline);
+        eprintln!("{label}, check {check}, blocks of {block_size}, threads {threads}, limit {limit}: peak {peak}, {:?}", r.as_ref().map(Vec::len));
+        assert_eq!(r, None, "{label}, check {check}, threads {threads}, limit {limit}");
+        assert!(peak < 1 << 20, "{label}, check {check}, threads {threads}, limit {limit}: peak {peak}");
+    };
+    let plain = vec![0u8; 128 << 20];
+    for threads in [1, 2] {
+        // Sol's case: 8 Mi blocks of 5 bytes with SHA-256 take 464 MiB, and the stream 36 bytes more.
+        encoded_within("8 Mi blocks of 5 bytes", &plain[..40 << 20], (SHA256, 5), (threads, 464 << 20));
+        // Neon's case: 8 Mi blocks of 9 bytes with SHA-256 take 496 MiB.
+        for limit in [464 << 20, 495 << 20] {
+            encoded_within("8 Mi blocks of 9 bytes", &plain[..72 << 20], (SHA256, 9), (threads, limit));
+        }
+        // Each check: 1 Mi blocks of 9 bytes under a byte a block less than they take, and under
+        // what they take without the stream's own bytes.
+        for (check, takes) in [(NONE, 30), (CRC32, 34), (CRC64, 38), (SHA256, 62)] {
+            for limit in [(takes - 1) << 20, takes << 20] {
+                encoded_within("1 Mi blocks of 9 bytes", &plain[..9 << 20], (check, 9), (threads, limit));
+            }
+        }
+        // Sol's case: 1 Mi blocks of 128 bytes with SHA-256 take 67 MiB (a header of 16).
+        for limit in [62 << 20, 66 << 20] {
+            encoded_within("1 Mi blocks of 128 bytes", &plain, (SHA256, 128), (threads, limit));
+        }
+    }
+    // Neon's container: a rebuild of 1 Mi blocks of 9 bytes with SHA-256 under 61 MiB.
+    let nines = &plain[..9 << 20];
+    let new_len = 61 << 20;
+    let delta = pieces_delta(0, 1, &[(nines, &[0, SHA256, 9])], new_len);
+    for threads in [2, 8] {
+        let baseline = reset_peak();
+        let r = ndelta::decode_with(b"", &delta, ndelta::DecodeOptions::default().max_output(new_len).threads(threads));
+        let peak = peak_delta(baseline);
+        eprintln!("container, blocks of 9 bytes, SHA-256, threads {threads}: peak {peak}, {:?}", r.as_ref().map(Vec::len));
+        assert_eq!(r, Err(ndelta::Error::Corrupt));
+        // The piece's text and the core decoder's own (about 2 MiB).
+        assert!(peak < nines.len() + (3 << 20), "container on {threads} threads: peak {peak}");
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        drop(plain);
+        let plain = vec![0u8; 315 << 20];
+        for (threads, limit) in [(1, usize::MAX), (2, usize::MAX), (1, 3_000_000_000), (2, 3_000_000_000)] {
+            encoded_within("32-bit", &plain, (SHA256, 9), (threads, limit));
+        }
+    }
+}
