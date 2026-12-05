@@ -57,6 +57,12 @@ fn check_size(check: u8) -> usize {
     }
 }
 
+/// The bytes a block takes of a stream with a check of id `check` at least: a header of 12, LZMA2
+/// data of 5 padded to 8, its check, and its index record's two numbers of a byte each.
+fn block_floor(check: u8) -> usize {
+    22 + check_size(check)
+}
+
 /// The check of `data` with id `check`, if supported.
 fn check_of(check: u8, data: &[u8]) -> Option<Vec<u8>> {
     Some(match check {
@@ -326,7 +332,11 @@ pub fn encode_memory(plain_len: usize, params: Params, limit: usize) -> usize {
         Ok(0) | Err(_) => plain_len,
         Ok(size) => plain_len.min(size),
     };
-    encode::memory(encode::Options::preset(params.level, params.extreme), block).saturating_add(data_room(block, limit)).saturating_add(index_records(plain_len, block, limit) * 16)
+    // The index records as before the floor of a block counted its check (council round 9: Sol M1):
+    // a container compares this with its memory limit before the stream is made, and a smaller
+    // estimate would answer `Corrupt` where it answers `TooLarge`; it differs only for streams
+    // past the limit.
+    encode::memory(encode::Options::preset(params.level, params.extreme), block).saturating_add(data_room(block, limit)).saturating_add(index_records(plain_len, block, limit, 20) * 16)
 }
 
 /// The most LZMA2 data of a block of `len` bytes takes, given up on past `limit`: chunks of 7
@@ -337,9 +347,10 @@ fn data_room(len: usize, limit: usize) -> usize {
 }
 
 /// The index records a stream of `plain_len` bytes in blocks of `block` takes room for: one a
-/// block, as many as a stream of at most `limit` bytes holds (a block takes 20 bytes at least).
-fn index_records(plain_len: usize, block: usize, limit: usize) -> usize {
-    plain_len.div_ceil(block.max(1)).min(limit / 20 + 1)
+/// block, as many as a stream of at most `limit` bytes holds (a block takes `floor` bytes at
+/// least).
+fn index_records(plain_len: usize, block: usize, limit: usize, floor: usize) -> usize {
+    plain_len.div_ceil(block.max(1)).min(limit / floor + 1)
 }
 
 /// The threads [`encode_threads`] codes `plain_len` bytes on: up to `threads`, as many as the
@@ -390,15 +401,17 @@ fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8,
     // The blocks: one, or of the block size.
     let size = if params.block_size == 0 { plain.len() } else { usize::try_from(params.block_size).ok()? }.max(1);
     let count = plain.len().div_ceil(size);
-    // A block takes 22 bytes of the stream at least (a header of 12, LZMA2 data of 5 padded to
-    // 8, and its index record's two numbers of a byte each): blocks that cannot fit the limit
-    // are refused before anything is allocated, the stream's header past it too (council round
-    // 7: Sol M1, Neon M1: a table of 24 bytes a block was allocated for blocks of one byte before
-    // anything was checked). The limit is at most what a `Vec` holds, so the index records (16
-    // bytes a block) and the threads' table (three words a block) never ask for more than that
-    // (council round 8: Sol M3: the index records were 20 bytes a block past the floor of 20,
-    // gigabytes for a stream past the limit, and a capacity overflow on 32-bit targets).
-    if count > limit.min(isize::MAX.unsigned_abs()) / 22 {
+    // A block takes 22 bytes of the stream and its check at least (`block_floor`): blocks that
+    // cannot fit the limit are refused before anything is allocated, the stream's header past it
+    // too (council round 7: Sol M1, Neon M1: a table of 24 bytes a block was allocated for blocks
+    // of one byte before anything was checked). The limit is at most what a `Vec` holds, so the
+    // index records (16 bytes a block) and the threads' table (three words a block) never ask for
+    // more than that (council round 8: Sol M3: the index records were 20 bytes a block past the
+    // floor of 20, gigabytes for a stream past the limit, and a capacity overflow on 32-bit
+    // targets; council round 9: Sol M1: blocks of one byte with SHA-256, 54 bytes each, under 22
+    // bytes a block of the limit took hundreds of MiB of tables and were all coded and held).
+    let floor = block_floor(check);
+    if count > limit.min(isize::MAX.unsigned_abs()) / floor {
         return None;
     }
     let mut out = Vec::with_capacity((plain.len() / 3 + 64).min(1 << 20));
@@ -406,7 +419,7 @@ fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8,
     let flags = [0, check];
     out.extend_from_slice(&flags);
     out.extend_from_slice(&check::crc32(0, &flags).to_le_bytes());
-    let mut records = Vec::with_capacity(index_records(plain.len(), size, limit));
+    let mut records = Vec::with_capacity(index_records(plain.len(), size, limit, floor));
     #[cfg(not(feature = "std"))]
     let _ = (threads, count);
     // The blocks' LZMA2 data, coded independently (on one thread each as it is written): by the
@@ -643,5 +656,42 @@ mod limit_tests {
             assert_eq!(encode_threads(&plain, params, (threads, usize::MAX), limit), encode_threads(&plain, params, (1, usize::MAX), limit), "limit {limit}");
         }
         assert_eq!(encode_threads(&plain, params, (threads, usize::MAX), whole.len()).as_ref(), Some(&whole));
+    }
+
+    /// The streams the refusal of blocks past the limit with their check (council round 9: Sol
+    /// M1) keeps: every check, on one thread and on several, blocks of one byte (a block takes 22
+    /// bytes and its check, a few bytes more for the whole stream) and others, the same under a
+    /// limit of their own length, `None` under one byte less and under what the blocks take; a
+    /// check this crate does not compute, `None` at every limit.
+    #[test]
+    fn streams_within_the_limit_with_their_check_are_kept() {
+        let plain = noise(3000);
+        for check in 0..=16 {
+            for (len, block_size) in [(1, 1), (2, 1), (100, 1), (3000, 1), (3000, 7), (3000, 1000), (3000, 0), (0, 1)] {
+                for threads in [1, 2, 4] {
+                    let params = Params { level: 0, extreme: false, check, block_size };
+                    let encoded = |limit| encode_threads(&plain[..len], params, (threads, usize::MAX), limit);
+                    let Some(whole) = encoded(usize::MAX) else {
+                        assert!(check_of(check, b"").is_none(), "check {check}");
+                        for limit in [0, 1 << 20, isize::MAX.unsigned_abs(), usize::MAX - 1] {
+                            assert_eq!(encoded(limit), None, "check {check}, limit {limit}");
+                        }
+                        continue;
+                    };
+                    let label = alloc::format!("check {check}, {len} B in blocks of {block_size}, threads {threads}");
+                    assert_eq!(Some(&whole), encode_threads(&plain[..len], params, (1, usize::MAX), usize::MAX).as_ref(), "{label}");
+                    assert_eq!(encoded(whole.len()).as_ref(), Some(&whole), "{label}");
+                    assert_eq!(encoded(whole.len() - 1), None, "{label}");
+                    let blocks = if block_size == 0 { 1 } else { len.div_ceil(block_size as usize) };
+                    let floor = blocks * (22 + check_size(check));
+                    assert!(whole.len() > floor, "{label}: {} bytes", whole.len());
+                    if block_size == 1 {
+                        // As little as a stream of such blocks takes.
+                        assert!(whole.len() - floor <= 40 + varint_len(blocks as u64), "{label}: {} bytes", whole.len());
+                    }
+                    assert_eq!(encoded(floor), None, "{label}");
+                }
+            }
+        }
     }
 }
