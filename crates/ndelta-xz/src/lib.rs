@@ -431,6 +431,11 @@ fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8,
     let params = Params { level: 0, extreme: false, check, block_size };
     check_of(check, b"")?;
     let check = params.check;
+    // The limit is at most what a `Vec` holds: the threads stop once the blocks coded are past it
+    // (council round 11: Neon M1: on a 32-bit target, under a limit past it, they coded and held
+    // every block of a stream past it); room for a block's data is made at once under a limit of
+    // the caller's only, as before.
+    let (room, limit) = (limit != usize::MAX, limit.min(isize::MAX.unsigned_abs()));
     // The blocks: one, or of the block size.
     let size = if params.block_size == 0 { plain.len() } else { usize::try_from(params.block_size).ok()? }.max(1);
     let count = plain.len().div_ceil(size);
@@ -448,7 +453,7 @@ fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8,
     // 58; the stream's own 33 bytes; headers of 16 bytes, not 12).
     let sized = params.block_size != 0;
     let least = stream_least(plain.len(), size, check, sized);
-    if least > limit.min(isize::MAX.unsigned_abs()) {
+    if least > limit {
         return None;
     }
     let mut out = Vec::with_capacity((plain.len() / 3 + 64).min(1 << 20));
@@ -528,7 +533,7 @@ fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8,
         let start = out.len();
         let data = match datas.get_mut(k).and_then(Option::take) {
             Some(coded) => coded?,
-            None => encode::lzma2(piece, options, limit, limit != usize::MAX, &mut kept)?,
+            None => encode::lzma2(piece, options, limit, room, &mut kept)?,
         };
         if k + 1 == count {
             kept = None;

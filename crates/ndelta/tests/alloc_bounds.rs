@@ -3136,3 +3136,37 @@ fn xz_streams_past_the_limit_by_their_own_bytes_take_no_table() {
         }
     }
 }
+
+/// Council round 11 (Neon M1): on a 32-bit target, a stream whose least fits `isize::MAX` but
+/// whose blocks take more, under a limit past it (`usize::MAX`, plain `encode`, or 3,000,000,000),
+/// had every block coded and held on the threads, past what a `Vec` holds, then its assembly
+/// overflowed a `Vec`'s capacity (or ran out of memory). The limit is at most `isize::MAX`, so
+/// the threads stop once the blocks coded with the least of the rest are past it: 34,636,832
+/// blocks of 13 bytes with SHA-256 take 62 bytes each at least (zeros: exactly that), the stream
+/// 2,147,483,617 bytes, 30 under `isize::MAX`; the first 256 blocks are noise, stored in 17
+/// bytes, 4 bytes more each.
+#[cfg(all(feature = "xz", target_pointer_width = "32"))]
+#[test]
+fn xz_streams_past_what_a_vec_holds_stop_the_threads() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let count = (isize::MAX.unsigned_abs() - 33) / 62;
+    let mut plain = vec![0u8; count * 13];
+    let mut x = 0x2545_f491_4f6c_dd1d_u64;
+    for b in &mut plain[..256 * 13] {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *b = x.to_le_bytes()[5];
+    }
+    let params = ndelta_xz::Params { level: 0, extreme: false, check: ndelta_xz::checks::SHA256, block_size: 13 };
+    for limit in [usize::MAX, 3_000_000_000] {
+        let baseline = reset_peak();
+        let r = ndelta_xz::encode_threads(&plain, params, (2, usize::MAX), limit);
+        let peak = peak_delta(baseline);
+        eprintln!("{count} blocks of 13 bytes, SHA-256, limit {limit}: peak {peak}, {:?}", r.as_ref().map(Vec::len));
+        assert_eq!(r, None, "limit {limit}");
+        // The index records' table and the threads' (16 and 12 bytes a block), the two threads'
+        // encoders (about 1.2 MiB each) and the few blocks coded before the threads stop.
+        assert!(peak < count * 28 + (4 << 20), "limit {limit}: peak {peak}");
+    }
+}
