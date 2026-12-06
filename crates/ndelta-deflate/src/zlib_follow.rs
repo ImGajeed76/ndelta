@@ -24,7 +24,7 @@ use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::par::{Piece, Rec, lazy, take, write};
+use super::par::{Piece, Rec, join, lazy, take, write};
 use super::{Deflater, MAX_MATCH, POS, Settings, common};
 use crate::inflate::{Block, COPY, Coding, STORED, Stream, Token};
 
@@ -626,6 +626,7 @@ where
             parts = map(width.min(count - k), &|j| part(k + j)).into_iter().map(Piece::part);
         }
         let mut next = *parts.next()?;
+        crate::make_room(&mut found, next.exceptions.len())?;
         found.append(&mut next.exceptions);
         steps += next.steps;
         // The parse so far, a step at a time from the cut, until it is at the end of a copy
@@ -646,10 +647,10 @@ where
             runner.stop = at + 1;
             ended = runner.slow_until_counting::<COUNT>();
         }
-        tokens.append(&mut take(&mut runner));
+        join(&mut tokens, &take(&mut runner))?;
         if let Some(made) = joined {
             deflated += runner.origin + runner.strstart - from + next.deflated;
-            tokens.extend_from_slice(&next.tokens[made..]);
+            join(&mut tokens, &next.tokens[made..])?;
             steps += runner.steps;
             (runner, ended) = (next.runner, next.ended);
             continue;
@@ -659,7 +660,7 @@ where
         if !ended {
             runner.stop = range(k).1;
             ended = runner.slow_until_counting::<COUNT>();
-            tokens.append(&mut take(&mut runner));
+            join(&mut tokens, &take(&mut runner))?;
         }
         deflated += (runner.origin + runner.strstart).min(n) - from;
     }
@@ -669,10 +670,10 @@ where
         runner.slow_until_counting::<COUNT>();
         deflated += n - from.min(n);
     }
-    tokens.append(&mut take(&mut runner));
+    join(&mut tokens, &take(&mut runner))?;
     steps += runner.steps;
     if runner.match_available {
-        tokens.push(Token::Literal(runner.window[(runner.strstart - 1) & (POS - 1)]));
+        join(&mut tokens, &[Token::Literal(runner.window[(runner.strstart - 1) & (POS - 1)])])?;
     }
     if check.is_none() && found != exceptions {
         return None;

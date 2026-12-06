@@ -275,6 +275,15 @@ pub struct Ahead {
     why: u8,
 }
 
+/// Whether the guesses made ahead for `len` plain bytes (one [`Ahead`] a step of the predictor,
+/// at most one a byte) are made: where their table could take more than half of what a `Vec`
+/// holds, the rebuild guesses as it goes instead (the same stream, more slowly). On 32-bit
+/// targets the table, 20 bytes a step, passed that from 107 million steps (and its pieces'
+/// doubling from 67 million a piece) and panicked ("capacity overflow"; council round 13 sweep).
+fn ahead_fits(len: usize) -> bool {
+    len.saturating_mul(size_of::<Ahead>()) <= isize::MAX.unsigned_abs() / 2
+}
+
 /// A match as length and distance in one word; 0 for none (lengths are at least 3).
 #[allow(clippy::cast_possible_truncation)]
 fn pack_match(m: Option<Match>) -> u32 {
@@ -2144,7 +2153,7 @@ fn rebuild_inner(
     let mut prev_ok = 1usize;
     let mut m = Model::new();
     let mut follower = Follower::new(if version == Some(VERSION_BASE) { base } else { None }, way);
-    let ahead: Vec<Ahead> = if p.slow && !p.mfast && plain.len() / 2 >= piece.max(1 << 16) {
+    let ahead: Vec<Ahead> = if p.slow && !p.mfast && plain.len() / 2 >= piece.max(1 << 16) && ahead_fits(plain.len()) {
         let n = plain.len().div_ceil(piece.max(1 << 16));
         let size = plain.len().div_ceil(n);
         map(n, &|k| guesses_ahead(plain, p, k * size..((k + 1) * size).min(plain.len()))).concat()
@@ -2615,6 +2624,17 @@ mod tests {
         let _ = rebuild_reusing(&new, &c, Base::new(&other).as_ref());
         // Without its base, a stream's corrections are as before.
         assert_eq!(corrections_reusing(&stream, &raw, None), Some(plain));
+    }
+
+    /// The guesses made ahead are given up where their table could take more than half of what
+    /// a `Vec` holds: on 32-bit targets from 54 million plain bytes, where it panicked from 107
+    /// million (council round 13 sweep); on 64-bit targets never in practice.
+    #[test]
+    fn guesses_ahead_fit_in_half_of_a_vec() {
+        assert_eq!(size_of::<Ahead>(), 20);
+        assert!(ahead_fits(1 << 20));
+        assert_eq!(ahead_fits(54 << 20), usize::BITS > 32);
+        assert!(!ahead_fits(usize::MAX));
     }
 
     #[test]

@@ -187,14 +187,14 @@ where
             }
             runner.stop = at + 1;
             ended = runner.slow_until();
-            tokens.append(&mut take(&mut runner));
+            joined_with(&mut tokens, &take(&mut runner));
         }
         match joined {
             Some(made) => {
                 joins += 1;
                 let (mut d, e) = next;
                 let theirs = take(&mut d);
-                tokens.extend_from_slice(&theirs[made..]);
+                joined_with(&mut tokens, &theirs[made..]);
                 (runner, ended) = (d, e);
             }
             None => {
@@ -202,7 +202,7 @@ where
                 if !ended {
                     runner.stop = next.0.stop;
                     ended = runner.slow_until();
-                    tokens.append(&mut take(&mut runner));
+                    joined_with(&mut tokens, &take(&mut runner));
                 }
             }
         }
@@ -210,10 +210,10 @@ where
     if !ended {
         runner.stop = usize::MAX;
         runner.slow_until();
-        tokens.append(&mut take(&mut runner));
+        joined_with(&mut tokens, &take(&mut runner));
     }
     if runner.match_available {
-        tokens.push(Token::Literal(runner.window[(runner.strstart - 1) & (POS - 1)]));
+        joined_with(&mut tokens, &[Token::Literal(runner.window[(runner.strstart - 1) & (POS - 1)])]);
     }
     (write(plain, settings, &tokens, (false, usize::MAX), &map), joins)
 }
@@ -221,6 +221,22 @@ where
 /// The tokens a piece made so far, taken out of it.
 pub(super) fn take(d: &mut Deflater<'_>) -> Vec<Token> {
     d.rec.as_mut().map_or_else(Vec::new, |r| core::mem::take(&mut r.tokens))
+}
+
+/// Appends `more` to a stream's joined `tokens`, growing them as the append does, else by half
+/// ([`crate::make_room`]): grown by doubling, a stream's tokens on 32-bit targets asked for more
+/// than a `Vec` holds where the next doubling passed 2 GiB, from 179 million tokens (6 bytes
+/// each) on (council round 13 sweep); `None` where they cannot grow.
+pub(super) fn join(tokens: &mut Vec<Token>, more: &[Token]) -> Option<()> {
+    crate::make_room(tokens, more.len())?;
+    tokens.extend_from_slice(more);
+    Some(())
+}
+
+/// [`join`] for [`deflate_parallel`], which panics (documented) where the stream's tokens cannot
+/// be held.
+fn joined_with(tokens: &mut Vec<Token>, more: &[Token]) {
+    join(tokens, more).expect("deflate stream past what memory or a Vec holds");
 }
 
 /// Where a block's tokens and plain text end, and whether it may be stored (its start still
@@ -605,5 +621,42 @@ mod tests {
                 assert!(deflate_parallel(&plain, s, 1 << 15, sequential) == deflate(&plain, s));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod join_tests {
+    use super::*;
+
+    /// [`join`] grows the tokens as the extend it stands for does (the same capacities while
+    /// doubling succeeds: on 64-bit targets always).
+    #[test]
+    fn joins_grow_as_extends() {
+        let one = |n: usize| vec![Token::Literal(1); n];
+        for (first, more) in [(0, 0), (0, 5), (4, 1), (4, 5), (100, 3), (100, 300), (1000, 24)] {
+            let (mut a, mut b) = (one(first), one(first));
+            assert_eq!(join(&mut a, &one(more)), Some(()));
+            b.extend_from_slice(&one(more));
+            assert_eq!((a.len(), a.capacity()), (b.len(), b.capacity()), "{first} {more}");
+        }
+    }
+
+    /// On 32-bit targets a stream's tokens of 180 million at a capacity set exactly (by a piece's
+    /// extend) grow by half: doubling asked for 2.16 GB, more than a `Vec` holds ("capacity
+    /// overflow"), within the 2^28 tokens of the container's 256 MiB (council round 13 sweep).
+    /// About 1.1 GB written and 1.6 GB of address space.
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    #[ignore = "about 1.1 GB written and 1.6 GB of address space on i686: run explicitly"]
+    fn joins_past_1_gib_grow_by_half() {
+        let n = 180_000_000;
+        let mut tokens = Vec::with_capacity(n);
+        tokens.resize(n, Token::Literal(0));
+        assert_eq!(tokens.capacity(), n);
+        assert!((2 * n).checked_mul(size_of::<Token>()).is_none_or(|b| b > isize::MAX.unsigned_abs()), "doubling passes what a Vec holds");
+        assert_eq!(join(&mut tokens, &[Token::Literal(7)]), Some(()));
+        assert_eq!(tokens.len(), n + 1);
+        assert_eq!(tokens[n], Token::Literal(7));
+        assert!(tokens.capacity() > n + n / 4, "{}", tokens.capacity());
     }
 }
