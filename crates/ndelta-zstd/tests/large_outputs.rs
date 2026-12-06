@@ -121,3 +121,18 @@ fn frames_past_1_gib_are_made() {
     assert_eq!(decoded.len(), len);
     assert!(decoded.iter().copied().eq(noise(len)), "decoded as made");
 }
+
+/// 1,782,579,200 bytes (1.66 GiB) in RLE blocks of a frame without its size, decoded with their
+/// output grown towards what a `Vec` holds, not by a block at a time: growth by half asked past
+/// 4/3 GiB for more than a `Vec` holds (and musl's `malloc` refuses 2 GiB less 4 KiB), so each
+/// block reallocated, which copies the output where `realloc` does (council round 13, Opus L1,
+/// Sol L3, Neon L1). About 1.8 GB.
+#[test]
+fn contents_past_1_5_gib_grow_by_more_than_a_block() {
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let len = 850 << 21;
+    let plain = decode(&rle_frame(len, 7, false), usize::MAX).expect("decoded");
+    assert_eq!(plain.len(), len);
+    assert!(plain.iter().all(|&b| b == 7));
+    assert!(plain.capacity() - plain.len() > 8 << 20, "{}: grown by a block at a time", plain.capacity());
+}

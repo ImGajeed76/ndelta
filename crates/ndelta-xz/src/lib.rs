@@ -142,11 +142,17 @@ fn make_room(out: &mut Vec<u8>, n: usize) -> Option<()> {
     Some(())
 }
 
-/// Makes room in `out` for `n` bytes more where doubling it cannot: by half its capacity (so
-/// that growth stays amortized where a reallocation copies), else for the `n` alone; `None`
-/// where it cannot grow (C17).
+/// Makes room in `out` for `n` bytes more where doubling it cannot: by half its capacity up to
+/// what a `Vec` holds, else by half that and so on (so that growth stays amortized where a
+/// reallocation copies, up to what the allocator gives), else for the `n` alone; `None` where it
+/// cannot grow (C17). The half step alone asked past 4/3 GiB for more than a `Vec` holds, and
+/// musl's `malloc` refuses 2 GiB less 4 KiB: every write then grew exactly (council round 13).
 fn make_room_past_doubling(out: &mut Vec<u8>, n: usize) -> Option<()> {
-    if out.try_reserve_exact(n.max(out.capacity() / 2)).is_err() {
+    let mut more = (out.capacity() / 2).min(isize::MAX.unsigned_abs() - out.len());
+    while more > n && out.try_reserve_exact(more).is_err() {
+        more /= 2;
+    }
+    if more <= n {
         out.try_reserve_exact(n).ok()?;
     }
     Some(())
