@@ -139,7 +139,7 @@ fn overlap(p: &Params) -> usize {
 /// appended to `out`. The first job's savings count the frame header (`header`
 /// bytes); the others' a header of their own that is written over. Chunks starting at or
 /// after `until` are left out (for [`stream_starts_as`]), and those after `out` holds more than
-/// `limit` bytes. `None` where `out` cannot grow.
+/// `limit` bytes. `None` where `out` could not hold a block (found when the job ends).
 #[must_use]
 fn compress_job(src: &[u8], (prefix, begin, end, last): (usize, usize, usize, bool), params: Params, version: Libzstd, header: usize, out: &mut Vec<u8>, (until, limit): (usize, usize)) -> Option<()> {
     const CHUNK: usize = 4 << 17;
@@ -179,12 +179,12 @@ fn compress_job(src: &[u8], (prefix, begin, end, last): (usize, usize, usize, bo
         // Each chunk starts from the bytes saved so far, frame header included.
         blocks.savings = consumed - produced;
         let before = out.len();
-        blocks.compress(src, (at, chunk_end), last && chunk_end == end, out, &mut parse)?;
+        blocks.compress(src, (at, chunk_end), last && chunk_end == end, out, &mut parse);
         consumed += (chunk_end - at) as i64;
         produced += (out.len() - before) as i64;
         at = chunk_end;
     }
-    Some(())
+    (!blocks.short).then_some(())
 }
 
 /// Which libzstd's choices to reproduce: they differ between releases (later ones may be added,

@@ -49,6 +49,8 @@ pub(crate) struct Blocks {
     pub(crate) post_split: bool,
     /// The largest block: 128 KiB, or the window if smaller.
     pub(crate) block_max: usize,
+    /// Whether a block was left out (or cut short): the output could not grow ([`emit`]).
+    pub(crate) short: bool,
 }
 
 impl Blocks {
@@ -62,12 +64,15 @@ impl Blocks {
             presplit: true,
             post_split: false,
             block_max: crate::BLOCK_MAX,
+            short: false,
         }
     }
 
     /// Compresses `data[begin..end]` as blocks (the last one marked if `last`); `parse` finds
     /// a block's sequences (given its start in `data`, its size and the repeat offsets to
-    /// update). `None` where `out` cannot grow.
+    /// update). A block `out` cannot hold sets `short`, and the blocks go on: their loop has no
+    /// exit for it (one changed the matcher's code inlined here: 2% more instructions on a 25 MB
+    /// frame, C17); the caller gives the frame up.
     pub(crate) fn compress(
         &mut self,
         data: &[u8],
@@ -75,7 +80,7 @@ impl Blocks {
         last: bool,
         out: &mut Vec<u8>,
         parse: &mut impl FnMut(usize, usize, &mut [u32; 3]) -> Parsed,
-    ) -> Option<()> {
+    ) {
         let mut at = begin;
         while at < end {
             let savings = if self.presplit { self.savings } else { 0 };
@@ -85,22 +90,21 @@ impl Blocks {
             let start = out.len();
             if block.len() < 7 {
                 // Blocks this small are not even parsed.
-                emit(out, None, block, is_last)?;
+                self.short |= emit(out, None, block, is_last).is_none();
             } else {
                 let mut next = self.state.clone();
                 let parsed = parse(at, block.len(), &mut next.reps);
                 if self.post_split {
-                    self.compress_split(parsed, next, block, is_last, out)?;
+                    self.compress_split(parsed, next, block, is_last, out);
                 } else {
                     let body = self.compress_part(&parsed.literals, &parsed.seqs, block, &mut next);
-                    emit(out, body.as_deref(), block, is_last)?;
+                    self.short |= emit(out, body.as_deref(), block, is_last).is_none();
                 }
             }
             self.savings += size as i64 - (out.len() - start) as i64;
             self.first_block = false;
             at += size;
         }
-        Some(())
     }
 
     /// A block (or partition) body: compressed, one byte (RLE), or `None` (raw); a compressed
@@ -121,13 +125,14 @@ impl Blocks {
         body
     }
 
-    /// A parsed block through libzstd's splitter after parsing; `None` where `out` cannot grow.
-    #[must_use]
-    fn compress_split(&mut self, mut parsed: Parsed, mut next: BlockState, block: &[u8], is_last: bool, out: &mut Vec<u8>) -> Option<()> {
+    /// A parsed block through libzstd's splitter after parsing (`short` set as by
+    /// [`Blocks::compress`]).
+    fn compress_split(&mut self, mut parsed: Parsed, mut next: BlockState, block: &[u8], is_last: bool, out: &mut Vec<u8>) {
         let cuts = postsplit::splits(&parsed.seqs, &parsed.literals, &self.state.entropy, self.strategy);
         if cuts.is_empty() {
             let body = self.compress_part(&parsed.literals, &parsed.seqs, block, &mut next);
-            return emit(out, body.as_deref(), block, is_last);
+            self.short |= emit(out, body.as_deref(), block, is_last).is_none();
+            return;
         }
         let mut d_rep = self.state.reps;
         let mut c_rep = self.state.reps;
@@ -148,12 +153,11 @@ impl Blocks {
             if body.as_ref().is_none_or(|b| b.len() == 1) {
                 d_rep = d_original;
             }
-            emit(out, body.as_deref(), src, is_last && last_part)?;
+            self.short |= emit(out, body.as_deref(), src, is_last && last_part).is_none();
             next = part_next;
             at += size;
         }
         self.state.reps = d_rep;
-        Some(())
     }
 }
 
