@@ -402,14 +402,22 @@ fn open_special(target: &Path) -> io::Result<Result<fs::File, fs::Metadata>> {
 }
 
 /// `path` with its symbolic links followed, also a dangling one (its target is then created,
-/// as writing through the link did).
+/// as writing through the link did). A link whose text names nothing while the system follows
+/// it to a file that is not a regular one (procfs's link to a pipe or socket, `pipe:[N]`:
+/// `-o /dev/stdout`, `/dev/fd/N`) is kept: written through, as the system follows it (council
+/// round 13, Opus L3: the text, followed by hand, named nothing, and a temporary file was refused
+/// in `/proc/self/fd`).
 fn follow_links(path: &Path) -> PathBuf {
     let mut p = path.to_path_buf();
     for _ in 0..40 {
         match fs::symlink_metadata(&p) {
             Ok(m) if m.file_type().is_symlink() => {
                 let Ok(to) = fs::read_link(&p) else { break };
-                p = if to.is_absolute() { to } else { p.parent().unwrap_or(Path::new("")).join(to) };
+                let next = if to.is_absolute() { to } else { p.parent().unwrap_or(Path::new("")).join(to) };
+                if fs::symlink_metadata(&next).is_err() && fs::metadata(&p).is_ok_and(|m| !m.is_file() && !m.is_dir()) {
+                    break;
+                }
+                p = next;
             }
             _ => break,
         }
@@ -904,6 +912,29 @@ mod special_file_tests {
         #[cfg(unix)]
         assert!(matches!(open_special(Path::new("/dev/null")), Ok(Ok(_))));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A pipe named by its descriptor (`-o /dev/stdout`, `/dev/fd/N`, a process substitution) is
+    /// written directly: procfs's link to it reads `pipe:[N]`, not a path, and following that
+    /// text by hand found nothing there, so a temporary file was refused in `/proc/self/fd`
+    /// ("permission denied"; council round 13, Opus L3).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pipes_named_by_their_descriptor_are_written() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        let (mut reader, writer) = io::pipe().unwrap();
+        let fd = writer.as_raw_fd();
+        for path in [format!("/proc/self/fd/{fd}"), format!("/dev/fd/{fd}")] {
+            let Ok(Prepared::Direct(mut file)) = prepare(Path::new(&path), &[], true, false) else {
+                panic!("{path}: not written directly");
+            };
+            file.write_all(b"piped").unwrap();
+            drop(file);
+            let mut got = [0u8; 5];
+            reader.read_exact(&mut got).unwrap();
+            assert_eq!(&got, b"piped", "{path}");
+        }
     }
 }
 
