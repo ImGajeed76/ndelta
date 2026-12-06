@@ -200,7 +200,7 @@ fn decode_frame_from(data: &[u8], limit: usize, out: &mut Vec<u8>, refs: usize, 
         }
         // With slack for the block decoder's sixteen-byte copies, so that the last block
         // does not move the whole output.
-        out.try_reserve(size.saturating_add(64)).map_err(|_| Error::TooLarge)?;
+        make_room(out, size.saturating_add(64)).ok_or(Error::TooLarge)?;
     }
     // Blocks never write past the declared size (they would be corrupt): their room ends there.
     let cap = content_size.map_or(limit, |size| start + size as usize);
@@ -222,6 +222,7 @@ fn decode_frame_from(data: &[u8], limit: usize, out: &mut Vec<u8>, refs: usize, 
                 }
                 let raw = data.get(at..at + size).ok_or(Error::Truncated)?;
                 room(out, size)?;
+                make_room(out, size).ok_or(Error::TooLarge)?;
                 out.extend_from_slice(raw);
                 at += size;
             }
@@ -231,6 +232,7 @@ fn decode_frame_from(data: &[u8], limit: usize, out: &mut Vec<u8>, refs: usize, 
                 }
                 let byte = *data.get(at).ok_or(Error::Truncated)?;
                 room(out, size)?;
+                make_room(out, size).ok_or(Error::TooLarge)?;
                 out.resize(out.len() + size, byte);
                 at += 1;
             }
@@ -389,6 +391,18 @@ fn frame_header(data: &[u8]) -> Result<FrameHeader, Error> {
     });
     at += fcs_bytes;
     Ok(FrameHeader { at, window, content_size, checksum })
+}
+
+/// Makes room in `out` for `n` bytes more: as writing them would (`Vec`'s doubling), else by
+/// half its capacity (so that growth stays amortized where a reallocation copies), else for the
+/// `n` alone; `None` where it cannot grow. A write's own growth panics past what a `Vec` holds
+/// ("capacity overflow": on 32-bit targets, doubling past 1 GiB) and aborts where the memory is
+/// not given (C17).
+pub(crate) fn make_room(out: &mut Vec<u8>, n: usize) -> Option<()> {
+    if out.try_reserve(n).is_err() && out.try_reserve_exact(n.max(out.capacity() / 2)).is_err() {
+        out.try_reserve_exact(n).ok()?;
+    }
+    Some(())
 }
 
 /// Checks that `out` may grow by `more` bytes within `limit`.

@@ -167,6 +167,7 @@ impl State {
                 return Err(Error::Corrupt);
             }
             grow(out, self.literals.len(), limit)?;
+            crate::make_room(out, self.literals.len()).ok_or(Error::TooLarge)?;
             out.extend_from_slice(&self.literals);
             return Ok(());
         }
@@ -198,6 +199,8 @@ impl State {
         // A guess at the block's size (blocks are often much smaller than the largest), widened
         // when a sequence needs more: zeroing the room costs time.
         let mut end = (base + lit_len + count * 32 + 4096).min(max_end);
+        // Room made as `resize` would, but fallibly: once a block (C17).
+        crate::make_room(out, end + WILD - base).ok_or(Error::TooLarge)?;
         out.resize(end + WILD, 0);
         let (mut at, mut lit) = (base, 0usize);
         for k in 0..count {
@@ -301,6 +304,8 @@ fn widen(out: &mut Vec<u8>, base: usize, end: usize, needed: usize, max_end: usi
         return Err(if needed > limit { Error::TooLarge } else { Error::Corrupt });
     }
     let end = max_end.min(needed.max(base + 2 * (end - base)));
+    let more = end + WILD - out.len();
+    crate::make_room(out, more).ok_or(Error::TooLarge)?;
     out.resize(end + WILD, 0);
     Ok(end)
 }
