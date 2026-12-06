@@ -131,12 +131,22 @@ fn write_varint(out: &mut Vec<u8>, mut value: u64) {
     out.push(value as u8);
 }
 
-/// Makes room in `out` for `n` bytes more: as writing them would (`Vec`'s doubling), else for
-/// them alone; `None` where it cannot grow. A write's own growth panics past what a `Vec` holds
-/// ("capacity overflow": on 32-bit targets, doubling past 1 GiB) and aborts where the memory is
-/// not given (C16).
+/// Makes room in `out` for `n` bytes more: as writing them would (`Vec`'s doubling), else as
+/// [`make_room_past_doubling`]; `None` where it cannot grow. A write's own growth panics past
+/// what a `Vec` holds ("capacity overflow": on 32-bit targets, doubling past 1 GiB) and aborts
+/// where the memory is not given (C16).
 fn make_room(out: &mut Vec<u8>, n: usize) -> Option<()> {
     if out.try_reserve(n).is_err() {
+        make_room_past_doubling(out, n)?;
+    }
+    Some(())
+}
+
+/// Makes room in `out` for `n` bytes more where doubling it cannot: by half its capacity (so
+/// that growth stays amortized where a reallocation copies), else for the `n` alone; `None`
+/// where it cannot grow (C17).
+fn make_room_past_doubling(out: &mut Vec<u8>, n: usize) -> Option<()> {
+    if out.try_reserve_exact(n.max(out.capacity() / 2)).is_err() {
         out.try_reserve_exact(n).ok()?;
     }
     Some(())
@@ -150,13 +160,13 @@ pub(crate) fn put(out: &mut Vec<u8>, bytes: &[u8]) -> Option<()> {
 }
 
 /// Makes room in `out` for `n` bytes more written a few at a time (at most 6, `out` holding 64
-/// at least), as those writes would: by doubling, as often as they need, else for the `n` alone;
-/// `None` where it cannot grow.
+/// at least), as those writes would: by doubling, as often as they need, else as
+/// [`make_room_past_doubling`]; `None` where it cannot grow.
 fn make_room_by_doubling(out: &mut Vec<u8>, n: usize) -> Option<()> {
     while out.capacity() - out.len() < n {
         // Room for one byte past the capacity: doubled, as a write at the capacity doubles it.
         if out.try_reserve(out.capacity() - out.len() + 1).is_err() {
-            return out.try_reserve_exact(n).ok();
+            return make_room_past_doubling(out, n);
         }
     }
     Some(())

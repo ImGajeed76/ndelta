@@ -145,7 +145,8 @@ impl Lzma2Decoder {
                     need_props = true;
                 }
                 let bytes = data.get(at..at + size)?;
-                if out.len() + size > limit {
+                // Room past what a `Vec` holds (or what memory gives) is past the limit too.
+                if out.len() + size > limit || crate::make_room(out, size).is_none() {
                     *over = true;
                     return None;
                 }
@@ -178,7 +179,9 @@ impl Lzma2Decoder {
             let model = self.probs.as_mut()?;
             let chunk = data.get(at..at + packed)?;
             at += packed;
-            if out.len() + unpacked > limit {
+            // Room for the whole chunk at once (at most 2 MiB): the symbols' writes then never
+            // grow `out` (grown by doubling, it panicked past 1 GiB on 32-bit targets, C17).
+            if out.len() + unpacked > limit || crate::make_room(out, unpacked).is_none() {
                 *over = true;
                 return None;
             }
