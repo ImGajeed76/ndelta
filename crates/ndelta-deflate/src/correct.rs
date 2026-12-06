@@ -2021,6 +2021,11 @@ fn put_code(w: &mut BitWriter, codes: &[u16], lens: &[u8], sym: usize) -> Result
 
 fn put_tokens(w: &mut BitWriter, tokens: &[Token], lcodes: &[u16], llens: &[u8], dcodes: &[u16], dlens: &[u8], max_out: usize) -> Result<(), Error> {
     for chunk in tokens.chunks(256) {
+        // At most 6 bytes a token, and the bits held: a block's tokens may run to the plain
+        // text's length, so the room is made per chunk, not per block ([`BitWriter::room`]).
+        if !w.room(chunk.len() * 6 + 8) {
+            return Err(Error::Limit);
+        }
         for &t in chunk {
             match t {
                 Token::Literal(b) => put_code(w, lcodes, llens, usize::from(b))?,
@@ -2054,7 +2059,8 @@ fn put_tokens(w: &mut BitWriter, tokens: &[Token], lcodes: &[u16], llens: &[u8],
 /// Rebuilds the raw deflate stream from its plain text and `corrections`.
 ///
 /// # Errors
-/// [`Error::Corrupt`] if the corrections are not ones [`corrections`] wrote for this text.
+/// [`Error::Corrupt`] if the corrections are not ones [`corrections`] wrote for this text,
+/// [`Error::Limit`] if the stream cannot be held.
 #[allow(clippy::too_many_lines, clippy::many_single_char_names)]
 pub fn rebuild(plain: &[u8], corrections: &[u8]) -> Result<Vec<u8>, Error> {
     rebuild_reusing(plain, corrections, None)
@@ -2065,7 +2071,7 @@ pub fn rebuild(plain: &[u8], corrections: &[u8]) -> Result<Vec<u8>, Error> {
 ///
 /// # Errors
 /// [`Error::Corrupt`] if the corrections are not ones [`corrections_reusing`] wrote for this
-/// text and base.
+/// text and base, [`Error::Limit`] if the stream cannot be held.
 #[allow(clippy::too_many_lines, clippy::many_single_char_names)]
 pub fn rebuild_reusing(plain: &[u8], corrections: &[u8], base: Option<&Base<'_>>) -> Result<Vec<u8>, Error> {
     rebuild_reusing_with(plain, corrections, base, usize::MAX, |n, f| (0..n).map(f).collect())
@@ -2165,6 +2171,12 @@ fn rebuild_inner(
         }
         let last = d.bit(&mut m.last[kind as usize]);
         prev_kind = kind as usize;
+        // Room per block (its header here, the rest below once its size is known) where the
+        // writes' own doubling would ask for more than a `Vec` holds: past 1 GiB on 32-bit
+        // targets it panicked ("capacity overflow"; council round 13, Sol L1, Neon L3).
+        if !w.room(4) {
+            return Err(Error::Limit);
+        }
         w.put(u32::from(last) | kind << 1, 3);
         if kind == 0 {
             let len = if d.bit(&mut m.same_stored) { prev_stored } else { d.direct(16) as usize };
@@ -2180,6 +2192,10 @@ fn rebuild_inner(
             let bytes = plain.get(pos..pos + len).ok_or(Error::Corrupt)?;
             if w.out.len().saturating_add(4).saturating_add(len) > max_out {
                 return Err(Error::Corrupt);
+            }
+            // The padding, the bits held, the sizes and the text.
+            if !w.room(len + 10) {
+                return Err(Error::Limit);
             }
             #[allow(clippy::cast_possible_truncation)]
             {
@@ -2265,6 +2281,11 @@ fn rebuild_inner(
                 pos += len;
                 tokens.push(t);
             }
+            // The header (at most 563 bytes), the end code and the bits held; the tokens' room is
+            // made 256 at a time (`put_tokens`).
+            if !w.room(600) {
+                return Err(Error::Limit);
+            }
             if kind == 1 {
                 put_tokens(&mut w, &tokens, &STATIC_LCODE, &STATIC_LLEN, &STATIC_DCODE, &STATIC_DLEN, max_out)?;
             } else {
@@ -2289,6 +2310,9 @@ fn rebuild_inner(
     let pad = (8 - w.bits_in_byte()) % 8;
     if tail >> pad != 0 {
         return Err(Error::Corrupt);
+    }
+    if !w.room(8) {
+        return Err(Error::Limit);
     }
     #[allow(clippy::cast_possible_truncation)]
     w.put(tail, pad as u32);

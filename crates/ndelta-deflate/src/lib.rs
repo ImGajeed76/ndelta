@@ -57,14 +57,23 @@ mod rc;
 mod trees;
 pub mod zlib;
 
-/// Makes room in `out` for `n` bytes more: as writing them would (`Vec`'s doubling), else by
-/// half its capacity (so that growth stays amortized where a reallocation copies), else for the
-/// `n` alone; `None` where it cannot grow. A write's own growth panics past what a `Vec` holds
+/// Makes room in `out` for `n` items more: as writing them would (`Vec`'s doubling), else by
+/// half its capacity up to what a `Vec` holds, else by half that and so on (so that growth stays
+/// amortized where a reallocation copies, up to what the allocator gives), else for the `n`
+/// alone; `None` where it cannot grow. A write's own growth panics past what a `Vec` holds
 /// ("capacity overflow": on 32-bit targets, doubling past 1 GiB) and aborts where the memory is
-/// not given (C17).
-pub(crate) fn make_room(out: &mut alloc::vec::Vec<u8>, n: usize) -> Option<()> {
-    if out.try_reserve(n).is_err() && out.try_reserve_exact(n.max(out.capacity() / 2)).is_err() {
-        out.try_reserve_exact(n).ok()?;
+/// not given (C17). The half step alone asked past 4/3 GiB for more than a `Vec` holds, and
+/// musl's `malloc` refuses 2 GiB less 4 KiB: every write then grew exactly (council round 13).
+pub(crate) fn make_room<T>(out: &mut alloc::vec::Vec<T>, n: usize) -> Option<()> {
+    if out.try_reserve(n).is_err() {
+        let most = isize::MAX.unsigned_abs() / size_of::<T>().max(1);
+        let mut more = (out.capacity() / 2).min(most.saturating_sub(out.len()));
+        while more > n && out.try_reserve_exact(more).is_err() {
+            more /= 2;
+        }
+        if more <= n {
+            out.try_reserve_exact(n).ok()?;
+        }
     }
     Some(())
 }

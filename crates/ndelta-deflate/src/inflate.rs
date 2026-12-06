@@ -129,7 +129,7 @@ pub fn inflate_sized(data: &[u8], limit: usize, size: usize) -> Result<Stream<'s
 /// As [`inflate`], recording blocks and tokens.
 ///
 /// # Errors
-/// As [`inflate`].
+/// As [`inflate`]; [`Error::Limit`] also where the records cannot be held.
 pub fn inflate_tokens(data: &[u8], limit: usize) -> Result<Stream<'static>, Error> {
     Inflater::<true, false>::new(data, limit, None).run().map(|r| r.0)
 }
@@ -139,7 +139,7 @@ pub fn inflate_tokens(data: &[u8], limit: usize) -> Result<Stream<'static>, Erro
 /// (a second copy of the text was as large as the text: 165 MB of a tar stream's analysis).
 ///
 /// # Errors
-/// As [`inflate`]; [`Error::Corrupt`] where the stream does not make exactly `plain`.
+/// As [`inflate_tokens`]; [`Error::Corrupt`] where the stream does not make exactly `plain`.
 pub fn inflate_tokens_of<'p>(data: &[u8], plain: &'p [u8]) -> Result<Stream<'p>, Error> {
     let mut inflater = Inflater::<true, true>::new(data, plain.len(), Some(plain.len()));
     inflater.against = plain;
@@ -152,7 +152,7 @@ pub fn inflate_tokens_of<'p>(data: &[u8], plain: &'p [u8]) -> Result<Stream<'p>,
 /// is `STORED | len`.
 ///
 /// # Errors
-/// As [`inflate`].
+/// As [`inflate`]; [`Error::Limit`] also where the tokens cannot be held.
 pub fn inflate_packed(data: &[u8], limit: usize) -> Result<Vec<u32>, Error> {
     Inflater::<false, true>::new(data, limit, None).run().map(|r| r.1)
 }
@@ -326,14 +326,15 @@ impl<'a> Bits<'a> {
         v
     }
 
-    /// Bits taken so far.
-    const fn used(&self) -> usize {
-        (self.pos + self.over) * 8 - self.n as usize
+    /// Bits taken so far: in 64 bits (8 times a `usize` of bytes passed 32 bits past 512 MiB
+    /// on 32-bit targets, council round 13).
+    const fn used(&self) -> u64 {
+        (self.pos as u64 + self.over as u64) * 8 - self.n as u64
     }
 
     /// Whether more bits were taken than the data holds.
     const fn overrun(&self) -> bool {
-        self.used() > self.data.len() * 8
+        self.used() > self.data.len() as u64 * 8
     }
 }
 
@@ -675,7 +676,7 @@ impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
                 return Err(Error::Truncated);
             }
             if RECORD {
-                self.blocks.push(Block { last, coding, tokens: first_token..self.tokens.len(), plain: start..self.len });
+                put(&mut self.blocks, Block { last, coding, tokens: first_token..self.tokens.len(), plain: start..self.len })?;
             }
             if last {
                 break;
@@ -685,6 +686,9 @@ impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
         let tail = (8 - used % 8) % 8;
         #[allow(clippy::cast_possible_truncation)]
         let tail_bits = if tail == 0 { 0 } else { self.bits.take(tail as u32) as u8 };
+        // Within the data (not overrun): its bytes fit a `usize`.
+        #[allow(clippy::cast_possible_truncation)]
+        let consumed = used.div_ceil(8) as usize;
         if RECORD && PACKED && self.len != self.against.len() {
             return Err(Error::Corrupt);
         }
@@ -692,7 +696,7 @@ impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
         Ok((
             Stream {
                 plain: Cow::Owned(self.out),
-                consumed: used.div_ceil(8),
+                consumed,
                 tail_bits,
                 blocks: self.blocks,
                 tokens: self.tokens,
@@ -718,8 +722,10 @@ impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
         if len > self.limit - self.len {
             return Err(Error::Limit);
         }
-        // The bytes left in the bit buffer come first, then the data itself.
-        let at = self.bits.used() / 8;
+        // The bytes left in the bit buffer come first, then the data itself (within the data:
+        // not overrun).
+        #[allow(clippy::cast_possible_truncation)]
+        let at = (self.bits.used() / 8) as usize;
         let bytes = self.bits.data.get(at..at + len).ok_or(Error::Truncated)?;
         if PACKED && RECORD {
             if self.against.get(self.len..self.len + len) != Some(bytes) {
@@ -727,7 +733,7 @@ impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
             }
         } else if PACKED {
             #[allow(clippy::cast_possible_truncation)]
-            self.packed.push(STORED | len as u32);
+            put(&mut self.packed, STORED | len as u32)?;
         } else {
             if self.len + len + SLACK > self.out.len() {
                 self.out = grow(core::mem::take(&mut self.out), self.len + len + SLACK, self.limit)?;
@@ -863,13 +869,13 @@ impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
                 if self.against.get(*pos) != Some(&byte) {
                     return Err(Error::Corrupt);
                 }
-                self.tokens.push(Token::Literal(byte));
+                put(&mut self.tokens, Token::Literal(byte))?;
             } else if PACKED {
-                self.packed.push(u32::from(byte));
+                put(&mut self.packed, u32::from(byte))?;
             } else {
                 out[*pos] = byte;
                 if RECORD {
-                    self.tokens.push(Token::Literal(byte));
+                    put(&mut self.tokens, Token::Literal(byte))?;
                 }
             }
             *pos += 1;
@@ -907,19 +913,19 @@ impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
                 return Err(Error::Corrupt);
             }
             #[allow(clippy::cast_possible_truncation)]
-            self.tokens.push(Token::Copy { len: len as u16, dist: d as u16 });
+            put(&mut self.tokens, Token::Copy { len: len as u16, dist: d as u16 })?;
             *pos += len;
             return Ok(false);
         }
         if PACKED {
             #[allow(clippy::cast_possible_truncation)]
-            self.packed.push(COPY | (len as u32) << 16 | d as u32);
+            put(&mut self.packed, COPY | (len as u32) << 16 | d as u32)?;
             *pos += len;
             return Ok(false);
         }
         if RECORD {
             #[allow(clippy::cast_possible_truncation)]
-            self.tokens.push(Token::Copy { len: len as u16, dist: d as u16 });
+            put(&mut self.tokens, Token::Copy { len: len as u16, dist: d as u16 })?;
         }
         if SAFE {
             copy_back(out, *pos, d, len);
@@ -949,6 +955,27 @@ fn grow(mut out: Vec<u8>, need: usize, limit: usize) -> Result<Vec<u8>, Error> {
     }
     out.resize(to, 0);
     Ok(out)
+}
+
+/// Appends `item` to `v` (a block's record, a token: one at a time), growing it as a push does
+/// where it is full, else as [`crate::make_room`] does past doubling; [`Error::Limit`] where it
+/// cannot grow. A push's own doubling panicked past what a `Vec` holds ("capacity overflow":
+/// 2^28 packed tokens and an empty stored block on 32-bit targets, within the container's 256
+/// MiB of text; council round 13). The only check is the push's own.
+#[inline(always)]
+fn put<T>(v: &mut Vec<T>, item: T) -> Result<(), Error> {
+    if v.len() == v.capacity() {
+        room_for_one(v)?;
+    }
+    v.push(item);
+    Ok(())
+}
+
+/// Room for one item more in a full `v` ([`put`]).
+#[cold]
+#[inline(never)]
+fn room_for_one<T>(v: &mut Vec<T>) -> Result<(), Error> {
+    crate::make_room(v, 1).ok_or(Error::Limit)
 }
 
 /// `copy_back` for the one-symbol path: out of line, its code once.
@@ -1191,7 +1218,9 @@ pub(crate) mod kani_access {
         b.refill();
         let v1 = b.take(n1);
         let v2 = b.take(n2);
-        (v1, v2, b.used(), b.overrun())
+        // Kani's targets are 64-bit: the count fits.
+        #[allow(clippy::cast_possible_truncation)]
+        (v1, v2, b.used() as usize, b.overrun())
     }
 
     pub(crate) fn decode_long_check(
