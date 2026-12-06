@@ -654,7 +654,7 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
         match expanded {
             // A container delta this much smaller than the data leaves the plain delta no chance
             // (level 2, which coded the plain delta first, weighs them).
-            Some((expanded, time)) if !level2 && expanded.len() * CONTAINER_SURE <= new.len() => ((expanded, None), priced(time)),
+            Some((expanded, time)) if !level2 && times(expanded.len(), CONTAINER_SURE) <= new.len() as u64 => ((expanded, None), priced(time)),
             // The table filters lost only where the container layer found streams; there the
             // filtered delta stands in for the plain one against the container delta (Go
             // programs with compressed assets: coding all three took about 1.5x two).
@@ -738,7 +738,7 @@ fn zstd_after(base: &[u8], new: &[u8], options: Options, delta: &[u8]) -> Option
         || tune::get("ZSTDAFTER", 1) == 0
         || new.len() < if is_sfnt(new) { ZSTD_AFTER_MIN_FONT } else { ZSTD_AFTER_MIN }
         || base.len().saturating_add(new.len()) > options.lim().get(limits::at::ZSTD_AFTER_MAX)
-        || delta.len() * ZSTD_AFTER_SHARE < new.len()
+        || times(delta.len(), ZSTD_AFTER_SHARE) < new.len() as u64
         || delta.len() >= new.len() - new.len() / ZSTD_AFTER_FRESH
         || encode::looks_textual(new)
         || encode::looks_random(new)
@@ -801,7 +801,7 @@ pub(crate) const ZSTD_AFTER_LEVEL: i32 = 18;
 /// catalog: 45 bytes in 2.90 ms against level 0's 65 in 2.42).
 fn raw_if_faster(base: &[u8], new: &[u8], delta: Vec<u8>, options: Options) -> Vec<u8> {
     let _phase = phases::enter("raw_if_faster", 0);
-    if new.len() < RAW_PIECES_MIN || delta.len() * RAW_SHARE > new.len() {
+    if new.len() < RAW_PIECES_MIN || times(delta.len(), RAW_SHARE) > new.len() as u64 {
         return delta;
     }
     // The pieces check below reads only raw written as one stream, so the alternative is that

@@ -788,11 +788,13 @@ fn cold() {}
 #[derive(Debug)]
 pub(crate) struct Reader<'a> {
     data: &'a [u8],
-    /// Bits not yet read: they are `data`'s bits `0..remaining`.
-    remaining: usize,
+    /// Bits not yet read: they are `data`'s bits `0..remaining`. Bit positions are 64-bit: 8
+    /// times a `usize` of bytes passed 32 bits past 512 MiB on 32-bit targets (council round 13,
+    /// Neon L2).
+    remaining: u64,
     /// 64 bits of `data` starting at bit `window_start`, which is at most `remaining`.
     window: u64,
-    window_start: usize,
+    window_start: u64,
     state: usize,
     overrun: bool,
 }
@@ -803,7 +805,7 @@ impl<'a> Reader<'a> {
         if last == 0 {
             return Err(Error::Corrupt);
         }
-        let remaining = (data.len() - 1) * 8 + last.ilog2() as usize;
+        let remaining = (data.len() as u64 - 1) * 8 + u64::from(last.ilog2());
         let mut r = Self {
             data,
             remaining,
@@ -823,14 +825,16 @@ impl<'a> Reader<'a> {
     /// Loads the 8 bytes ending at the byte holding the next unread bit.
     #[inline(always)]
     fn refill(&mut self) {
-        let end = self.remaining.div_ceil(8).min(self.data.len());
+        // At most the data's length: a `usize`.
+        #[allow(clippy::cast_possible_truncation)]
+        let end = self.remaining.div_ceil(8).min(self.data.len() as u64) as usize;
         if let Some(word) = end
             .checked_sub(8)
             .and_then(|start| self.data.get(start..end))
             .and_then(|word| word.first_chunk::<8>())
         {
             self.window = u64::from_le_bytes(*word);
-            self.window_start = end * 8 - 64;
+            self.window_start = end as u64 * 8 - 64;
         } else {
             self.window = first_word(self.data, end);
             self.window_start = 0;
@@ -839,7 +843,7 @@ impl<'a> Reader<'a> {
 
     /// Makes `count` bits available as zeros: the stream holds fewer.
     #[inline(always)]
-    fn run_over(&mut self, count: usize) {
+    fn run_over(&mut self, count: u64) {
         cold();
         self.overrun = true;
         self.remaining = count;
@@ -850,12 +854,12 @@ impl<'a> Reader<'a> {
     /// Takes the first `n` bytes away from the stream, which must not reach into them, and
     /// returns them: another stream may lie in front of this one.
     pub(crate) fn split_front(&mut self, n: usize) -> Result<&'a [u8], Error> {
-        if n > self.data.len() || self.remaining < n * 8 || self.overrun {
+        if n > self.data.len() || self.remaining < n as u64 * 8 || self.overrun {
             return Err(Error::Corrupt);
         }
         let (front, rest) = self.data.split_at(n);
         self.data = rest;
-        self.remaining -= n * 8;
+        self.remaining -= n as u64 * 8;
         // An empty window: the next read loads one.
         self.window = 0;
         self.window_start = self.remaining;
@@ -863,8 +867,9 @@ impl<'a> Reader<'a> {
     }
 
     /// Bytes of the stream not yet read.
+    #[allow(clippy::cast_possible_truncation)] // at most the data's length
     pub(crate) fn remaining_bytes(&self) -> usize {
-        self.remaining / 8
+        (self.remaining / 8) as usize
     }
 
     /// Whether more bits were read than the stream holds.
@@ -882,7 +887,7 @@ impl<'a> Reader<'a> {
     /// The next `count` (at most 32) bits without taking them, if the stream holds them.
     #[inline]
     pub(crate) fn peek(&mut self, count: u32) -> Option<u64> {
-        let count = count as usize;
+        let count = u64::from(count);
         if count > self.remaining {
             return None;
         }
@@ -896,7 +901,7 @@ impl<'a> Reader<'a> {
     /// The next `count` (at most 32) bits.
     #[inline(always)]
     pub(crate) fn bits(&mut self, count: u32) -> u64 {
-        let count = count as usize;
+        let count = u64::from(count);
         if count > self.remaining - self.window_start {
             if count > self.remaining {
                 self.run_over(count);
@@ -1220,6 +1225,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A stream of more than 512 MiB is read: its bit count, 8 times its bytes in a `usize`,
+    /// passed 32 bits there (a panic with overflow checks, else a wrong position, and a valid
+    /// unchunked fast delta of that size failed; council round 13, Neon L2). Address space only:
+    /// only the bytes read are written.
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn streams_past_512_mib_are_read() {
+        let len = (1 << 29) + 64;
+        let mut data = alloc::vec![0u8; len];
+        let (near, far) = (0x9e37_79b9u32, 0x0123_4567_89ab_cdefu64);
+        data[len - 1] = 1;
+        data[len - 5..len - 1].copy_from_slice(&near.to_le_bytes());
+        data[len - 13..len - 5].copy_from_slice(&far.to_le_bytes());
+        let mut r = Reader::new(&data).unwrap_or_else(|_| panic!("reader"));
+        // The start state is the first `LOG` bits below the marker.
+        assert_eq!(r.state, (near >> (32 - LOG)) as usize);
+        assert_eq!(r.bits(32 - LOG), u64::from(near) & ((1 << (32 - LOG)) - 1));
+        assert_eq!(r.remaining_bytes(), len - 5);
+        assert_eq!(r.split_front(len - 13).map(<[u8]>::len), Ok(len - 13));
+        assert_eq!(r.bits(32), far >> 32);
+        assert_eq!(r.bits(32), far & 0xffff_ffff);
+        assert!(!r.overrun() && r.remaining_bytes() == 0);
     }
 }
 

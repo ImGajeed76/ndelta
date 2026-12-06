@@ -299,7 +299,8 @@ pub(super) fn streams_within(data: &[u8], scan: Scan, threads: usize, known: Opt
             continue;
         };
         total += stream.plain.len();
-        used = used.saturating_add(3 * (stream.plain.len() + size_of::<Stream>()) + 48);
+        // Saturating throughout: a stream of 4/3 GiB passed 32 bits (council round 13, Sol M1).
+        used = used.saturating_add(stream.plain.len().saturating_add(size_of::<Stream>()).saturating_mul(3).saturating_add(48));
         if used > budget {
             return Err(Error::TooLarge);
         }

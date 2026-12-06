@@ -441,7 +441,9 @@ impl<'a> Out<'a> {
         self.buf.clear();
         // With holes, room for what the stream can write but its long base copies.
         let base_len = if self.holing { 0 } else { base.len() };
-        self.buf.prepare(new_len.min(base_len.saturating_add(stream_len << 6).saturating_add(1 << 16)));
+        // Saturating: shifted, a stream past 64 MiB wrapped on 32-bit targets (less memory backed
+        // ahead, the decode slower; council round 13 sweep).
+        self.buf.prepare(new_len.min(base_len.saturating_add(stream_len.saturating_mul(64)).saturating_add(1 << 16)));
     }
 
     /// The output's length, holes included.

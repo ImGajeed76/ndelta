@@ -269,7 +269,7 @@ pub(super) fn analyse(s: &Stream, (base, base_streams): (&[u8], &[Stream]), new:
     // Corrections only where the receiver can apply them (`Options::corrections`).
     let pays = |corrections: usize| {
         options.corrections_ok()
-            && (corrections * DOUBTFUL_SHARE <= raw.len() || {
+            && (crate::times(corrections, DOUBTFUL_SHARE) <= raw.len() as u64 || {
                 let (plain, compressed) = *sizes.get_or_init(|| expansion_sizes(options, base, other.map(|k| &base_streams[k]), s, raw));
                 plain + corrections < compressed
             })

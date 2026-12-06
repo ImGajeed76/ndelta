@@ -1,10 +1,11 @@
-//! Containers' scans on 32-bit targets past 512 MiB of base: the arithmetic that counted the
-//! inflater's bits passed 32 bits (council round 13, Sol M2, Neon M1).
+//! Containers' scans on 32-bit targets past 512 MiB of base and 4/3 GiB of a stream's
+//! contents: the arithmetic that counted the input's bits and charged the streams' text passed
+//! 32 bits (council round 13, Sol M1, M2, Neon M1).
 
 #![cfg(target_pointer_width = "32")]
 #![allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
 
-/// One test at a time: each holds 0.6 GB or more, and more address space.
+/// One test at a time: each holds 0.6-1.5 GB, and more address space.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn varint(out: &mut Vec<u8>, mut v: u64) {
@@ -89,4 +90,32 @@ fn bases_past_512_mib_keep_their_first_deflate_stream() {
     let small = decode(1 << 20).expect("the delta as built");
     assert_eq!(small[..text.len() - 3], text[..text.len() - 3]);
     assert_eq!(decode((1 << 29) + (1 << 20)), Some(small));
+}
+
+/// A base holding a zstd frame (no content size) of 1,408 MiB of zeros is scanned: the scan
+/// charged three times each stream's plain text before saturating, which passed 32 bits (a
+/// panic with overflow checks; council round 13, Sol M1). About 1.5 GB.
+#[cfg(feature = "zstd")]
+#[test]
+fn bases_past_1_33_gib_of_zstd_contents_are_scanned() {
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // A frame of RLE blocks of 128 KiB of zeros: no content size, no checksum.
+    let frame = |blocks: usize| {
+        let mut f = vec![0x28, 0xb5, 0x2f, 0xfd, 0, 0x70];
+        for k in 0..blocks {
+            let last = u32::from(k + 1 == blocks);
+            f.extend_from_slice(&(last | 1 << 1 | (128 << 10) << 3).to_le_bytes()[..3]);
+            f.push(0);
+        }
+        f
+    };
+    // Scan for zstd frames.
+    let mut delta = vec![0x40u8];
+    for v in [64, 64, 1, 0, 1, 0, 0] {
+        varint(&mut delta, v);
+    }
+    delta.push(0x50);
+    let small = ndelta::decode(&frame(32), &delta);
+    let large = ndelta::decode(&frame(1408 * 8), &delta);
+    assert_eq!(large, small);
 }

@@ -296,7 +296,9 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], lim: crate::Lim<'_>) -> Result<V
         return decode_parallel(base, delta, pos, new_len, threads);
     }
     crate::codec::decode_plain(Vec::new(), new_len, |out| {
-        out.buf.prepare(new_len.min(base.len().saturating_add(delta.len() << 8)));
+        // Saturating: shifted, a delta past 16 MiB wrapped on 32-bit targets (less memory backed
+        // ahead, the decode slower; council round 13 sweep).
+        out.buf.prepare(new_len.min(base.len().saturating_add(delta.len().saturating_mul(256))));
         decode_one(base, delta, pos, new_len, &mut out.buf)
     })
 }

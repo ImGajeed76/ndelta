@@ -1211,6 +1211,13 @@ pub(crate) fn room<T>(len: usize) -> Result<Vec<T>, Error> {
     Ok(v)
 }
 
+/// `n` times `k` in 64 bits: a length times a share or a margin, as the encoder's decisions
+/// weigh them. In a 32-bit `usize` such products passed 32 bits from 43 MB on (a delta or a
+/// window's code times 100) and wrapped, which took the wrong branch (council round 13 sweep).
+pub(crate) const fn times(n: usize, k: usize) -> u64 {
+    n as u64 * k as u64
+}
+
 /// `len` zero bytes for output a delta declares, as [`room`]: allocated zeroed (the pages are
 /// the system's zero pages until written, as `vec![0; len]` has them), or [`Error::TooLarge`].
 pub(crate) fn zeroed(len: usize) -> Result<Vec<u8>, Error> {
@@ -1881,6 +1888,20 @@ impl Decoder {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// Lengths times a share or a margin in 64 bits ([`times`]): in a 32-bit `usize` the
+    /// encoder's decisions on data of tens of MB wrapped and took the wrong branch (a window's
+    /// code of 86 MB times 50, a delta of 68 MB times 64; council round 13 sweep).
+    #[test]
+    fn lengths_times_shares_do_not_wrap() {
+        let most = u32::MAX as usize;
+        for (n, k) in [(86usize << 20, 50usize), (68 << 20, 64), (43 << 20, 100), (most, 100), (most / 64, 64)] {
+            assert_eq!(times(n, k), n as u64 * k as u64);
+            assert_eq!(n.checked_mul(k).is_none(), times(n, k) > usize::MAX as u64, "{n} {k}");
+        }
+        #[cfg(target_pointer_width = "32")]
+        assert!((86usize << 20).checked_mul(50).is_none(), "the product wrapped");
+    }
 
     /// A zstd frame after the base decodes, its size is read from it, and a cut frame or a
     /// frame for another base is refused or decodes to other data, never panics.

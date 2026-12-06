@@ -63,7 +63,7 @@ pub(crate) fn encode_body(base: &[u8], new: &[u8], options: Options, (sa, memo):
     let changed = base.len().saturating_sub(prefix + suffix);
     let mut near = None;
     if base.len() >= LAZY_INDEX_MIN_BASE
-        && changed * 8 <= base.len()
+        && times(changed, 8) <= base.len() as u64
         && inserted <= LAZY_INDEX_MAX_INSERTED
     {
         let index =
@@ -443,7 +443,7 @@ fn binary_segments(
     if !one_stream
         && (count <= SEGMENTS_PER_THREAD || every)
         && shared.binary_window_prefix()
-        && coded.len() * encode::PREFIX_NEW_SHARE >= new.len()
+        && times(coded.len(), encode::PREFIX_NEW_SHARE) >= new.len() as u64
         && tune::get("BINWIN", 1) >= 1
     {
         let starts: Vec<usize> = (0..count).map(|k| k * segment).collect();

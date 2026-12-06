@@ -128,7 +128,9 @@ pub(super) fn scan_coding(
     let coded = crate::fast::encode_approx(base, new, ops, cursor, weigh_gaps);
     if race && !random_literals(new, ops) {
         let mode = inline_flags(base, new, &absolute_ops(ops, cursor));
-        let limit = coded.len() * 100 / (100 + RACE_MARGIN);
+        // At most the coding's own length: a `usize`.
+        #[allow(clippy::cast_possible_truncation)]
+        let limit = (crate::times(coded.len(), 100) / (100 + RACE_MARGIN) as u64) as usize;
         if let Some(separated) =
             encode_approximate(base, new, ops, cursor, mode, (limit, None), InlineModels::PLAIN)
             && separated.coded.len() < limit
@@ -201,7 +203,7 @@ fn machine_ops(
             )
         })
         .flatten()
-        .filter(|chained| chained.len() * 100 < ops.len() * APPROXIMATE_SHARE)?;
+        .filter(|chained| crate::times(chained.len(), 100) < crate::times(ops.len(), APPROXIMATE_SHARE))?;
     // Extending copies along their diagonals pays where it turns literals and operations into
     // few changed bytes; where it overrides exact copies with a worse diagonal, it costs.
     let extended = extend_forward(base, new, &chained);

@@ -1200,7 +1200,7 @@ impl<'a> Shared<'a> {
         // Small edits gain nothing from it: only where much of the new data is new.
         if !self.text_window_prefix()
             || separate.segments.is_empty()
-            || apart * PREFIX_NEW_SHARE < new.len()
+            || crate::times(apart, PREFIX_NEW_SHARE) < new.len() as u64
         {
             return separate;
         }
@@ -1221,7 +1221,7 @@ impl<'a> Shared<'a> {
         // apart would decode on one thread too.
         let gain = if starts.len() <= crate::SEGMENTS_PER_THREAD { 100 } else { PREFIX_GAIN };
         let (wp, wa) = self.join_weights(new, time, apart_time, parallel);
-        if (joined.0.len() * 100) as u128 * wp <= (apart * gain) as u128 * wa {
+        if u128::from(crate::times(joined.0.len(), 100)) * wp <= u128::from(crate::times(apart, gain)) * wa {
             return Windows {
                 joined,
                 segments: Vec::new(),
