@@ -631,7 +631,8 @@ impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
         let mut out = Vec::new();
         if !PACKED {
             out.reserve_exact(guess.saturating_add(SLACK));
-            out = grow(out, SLACK, limit);
+            // As `grow(out, SLACK, limit)` makes it, within the room just made (at least `SLACK`).
+            out.resize((1 << 12).min(out.capacity()).min(limit.saturating_add(SLACK)).max(SLACK), 0);
         }
         Self {
             bits: Bits::new(data),
@@ -729,7 +730,7 @@ impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
             self.packed.push(STORED | len as u32);
         } else {
             if self.len + len + SLACK > self.out.len() {
-                self.out = grow(core::mem::take(&mut self.out), self.len + len + SLACK, self.limit);
+                self.out = grow(core::mem::take(&mut self.out), self.len + len + SLACK, self.limit)?;
             }
             self.out[self.len..self.len + len].copy_from_slice(bytes);
         }
@@ -854,7 +855,7 @@ impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
                 return Err(Error::Limit);
             }
             if !SAFE && !PACKED && *pos + SLACK > out.len() {
-                *out = grow(core::mem::take(out), *pos + SLACK, self.limit);
+                *out = grow(core::mem::take(out), *pos + SLACK, self.limit)?;
             }
             #[allow(clippy::cast_possible_truncation)]
             let byte = (e >> 16) as u8;
@@ -924,7 +925,7 @@ impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
             copy_back(out, *pos, d, len);
         } else {
             if *pos + SLACK > out.len() {
-                *out = grow(core::mem::take(out), *pos + SLACK, self.limit);
+                *out = grow(core::mem::take(out), *pos + SLACK, self.limit)?;
             }
             copy_back_call(out, *pos, d, len);
         }
@@ -934,14 +935,20 @@ impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
 }
 
 /// `out` made at least `need` bytes long (at most `limit + SLACK`): zeros written ahead of the
-/// text in steps of at most 1 MiB, into room reserved by doubling.
+/// text in steps of at most 1 MiB, into room reserved by doubling (as [`crate::make_room`] makes
+/// it); [`Error::Limit`] where it cannot grow (doubled past 1 GiB on 32-bit targets, it panicked,
+/// "capacity overflow", C17).
 #[cold]
 #[inline(never)]
-fn grow(mut out: Vec<u8>, need: usize, limit: usize) -> Vec<u8> {
+fn grow(mut out: Vec<u8>, need: usize, limit: usize) -> Result<Vec<u8>, Error> {
     let ahead = out.len().clamp(1 << 12, 1 << 20);
     let to = (out.len() + ahead).min(out.capacity()).min(limit.saturating_add(SLACK)).max(need);
+    if to > out.capacity() {
+        let more = to - out.len();
+        crate::make_room(&mut out, more).ok_or(Error::Limit)?;
+    }
     out.resize(to, 0);
-    out
+    Ok(out)
 }
 
 /// `copy_back` for the one-symbol path: out of line, its code once.

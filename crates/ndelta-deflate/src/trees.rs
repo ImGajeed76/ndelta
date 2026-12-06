@@ -168,6 +168,8 @@ pub(crate) struct BitWriter {
     pub(crate) out: Vec<u8>,
     buf: u64,
     n: u32,
+    /// Whether a block was left out: `out` could not grow ([`BitWriter::room`]).
+    pub(crate) full: bool,
 }
 
 impl BitWriter {
@@ -194,7 +196,28 @@ impl BitWriter {
     /// A writer whose first `bit` (below 8) bits are already taken: zero bits for the byte it
     /// shares with what comes before.
     pub(crate) fn starting_at(bit: u32) -> Self {
-        Self { out: Vec::new(), buf: 0, n: bit }
+        Self { out: Vec::new(), buf: 0, n: bit, full: false }
+    }
+
+    /// Makes room for `n` bytes more where the writes' own doubling would ask for more than a
+    /// `Vec` holds (past half of that: 1 GiB on 32-bit targets, where it panicked, "capacity
+    /// overflow", C17), as [`crate::make_room`] does; below that the writes grow `out` as before.
+    /// False (and `full` set) where it cannot grow: the block is then not written.
+    pub(crate) fn room(&mut self, n: usize) -> bool {
+        let out = &mut self.out;
+        if out.capacity() - out.len() < n && out.capacity() > isize::MAX.unsigned_abs() / 2 && crate::make_room(out, n).is_none() {
+            self.full = true;
+        }
+        !self.full
+    }
+
+    /// The bytes written.
+    ///
+    /// # Panics
+    /// If a block was left out ([`BitWriter::room`]): the stream cannot be held.
+    pub(crate) fn bytes(&mut self) -> Vec<u8> {
+        assert!(!self.full, "deflate stream past what memory or a Vec holds");
+        core::mem::take(&mut self.out)
     }
 
     /// Whether the bits written so far end at a byte boundary.
@@ -713,8 +736,19 @@ impl Blocks {
         }
     }
 
-    /// Writes the block as `choice` ([`Blocks::choose`]'s) says.
+    /// Writes the block as `choice` ([`Blocks::choose`]'s) says (not where its room cannot be
+    /// made: [`BitWriter::room`]).
     pub(crate) fn emit(&mut self, choice: Choice, stored: Option<&[u8]>, last: bool) {
+        // Room for the whole block, once: its symbols' writes check nothing. A symbol takes 48
+        // bits at most, the trees (19 code-length codes, 316 lengths) 563 bytes, the end code,
+        // the bits held and the padding 8.
+        let most = match (choice, stored) {
+            (Choice::Stored, Some(plain)) => plain.len() + 10,
+            _ => self.syms.len() * 6 + 600,
+        };
+        if !self.bits.room(most) {
+            return;
+        }
         match (choice, stored) {
             (Choice::Stored, Some(plain)) => self.stored_block(plain, last),
             (Choice::Stored | Choice::Fixed(_), _) => {
@@ -743,8 +777,13 @@ impl Blocks {
         }
     }
 
-    /// A stored block of `plain` (at most 65535 bytes).
+    /// A stored block of `plain` (at most 65535 bytes; not where its room cannot be made:
+    /// [`BitWriter::room`]).
     pub(crate) fn stored_block(&mut self, plain: &[u8], last: bool) {
+        // Header and padding (up to 4 bytes held), sizes, text.
+        if !self.bits.room(plain.len() + 10) {
+            return;
+        }
         self.bits.put(u32::from(last), 3);
         self.bits.align();
         #[allow(clippy::cast_possible_truncation)]
@@ -858,6 +897,21 @@ mod growth_tests {
 
     /// One test at a time: each takes a large part of the address space.
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// On a 32-bit target, a stored block written after 1 GiB of stream is kept: doubling the
+    /// stream asks for more than a `Vec` holds ("capacity overflow"), so it grows by half (C17;
+    /// council round 12, Sol M3, Neon L2; address space only: nothing but the block is written).
+    #[test]
+    fn stored_blocks_past_1_gib_are_written() {
+        let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut b = Blocks::new(2, true, false);
+        b.bits.out = alloc::vec![0u8; 1 << 30];
+        b.stored_block(&[7; 100], true);
+        assert!(!b.bits.full);
+        assert_eq!(b.bits.out.len(), (1 << 30) + 105);
+        assert_eq!(b.bits.out[1 << 30..][..6], [1, 100, 0, 155, 255, 7]);
+        assert_eq!(b.bits.out.capacity(), (1 << 30) + (1 << 29));
+    }
 
     /// The bits a stored block's padding takes after more than 512 MiB of stream: 8 times the
     /// length overflowed a 32-bit `usize` (a panic with overflow checks; council round 12, Sol

@@ -215,13 +215,14 @@ const MIN_CHUNK: usize = 1 << 16;
 /// Deflates `plain` with `settings` as zlib does.
 ///
 /// # Panics
-/// If the settings are out of range.
+/// If the settings are out of range, or where the stream cannot be held (past what a `Vec`
+/// holds, or memory: on 32-bit targets, a stream of 1-2 GiB grows by half past 1 GiB).
 #[must_use]
 pub fn deflate(plain: &[u8], settings: Settings) -> Vec<u8> {
     assert!(settings.valid(), "settings out of range");
     let mut d = Deflater::new(plain, settings, None);
     d.run();
-    d.blocks.bits.out
+    d.blocks.bits.bytes()
 }
 
 /// The match candidates zlib's deflate of `plain` with `settings` tries (its hash chain steps):
@@ -500,14 +501,15 @@ impl Recipe {
 /// Deflates `plain` as `recipe` says.
 ///
 /// # Panics
-/// If the settings are out of range.
+/// If the settings are out of range, or where the stream cannot be held (past what a `Vec`
+/// holds, or memory: on 32-bit targets, a stream of 1-2 GiB grows by half past 1 GiB).
 #[must_use]
 pub fn deflate_recipe(plain: &[u8], recipe: Recipe) -> Vec<u8> {
-    deflate_recipe_bounded(plain, recipe, usize::MAX).unwrap_or_default()
+    deflate_recipe_bounded(plain, recipe, usize::MAX).expect("deflate stream past what memory or a Vec holds")
 }
 
 /// [`deflate_recipe`], or `None` for a stream of more than `max_out` bytes, given up at the
-/// first block past them.
+/// first block past them (or at the first that cannot be held).
 ///
 /// # Panics
 /// If the settings are out of range.
@@ -520,9 +522,12 @@ pub fn deflate_recipe_bounded(plain: &[u8], recipe: Recipe, max_out: usize) -> O
         let mut d = piece(plain, at, chunks, recipe.settings, None);
         d.max_out = max_out - out.len();
         d.run();
-        if d.blocks.bits.out.len() > d.max_out {
+        if d.blocks.bits.out.len() > d.max_out || d.blocks.bits.full {
             return None;
         }
+        // Grown as `append` would, but fallibly (doubled past 1 GiB on 32-bit targets, it
+        // panicked, C17).
+        crate::make_room(&mut out, d.blocks.bits.out.len())?;
         out.append(&mut d.blocks.bits.out);
     }
     Some(out)
@@ -532,7 +537,8 @@ pub fn deflate_recipe_bounded(plain: &[u8], recipe: Recipe, max_out: usize) -> O
 /// must return `f(0)`, …, `f(n - 1)` in order (on any threads); the same bytes.
 ///
 /// # Panics
-/// If the settings are out of range.
+/// If the settings are out of range, or where the stream cannot be held (past what a `Vec`
+/// holds, or memory: on 32-bit targets, a stream of 1-2 GiB grows by half past 1 GiB).
 #[must_use]
 pub fn deflate_recipe_with<M>(plain: &[u8], recipe: Recipe, map: M) -> Vec<u8>
 where
@@ -545,7 +551,7 @@ where
     let one = |k: usize| {
         let mut d = piece(plain, k * chunks.size, chunks, recipe.settings, None);
         d.run();
-        d.blocks.bits.out
+        d.blocks.bits.bytes()
     };
     map(plain.len().max(1).div_ceil(chunks.size), &one).concat()
 }
@@ -1278,7 +1284,7 @@ impl<'a> Deflater<'a> {
 
     fn check(&mut self) {
         let out = &self.blocks.bits.out;
-        if out.len() > self.max_out {
+        if out.len() > self.max_out || self.blocks.bits.full {
             self.differs = true;
         }
         let Some(target) = self.target else {

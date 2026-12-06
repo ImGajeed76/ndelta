@@ -57,6 +57,18 @@ mod rc;
 mod trees;
 pub mod zlib;
 
+/// Makes room in `out` for `n` bytes more: as writing them would (`Vec`'s doubling), else by
+/// half its capacity (so that growth stays amortized where a reallocation copies), else for the
+/// `n` alone; `None` where it cannot grow. A write's own growth panics past what a `Vec` holds
+/// ("capacity overflow": on 32-bit targets, doubling past 1 GiB) and aborts where the memory is
+/// not given (C17).
+pub(crate) fn make_room(out: &mut alloc::vec::Vec<u8>, n: usize) -> Option<()> {
+    if out.try_reserve(n).is_err() && out.try_reserve_exact(n.max(out.capacity() / 2)).is_err() {
+        out.try_reserve_exact(n).ok()?;
+    }
+    Some(())
+}
+
 /// Why a stream could not be inflated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]

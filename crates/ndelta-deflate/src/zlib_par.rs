@@ -128,7 +128,8 @@ pub(super) fn splits(settings: Settings, len: usize, piece: usize) -> bool {
 /// settings without lazy matching and short input take one piece.
 ///
 /// # Panics
-/// If the settings are out of range, or `map` returns other than `n` pieces.
+/// If the settings are out of range, `map` returns other than `n` pieces, or the stream cannot
+/// be held (past what a `Vec` holds, or memory).
 pub fn deflate_parallel<'a, M>(plain: &'a [u8], settings: Settings, piece: usize, map: M) -> Vec<u8>
 where
     M: Fn(usize, &(dyn Fn(usize) -> Piece<'a> + Sync)) -> Vec<Piece<'a>>,
@@ -507,7 +508,7 @@ fn emit_blocks((plain, s, tokens): (&[u8], Settings, &[Token]), blocks: &mut dyn
         }
     }
     bl.bits.align();
-    core::mem::take(&mut bl.bits.out)
+    bl.bits.bytes()
 }
 
 #[cfg(test)]
