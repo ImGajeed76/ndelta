@@ -184,10 +184,11 @@ impl BitWriter {
         }
     }
 
-    /// Bits written so far.
+    /// Bits written so far past the last whole byte (all a stored block's padding needs: the
+    /// bits in all, 8 times the bytes, overflowed past 512 MiB on 32-bit targets, C17).
     #[cfg(feature = "correct")]
-    pub(crate) fn bit_len(&self) -> usize {
-        self.out.len() * 8 + self.n as usize
+    pub(crate) fn bits_in_byte(&self) -> usize {
+        self.n as usize % 8
     }
 
     /// A writer whose first `bit` (below 8) bits are already taken: zero bits for the byte it
@@ -849,4 +850,26 @@ fn runs(len: &[u16], max_code: usize) -> Vec<Run> {
         };
     }
     out
+}
+
+#[cfg(all(test, target_pointer_width = "32"))]
+mod growth_tests {
+    use super::*;
+
+    /// One test at a time: each takes a large part of the address space.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The bits a stored block's padding takes after more than 512 MiB of stream: 8 times the
+    /// length overflowed a 32-bit `usize` (a panic with overflow checks; council round 12, Sol
+    /// L2).
+    #[cfg(feature = "correct")]
+    #[test]
+    fn padding_past_512_mib_is_counted() {
+        let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut w = BitWriter { out: alloc::vec![0u8; (1 << 29) + 1], ..BitWriter::default() };
+        for (bits, pad) in [(0, 0), (3, 5), (5, 0), (7, 1), (32, 1)] {
+            w.put(0, bits);
+            assert_eq!((8 - w.bits_in_byte()) % 8, pad, "{bits}");
+        }
+    }
 }

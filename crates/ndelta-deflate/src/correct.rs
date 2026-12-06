@@ -2170,7 +2170,7 @@ fn rebuild_inner(
             let len = if d.bit(&mut m.same_stored) { prev_stored } else { d.direct(16) as usize };
             prev_stored = len;
             let padding = m.padding.decode(&mut d);
-            let pad = (8 - w.bit_len() % 8) % 8;
+            let pad = (8 - w.bits_in_byte()) % 8;
             if pad < 32 && padding >> pad != 0 {
                 return Err(Error::Corrupt);
             }
@@ -2286,7 +2286,7 @@ fn rebuild_inner(
         return Err(Error::Corrupt);
     }
     let tail = m.tail.decode(&mut d);
-    let pad = (8 - w.bit_len() % 8) % 8;
+    let pad = (8 - w.bits_in_byte()) % 8;
     if tail >> pad != 0 {
         return Err(Error::Corrupt);
     }
