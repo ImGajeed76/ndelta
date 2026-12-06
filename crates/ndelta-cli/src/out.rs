@@ -335,13 +335,18 @@ pub(crate) fn prepare(path: &Path, inputs: &[&Path], dash_is_stdin: bool, force:
         return Err(fail("that names a folder, not a file"));
     }
     let target = follow_links(path);
-    let existing = fs::metadata(&target).ok();
+    let mut existing = fs::metadata(&target).ok();
+    if existing.as_ref().is_some_and(|m| !m.is_dir() && !m.is_file()) {
+        match open_special(&target) {
+            Ok(Ok(file)) => return Ok(Prepared::Direct(file)),
+            // A regular file put there since: taken as one, below.
+            Ok(Err(m)) => existing = Some(m),
+            Err(e) => return Err(fail(&why(&e))),
+        }
+    }
     if let Some(m) = &existing {
         if m.is_dir() {
             return Err(fail("is a directory"));
-        }
-        if !m.is_file() {
-            return fs::OpenOptions::new().write(true).truncate(true).open(&target).map(Prepared::Direct).map_err(|e| fail(&why(&e)));
         }
         // Writable? (A read-only file was refused by the open that truncated it.)
         if let Err(e) = fs::OpenOptions::new().write(true).open(&target) {
@@ -380,6 +385,19 @@ pub(crate) fn prepare(path: &Path, inputs: &[&Path], dash_is_stdin: bool, force:
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Err(fail("its folder does not exist")),
         Err(e) => Err(fail(&why(&e))),
+    }
+}
+
+/// Opens the file at `target`, not a regular one when its metadata was read (a pipe, a device),
+/// to write in place: not truncated or created, and checked by the handle (`fstat`; on Windows
+/// the handle's information) to be no regular file still. A regular file put at the path since
+/// is closed untouched: its metadata instead (council round 12, Sol L3: it was opened with
+/// truncation, so emptied without `-f`).
+fn open_special(target: &Path) -> io::Result<Result<fs::File, fs::Metadata>> {
+    let file = fs::OpenOptions::new().write(true).open(target)?;
+    match file.metadata() {
+        Ok(m) if m.is_file() => Ok(Err(m)),
+        _ => Ok(Ok(file)),
     }
 }
 
@@ -860,6 +878,32 @@ mod tests {
     #[test]
     fn json_escapes() {
         assert_eq!(json_string("a\"b\\c\n\u{1}é"), "\"a\\\"b\\\\c\\n\\u0001é\"");
+    }
+}
+
+/// A regular file found by the handle where a special file was is left as it was, not emptied
+/// (council round 12, Sol L3: a regular file swapped in after the metadata check was opened with
+/// truncation); a special file is opened.
+#[cfg(test)]
+mod special_file_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn regular_files_are_left_as_they_were() {
+        let dir = std::env::temp_dir().join(format!("ndelta-special-files-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("out");
+        fs::write(&file, b"kept").unwrap();
+        assert!(matches!(open_special(&file), Ok(Err(m)) if m.is_file() && m.len() == 4));
+        assert_eq!(fs::read(&file).unwrap(), b"kept");
+        // Nothing is created.
+        assert!(open_special(&dir.join("none")).is_err());
+        assert!(!dir.join("none").exists());
+        #[cfg(unix)]
+        assert!(matches!(open_special(Path::new("/dev/null")), Ok(Ok(_))));
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
 
