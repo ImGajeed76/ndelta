@@ -1265,13 +1265,18 @@ pub(crate) fn lzma2<'a>(data: &'a [u8], o: Options, limit: usize, room: bool, ke
         }
         None => kept.insert(Encoder::new(data, o)),
     };
-    let mut out = Vec::with_capacity(if room { crate::data_room(data.len(), limit) } else { 0 });
+    // Its writes grow `out` as they would themselves, or else exactly; `None` where it cannot
+    // grow (C16: on 32-bit targets, past 1 GiB it panicked or aborted).
+    let mut out = Vec::new();
+    if room {
+        out.try_reserve_exact(crate::data_room(data.len(), limit)).ok()?;
+    }
     let mut need_properties = true;
     let mut need_state_reset = false;
     let mut need_dictionary_reset = true;
     loop {
         if e.unencoded() == 0 {
-            out.push(0);
+            crate::put(&mut out, &[0])?;
             return Some(out);
         }
         if out.len() > limit {
@@ -1290,11 +1295,11 @@ pub(crate) fn lzma2<'a>(data: &'a [u8], o: Options, limit: usize, room: bool, ke
         if compressed >= uncompressed {
             uncompressed += e.mf.read_ahead as usize;
             e.mf.read_ahead = 0;
-            out.push(if need_dictionary_reset { 1 } else { 2 });
+            crate::put(&mut out, &[if need_dictionary_reset { 1 } else { 2 }])?;
             need_dictionary_reset = false;
-            out.extend_from_slice(&((uncompressed - 1) as u16).to_be_bytes());
+            crate::put(&mut out, &((uncompressed - 1) as u16).to_be_bytes())?;
             let end = e.mf.read_pos;
-            out.extend_from_slice(&data[end - uncompressed..end]);
+            crate::put(&mut out, &data[end - uncompressed..end])?;
             need_state_reset = true;
             continue;
         }
@@ -1306,16 +1311,16 @@ pub(crate) fn lzma2<'a>(data: &'a [u8], o: Options, limit: usize, room: bool, ke
             0x80
         };
         let u = uncompressed - 1;
-        out.push(control + (u >> 16) as u8);
-        out.extend_from_slice(&((u & 0xffff) as u16).to_be_bytes());
-        out.extend_from_slice(&((compressed - 1) as u16).to_be_bytes());
+        crate::put(&mut out, &[control + (u >> 16) as u8])?;
+        crate::put(&mut out, &((u & 0xffff) as u16).to_be_bytes())?;
+        crate::put(&mut out, &((compressed - 1) as u16).to_be_bytes())?;
         if need_properties {
-            out.push(o.props.byte());
+            crate::put(&mut out, &[o.props.byte()])?;
         }
         need_properties = false;
         need_state_reset = false;
         need_dictionary_reset = false;
-        out.extend_from_slice(&e.rc.out);
+        crate::put(&mut out, &e.rc.out)?;
     }
 }
 

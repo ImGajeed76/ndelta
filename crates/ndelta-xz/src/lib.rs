@@ -131,6 +131,37 @@ fn write_varint(out: &mut Vec<u8>, mut value: u64) {
     out.push(value as u8);
 }
 
+/// Makes room in `out` for `n` bytes more: as writing them would (`Vec`'s doubling), else for
+/// them alone; `None` where it cannot grow. A write's own growth panics past what a `Vec` holds
+/// ("capacity overflow": on 32-bit targets, doubling past 1 GiB) and aborts where the memory is
+/// not given (C16).
+fn make_room(out: &mut Vec<u8>, n: usize) -> Option<()> {
+    if out.try_reserve(n).is_err() {
+        out.try_reserve_exact(n).ok()?;
+    }
+    Some(())
+}
+
+/// Writes `bytes` to `out`, growing it as [`make_room`] does.
+pub(crate) fn put(out: &mut Vec<u8>, bytes: &[u8]) -> Option<()> {
+    make_room(out, bytes.len())?;
+    out.extend_from_slice(bytes);
+    Some(())
+}
+
+/// Makes room in `out` for `n` bytes more written a few at a time (at most 6, `out` holding 64
+/// at least), as those writes would: by doubling, as often as they need, else for the `n` alone;
+/// `None` where it cannot grow.
+fn make_room_by_doubling(out: &mut Vec<u8>, n: usize) -> Option<()> {
+    while out.capacity() - out.len() < n {
+        // Room for one byte past the capacity: doubled, as a write at the capacity doubles it.
+        if out.try_reserve(out.capacity() - out.len() + 1).is_err() {
+            return out.try_reserve_exact(n).ok();
+        }
+    }
+    Some(())
+}
+
 fn u32_at(data: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?))
 }
@@ -563,21 +594,25 @@ fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8,
             kept = None;
         }
         let header_len = header.len();
-        out.extend_from_slice(&header);
+        // Each write grows `out` as it would itself, or else exactly; `None` where it cannot grow
+        // (C16: on 32-bit targets, a stream past 1 GiB panicked: "capacity overflow").
+        put(&mut out, &header)?;
         if stored {
             for (i, chunk) in piece.chunks(encode::CHUNK_MAX).enumerate() {
-                out.push(if i == 0 { 1 } else { 2 });
-                out.extend_from_slice(&((chunk.len() - 1) as u16).to_be_bytes());
-                out.extend_from_slice(chunk);
+                put(&mut out, &[if i == 0 { 1 } else { 2 }])?;
+                put(&mut out, &((chunk.len() - 1) as u16).to_be_bytes())?;
+                put(&mut out, chunk)?;
             }
-            out.push(0);
+            put(&mut out, &[0])?;
         } else {
-            out.extend_from_slice(&data);
+            put(&mut out, &data)?;
         }
+        let padding = (out.len() - start).wrapping_neg() & 3;
+        make_room(&mut out, padding)?;
         while (out.len() - start) % 4 != 0 {
             out.push(0);
         }
-        out.extend_from_slice(&check_of(check, piece)?);
+        put(&mut out, &check_of(check, piece)?)?;
         records.push(((header_len + compressed + check_len) as u64, piece.len() as u64));
     }
     // The index and the footer, against the limit before they are written.
@@ -585,6 +620,7 @@ fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8,
     if out.len() + index_len.next_multiple_of(4) + 16 > limit {
         return None;
     }
+    make_room_by_doubling(&mut out, index_len.next_multiple_of(4) + 4)?;
     let index_start = out.len();
     out.push(0);
     write_varint(&mut out, records.len() as u64);
@@ -602,6 +638,7 @@ fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8,
     let mut footer = Vec::with_capacity(12);
     footer.extend_from_slice(&backward.to_le_bytes());
     footer.extend_from_slice(&flags);
+    make_room_by_doubling(&mut out, 12)?;
     out.extend_from_slice(&check::crc32(0, &footer).to_le_bytes());
     out.extend_from_slice(&footer);
     out.extend_from_slice(&FOOTER_MAGIC);
@@ -859,5 +896,93 @@ mod least_tests {
             }
         }
         std::eprintln!("{blocks} blocks, {exact} of them exactly their least");
+    }
+}
+
+/// Growing past 1 GiB on 32-bit targets (C16).
+#[cfg(test)]
+mod growth_tests {
+    use super::*;
+    use std::vec;
+
+    /// A `Vec` of `len` bytes holding `cap`.
+    fn holding(len: usize, cap: usize) -> Vec<u8> {
+        let mut v = Vec::with_capacity(cap);
+        v.resize(len, 7);
+        assert_eq!(v.capacity(), cap);
+        v
+    }
+
+    /// [`put`] grows `out` as the write itself does (`Vec`'s doubling), and a push as a write of
+    /// one byte; [`make_room_by_doubling`] as writes of a few bytes, one after another.
+    #[test]
+    fn growth_is_the_writes_own() {
+        let bytes = [3u8; 300];
+        for cap in [0usize, 1, 7, 8, 9, 63, 64, 65, 100, 257] {
+            for len in [0, 1.min(cap), cap / 2, cap.saturating_sub(3), cap.saturating_sub(1), cap] {
+                for n in [0, 1, 2, 3, 4, 6, 7, 10, 64, 129, 300] {
+                    let (mut ours, mut theirs) = (holding(len, cap), holding(len, cap));
+                    put(&mut ours, &bytes[..n]).expect("room");
+                    theirs.extend_from_slice(&bytes[..n]);
+                    assert_eq!((ours.len(), ours.capacity()), (theirs.len(), theirs.capacity()), "{cap} {len} {n}");
+                    let (mut ours, mut theirs) = (holding(len, cap), holding(len, cap));
+                    make_room_by_doubling(&mut ours, n).expect("room");
+                    let room = ours.capacity();
+                    ours.extend_from_slice(&bytes[..n]);
+                    for chunk in bytes[..n].chunks(6) {
+                        theirs.extend_from_slice(chunk);
+                    }
+                    assert_eq!((room, ours.len()), (theirs.capacity(), theirs.len()), "{cap} {len} {n}");
+                }
+                let (mut ours, mut theirs) = (holding(len, cap), holding(len, cap));
+                put(&mut ours, &[1]).expect("room");
+                theirs.push(1);
+                assert_eq!(ours.capacity(), theirs.capacity(), "{cap} {len}");
+            }
+        }
+    }
+
+    /// Past what a `Vec` holds, `None`: no "capacity overflow" panic, nothing allocated.
+    #[test]
+    fn room_past_what_a_vec_holds_is_none() {
+        let mut v = vec![0u8; 16];
+        assert_eq!(make_room(&mut v, isize::MAX.unsigned_abs() - 15), None);
+        assert_eq!(make_room(&mut v, usize::MAX), None);
+        assert_eq!((v.len(), v.capacity()), (16, 16));
+    }
+
+    /// On a 32-bit target, doubling 1 GiB asks for more than a `Vec` holds: the room is then
+    /// made for the bytes alone (address space only: nothing is written).
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn past_1_gib_room_is_made_for_the_bytes_alone() {
+        let mut v: Vec<u8> = Vec::with_capacity(1 << 30);
+        assert_eq!(make_room(&mut v, (1 << 30) + 5), Some(()));
+        assert_eq!(v.capacity(), (1 << 30) + 5);
+        let mut v: Vec<u8> = Vec::with_capacity(1 << 30);
+        assert_eq!(make_room_by_doubling(&mut v, (1 << 30) + 5), Some(()));
+        assert_eq!(v.capacity(), (1 << 30) + 5);
+    }
+
+    /// A block's LZMA2 data past 1 GiB (incompressible) is kept on one thread with no limit: it
+    /// grew by doubling, which past 1 GiB asks for almost 2 GB (aborting where the address space
+    /// has no room for it) or more than a `Vec` holds ("capacity overflow").
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    #[ignore = "about 2.2 GB and a minute or more on i686: run explicitly"]
+    fn lzma2_data_past_1_gib_is_kept() {
+        let len = (1 << 30) + (1 << 20);
+        let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+        let plain: Vec<u8> = (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x.to_le_bytes()[3]
+            })
+            .collect();
+        let data = encode::lzma2(&plain, encode::Options::preset(0, false), usize::MAX, false, &mut None).expect("kept");
+        assert!(data.len() > len);
+        assert_eq!(data.last(), Some(&0));
     }
 }
