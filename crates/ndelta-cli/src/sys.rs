@@ -774,10 +774,13 @@ pub(crate) fn input_from(file: &fs::File, len: Option<u64>) -> io::Result<Input>
     read_from(file, len).map(Input::Read)
 }
 
-/// The contents of `file` (`len` bytes if known), read to its end.
+/// The contents of `file` (`len` bytes if known), read to its end; out of memory where its
+/// length cannot be held (on 32-bit targets a file of 2 GiB, which may be sparse, panicked with
+/// "capacity overflow" before a byte was read: council round 14, Sol M2).
 pub(crate) fn read_from(mut file: &fs::File, len: Option<u64>) -> io::Result<Vec<u8>> {
     use std::io::Read;
-    let mut data = Vec::with_capacity(len.and_then(|len| usize::try_from(len).ok()).unwrap_or(0));
+    let mut data = Vec::new();
+    data.try_reserve_exact(len.and_then(|len| usize::try_from(len).ok()).unwrap_or(0))?;
     file.read_to_end(&mut data)?;
     Ok(data)
 }

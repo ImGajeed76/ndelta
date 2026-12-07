@@ -809,3 +809,30 @@ mod reading_tests {
         assert!(new.failed);
     }
 }
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+
+    /// An input whose length cannot be held is an input that cannot be read (out of memory),
+    /// not a panic: on 32-bit targets a regular file of 2 GiB (it may be sparse) asked a `Vec`
+    /// for more than it holds before a byte was read (council round 14, Sol M2). A length past
+    /// what a `Vec` holds on any target; a sparse file of 2 GiB on 32-bit ones.
+    #[test]
+    fn inputs_whose_length_cannot_be_held_cannot_be_read() {
+        let path = std::env::temp_dir().join(format!("ndelta-input-too-large-{}", std::process::id()));
+        let file = fs::File::create(&path).expect("created");
+        let e = sys::read_from(&file, Some(isize::MAX.unsigned_abs() as u64 + 1)).expect_err("past what a Vec holds");
+        assert_eq!(e.kind(), io::ErrorKind::OutOfMemory);
+        #[cfg(target_pointer_width = "32")]
+        {
+            file.set_len(1 << 31).expect("a sparse file");
+            match input("BASE", &path) {
+                Err(Failure::Failed(why)) => assert!(why.starts_with("cannot read BASE ") && why.ends_with(": out of memory"), "{why}"),
+                _ => panic!("read"),
+            }
+        }
+        drop(file);
+        fs::remove_file(&path).expect("removed");
+    }
+}
