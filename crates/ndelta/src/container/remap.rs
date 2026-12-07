@@ -6,9 +6,11 @@ use super::*;
 
 /// The base with the plain texts of its `streams` appended (taken out of them), and where
 /// each one went, in memory of exactly its size (grown by doubling it was up to twice that: a
-/// 47 MB tar.gz's 331 MB for 212).
-pub(super) fn expanded(base: &[u8], streams: &mut [Stream]) -> (Vec<u8>, Vec<core::ops::Range<usize>>) {
-    let total = streams.iter().fold(base.len(), |n, s| n + s.plain.len());
+/// 47 MB tar.gz's 331 MB for 212). `None` where it is more than a `Vec` holds: the scan bounds
+/// the plain texts alone, and on 32-bit targets a base and its texts past 2 GiB panicked with
+/// "capacity overflow" (council round 14, Sol M1, Opus L2).
+pub(super) fn expanded(base: &[u8], streams: &mut [Stream]) -> Option<(Vec<u8>, Vec<core::ops::Range<usize>>)> {
+    let total = streams.iter().try_fold(base.len(), |n, s| n.checked_add(s.plain.len())).filter(|&n| n <= isize::MAX.unsigned_abs())?;
     let mut out = base.to_vec();
     let ranges = streams
         .iter_mut()
@@ -18,7 +20,7 @@ pub(super) fn expanded(base: &[u8], streams: &mut [Stream]) -> (Vec<u8>, Vec<cor
             at..out.len()
         })
         .collect();
-    (out, ranges)
+    Some((out, ranges))
 }
 
 /// Appends a stream's plain text to `out`, which will hold at most `total` bytes. Plain texts
@@ -32,17 +34,30 @@ pub(super) fn append_plain(out: &mut Vec<u8>, plain: Vec<u8>, total: usize) {
         whole.splice(0..0, out.iter().copied());
         *out = whole;
     } else {
-        make_room(out, plain.len(), total);
-        out.extend_from_slice(&plain);
+        append(out, &plain, total);
     }
 }
 
+/// The most the encoder's body holds: what a `Vec` holds.
+pub(super) const BODY_MOST: usize = isize::MAX.unsigned_abs();
+
+/// Appends `more` to `out` as [`append_plain`] makes room.
+#[inline(never)]
+pub(super) fn append(out: &mut Vec<u8>, more: &[u8], total: usize) {
+    make_room(out, more.len(), total);
+    out.extend_from_slice(more);
+}
+
 /// Room in `v` for `more` bytes, made by doubling as `Vec` does but never past `total` bytes:
-/// at every step no more than doubling makes, and none to spare at the end.
+/// at every step no more than doubling makes, and none to spare at the end; where the allocator
+/// refuses that, room for `more` alone (musl refuses 2 GiB less 4 KiB). `total` is at most what
+/// a `Vec` holds: doubling past 1 GiB asked for more on 32-bit targets and panicked (the
+/// encoder's body, council round 14, Opus S1).
+#[inline(never)]
 fn make_room(v: &mut Vec<u8>, more: usize, total: usize) {
     let need = v.len().saturating_add(more);
-    if v.capacity() < need {
-        v.reserve_exact(v.capacity().saturating_mul(2).min(total).max(need) - v.len());
+    if v.capacity() < need && v.try_reserve_exact(v.capacity().saturating_mul(2).min(total).max(need) - v.len()).is_err() {
+        v.reserve_exact(more);
     }
 }
 
@@ -171,4 +186,62 @@ pub(super) fn dex_pairs(base_plains: &[&[u8]], new: &[&[u8]], threads: usize) ->
     // Each base stream once: any sort gives this order.
     let order = crate::order_by_key(found.len(), |j| found[j].0 as u64);
     crate::in_order(found, &order)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stream(plain: Vec<u8>) -> Stream {
+        Stream { start: 0, len: 0, plain, kind: Kind::Deflate, name: None, pdf: false, scanned: 0..0 }
+    }
+
+    /// The expanded base: the base, then each plain text, in memory of exactly its size (one
+    /// text longer than the rest moved in front of, the others appended).
+    #[test]
+    fn expanded_bases_are_their_base_and_texts() {
+        let mut streams = [stream(vec![1; 10]), stream(vec![2; 300]), stream(vec![3; 5])];
+        let (out, ranges) = expanded(&[0; 20], &mut streams).expect("small");
+        assert_eq!((out.len(), out.capacity()), (335, 335));
+        assert_eq!(ranges, [20..30, 30..330, 330..335]);
+        assert!(out[..20].iter().all(|&b| b == 0) && out[20..30].iter().all(|&b| b == 1) && out[330..].iter().all(|&b| b == 3));
+        assert!(streams.iter().all(|s| s.plain.is_empty()));
+    }
+
+    /// The encoder's body grows by its raw parts as `extend_from_slice` grew it (the same
+    /// capacities: the same allocations on 64-bit targets).
+    #[test]
+    fn bodies_grow_as_extends() {
+        let (mut body, mut by_extend) = (Vec::with_capacity(5), Vec::with_capacity(5));
+        for (k, n) in [3usize, 4, 1, 40, 9, 200, 7, 1000, 0, 2000].into_iter().enumerate() {
+            let more = vec![u8::try_from(k).unwrap_or(0); n];
+            append(&mut body, &more, BODY_MOST);
+            by_extend.extend_from_slice(&more);
+            assert_eq!((&body, body.capacity()), (&by_extend, by_extend.capacity()), "after {n}");
+        }
+    }
+
+    /// A base and plain texts past what a `Vec` holds are not expanded (32-bit targets: 2 GiB;
+    /// the reservation panicked with "capacity overflow", council round 14, Sol M1). Address
+    /// space only: 2 GiB beside the other tests, so run alone (`--ignored`).
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    #[ignore = "2 GiB of address space: run alone"]
+    fn expanded_bases_past_what_a_vec_holds_are_refused() {
+        let mut streams = [stream(vec![0; 1100 << 20]), stream(vec![0; 900 << 20])];
+        assert!(expanded(&vec![0; 64 << 20], &mut streams).is_none());
+    }
+
+    /// The encoder's body grows past 1 GiB within what a `Vec` holds (32-bit targets: doubling
+    /// asked for 2.2 GiB and panicked, council round 14, Opus S1). 1.7 GiB of address space,
+    /// 0.6 GB written: run alone (`--ignored`).
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    #[ignore = "1.7 GiB of address space: run alone"]
+    fn bodies_past_1_gib_grow_within_a_vec() {
+        let mut body = vec![0; 1100 << 20];
+        append_plain(&mut body, vec![1; 600 << 20], BODY_MOST);
+        assert_eq!(body.len(), 1700 << 20);
+        assert_eq!(body[(1700 << 20) - 1], 1);
+    }
 }

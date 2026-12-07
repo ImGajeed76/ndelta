@@ -124,7 +124,9 @@ pub(crate) fn refs(delta: &[u8]) -> Result<(Vec<usize>, &[u8]), Error> {
         at += used;
         usize::try_from(value).map_err(|_| Error::Corrupt)
     };
-    let mut back = Vec::with_capacity(count);
+    // Too large where the count, up to the bytes left, is more than a `Vec` holds (32-bit
+    // targets: 2^29 selectors of a 512 MiB delta panicked; council round 14, Neon L4).
+    let mut back = crate::held(count)?;
     let mut last = 0usize;
     for _ in 0..count {
         last = last.checked_add(next()?).and_then(|v| v.checked_add(1)).ok_or(Error::Corrupt)?;

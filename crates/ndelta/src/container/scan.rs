@@ -262,7 +262,7 @@ pub(super) fn streams_within(data: &[u8], scan: Scan, threads: usize, known: Opt
     if used > budget {
         return Err(Error::TooLarge);
     }
-    let idat = Idat::new(if scan.png { data } else { &[] });
+    let idat = Idat::new(if scan.png { data } else { &[] }).ok_or(Error::TooLarge)?;
     let mut ahead = found_ahead(data, scan, threads, known, skips, &idat);
     let mut joined = Joined::NEW;
     let mut found = Vec::new();
@@ -314,6 +314,11 @@ pub(super) fn streams_within(data: &[u8], scan: Scan, threads: usize, known: Opt
 /// plain text allowed left; `None`: not tried).
 type Ahead = Vec<(usize, Option<Option<(Stream, usize)>>)>;
 
+/// The most signatures [`found_ahead`] tries: its three lists (the streams found in their
+/// slots, each a lock and an entry at most, the streams, the entries) hold at most what one
+/// `Vec` holds.
+const MOST_AHEAD: usize = isize::MAX.unsigned_abs() / (3 * (size_of::<(usize, Option<Option<(Stream, usize)>>)>() + 8));
+
 /// Data at least this long is scanned on more than one thread: a thread costs about as much to
 /// start as inflating a few KiB.
 pub(super) const PARALLEL_SCAN: usize = 1 << 16;
@@ -340,6 +345,13 @@ fn found_ahead(data: &[u8], scan: Scan, threads: usize, known: Option<Known<'_>>
         // head on parallel threads.
         let chained = || idat.find(next).is_some_and(|k| idat.chunks[k].next != NO_CHUNK);
         if may_start(data, next, scan) && !(scan.png && data[next..].starts_with(b"IDAT") && chained()) {
+            // The streams found ahead, their slots and the entries below, at most what a `Vec`
+            // holds in all: past that none are found ahead (on 32-bit targets 160 MB of zstd
+            // signatures asked for more and panicked, council round 14, Neon L5); the scan
+            // below finds them in turn.
+            if at.len() == MOST_AHEAD {
+                return Vec::new();
+            }
             at.push(next);
         }
         from = next + 1;

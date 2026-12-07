@@ -231,26 +231,34 @@ const fn uleb_len(v: u32) -> usize {
     (32 - (v | 1).leading_zeros() as usize).div_ceil(7)
 }
 
-/// The rows of every call-site table of `data` ([`tables`], [`rows`]): the stream the new
-/// data's taken records are coded against.
+/// [`rows_within`], none where too large (the made-bases tests').
+#[cfg(all(test, feature = "std", feature = "containers"))]
 pub(crate) fn all_rows(data: &[u8]) -> Vec<u8> {
+    rows_within(data).unwrap_or_default()
+}
+
+/// The rows of every call-site table of `data` ([`tables`], [`rows`]): the stream the new
+/// data's taken records are coded against; too large where its room cannot be had.
+fn rows_within(data: &[u8]) -> Result<Vec<u8>, Error> {
     all_rows_of(data, &tables(data, crate::Lim::none(usize::MAX)).map(|t| t.0).unwrap_or_default())
 }
 
-/// [`all_rows`] of the tables `found` in `data`: room made for 16 bytes a row of 4 bytes at
-/// least ([`rows_memory`]).
-fn all_rows_of(data: &[u8], found: &[(usize, usize)]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(rows_memory(found));
+/// [`rows_within`] of the tables `found` in `data`: room made for 16 bytes a row of 4 bytes at
+/// least ([`rows_memory`]), or too large where it cannot be had.
+fn all_rows_of(data: &[u8], found: &[(usize, usize)]) -> Result<Vec<u8>, Error> {
+    let mut out = crate::room(rows_memory(found))?;
     for &(start, end) in found {
         rows(&data[start..end], &mut out);
     }
-    out
+    Ok(out)
 }
 
-/// The most the rows of the tables `found` take ([`rows`]: 16 bytes for each, of 4 bytes or more).
+/// The most the rows of the tables `found` take ([`rows`]: 16 bytes for each, of 4 bytes or
+/// more), saturating: on 32-bit targets tables of 1 GiB wrapped to nothing past the memory
+/// limit, and of 512 MiB asked for more than a `Vec` holds (council round 14, Neon M1).
 fn rows_memory(found: &[(usize, usize)]) -> usize {
     // Tables lie within the data, apart: their bytes add up to at most its length.
-    found.iter().map(|t| t.1 - t.0).sum::<usize>() * 4
+    found.iter().map(|t| t.1 - t.0).sum::<usize>().saturating_mul(4)
 }
 
 /// The layer for `base` and `new`, if any of `new`'s call-site tables appears nowhere in the
@@ -265,6 +273,11 @@ pub(crate) fn plan(base: &[u8], new: &[u8]) -> Option<Plan> {
     let mut known = alloc::collections::BTreeSet::new();
     for &(s, e) in &base_tables {
         known.insert(&base[s..e]);
+    }
+    // The new rows grow by doubling: past half of what a `Vec` holds (32-bit targets) not
+    // this layer.
+    if rows_memory(&new_tables) > isize::MAX.unsigned_abs() / 2 {
+        return None;
     }
     let (mut taken, mut rows_new, mut indices) = (Vec::new(), Vec::new(), Vec::new());
     for (k, &(s, e)) in new_tables.iter().enumerate() {
@@ -284,7 +297,7 @@ pub(crate) fn plan(base: &[u8], new: &[u8]) -> Option<Plan> {
         next = k + 1;
     }
     side.extend_from_slice(&rows_new);
-    Some((all_rows(base), side, taken))
+    Some((rows_within(base).ok()?, side, taken))
 }
 
 /// The rows' delta of a [`CALL_SITES`] delta (after the filter number) and the inner delta.
@@ -315,7 +328,7 @@ pub(crate) fn fill(out: &mut [u8], base: &[u8], rows: &[u8], lim: crate::Lim<'_>
     let (base_tables, base_held) = tables(base, if lim.made() { found_held.lim(0) } else { crate::Lim::none(0) })?;
     let rows_mem = rows_memory(&base_tables);
     let hold = if lim.made() { base_held.lim(0) } else { found_held.lim(0) }.hold(rows_mem)?;
-    let base_rows = all_rows_of(base, &base_tables);
+    let base_rows = all_rows_of(base, &base_tables)?;
     drop(base_tables);
     let keep = hold.keeper();
     let stream = crate::decode_one(&base_rows, rows, keep.lim(total))?;
@@ -379,6 +392,25 @@ pub(crate) fn fill(out: &mut [u8], base: &[u8], rows: &[u8], lim: crate::Lim<'_>
 #[allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
 pub(crate) mod tests {
     use super::*;
+
+    /// The rows' room saturates: on 32-bit targets 1 GiB of tables wrapped to nothing and
+    /// passed the memory limit, with overflow checks it panicked (council round 14, Neon M1).
+    #[test]
+    fn rows_memory_saturates() {
+        assert_eq!(rows_memory(&[(4, 10), (20, 22)]), 32);
+        assert_eq!(rows_memory(&[(0, usize::MAX / 4 + 1)]), usize::MAX);
+        assert_eq!(rows_memory(&[(0, usize::MAX / 2), (usize::MAX / 2, usize::MAX - 1)]), usize::MAX);
+    }
+
+    /// Rows whose room passes what a `Vec` holds are too large (32-bit targets: 512 MiB of
+    /// tables asked for 2 GiB, "capacity overflow"; the encoder leaves the layer out). Address
+    /// space only.
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn rows_past_what_a_vec_holds_are_too_large() {
+        let data = alloc::vec![0u8; (1 << 29) + 16];
+        assert_eq!(all_rows_of(&data, &[(16, (1 << 29) + 16)]).map(|r| r.len()), Err(Error::TooLarge));
+    }
 
     fn uleb_bytes(mut v: u32, out: &mut Vec<u8>) {
         loop {

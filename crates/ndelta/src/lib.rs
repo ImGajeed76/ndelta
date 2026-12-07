@@ -1211,6 +1211,18 @@ pub(crate) fn room<T>(len: usize) -> Result<Vec<T>, Error> {
     Ok(v)
 }
 
+/// Room for `count` elements of `T`, reserved exactly, or too large where they are more than a
+/// `Vec` holds: a count a delta or a base declares, before anything else bounds it (on 32-bit
+/// targets 16-byte entries counted by a 128 MiB delta asked for 2 GiB and panicked with
+/// "capacity overflow"; council round 14). Memory the system cannot give aborts, as anywhere.
+#[inline]
+pub(crate) fn held<T>(count: usize) -> Result<Vec<T>, Error> {
+    if count > isize::MAX.unsigned_abs() / size_of::<T>().max(1) {
+        return Err(Error::TooLarge);
+    }
+    Ok(Vec::with_capacity(count))
+}
+
 /// `n` times `k` in 64 bits: a length times a share or a margin, as the encoder's decisions
 /// weigh them. In a 32-bit `usize` such products passed 32 bits from 43 MB on (a delta or a
 /// window's code times 100) and wrapped, which took the wrong branch (council round 13 sweep).

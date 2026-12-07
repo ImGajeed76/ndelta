@@ -428,7 +428,12 @@ impl<'a> Dict<'a> {
         }
         let limited = room != usize::MAX;
         let capacity = base.len() / 32 + 64;
-        let most = if limited { base.len() / (MIN_WORD + 1) + 1 } else { base.len() / 8 };
+        // Without a limit room for a word every 8 bytes, grown by doubling (to 4 times that at
+        // most), unless that passes what a `Vec` holds: then room for all, made once (32-bit
+        // targets, 512 MiB of text and more: doubling panicked with "capacity overflow", council
+        // round 14, Neon M2).
+        let all = base.len() / (MIN_WORD + 1) + 1;
+        let most = if limited || base.len() / 8 > isize::MAX.unsigned_abs() / 32 { all } else { base.len() / 8 };
         // Keys and slots, 12 bytes a slot, and the occurrences.
         let mut taken = (capacity * 2).next_power_of_two().max(64).saturating_mul(12).saturating_add(most.saturating_mul(8));
         if taken > room {
@@ -437,7 +442,7 @@ impl<'a> Dict<'a> {
         let mut table = Table::with_capacity(capacity);
         // Where each word of the base is and its entry, for rewriting the base without looking
         // its words up again. Code bytes are never word bytes: only the others count as used.
-        let mut occurrences: Vec<(u32, u32)> = Vec::with_capacity(most);
+        let mut occurrences: Vec<(u32, u32)> = crate::held(most)?;
         let mut used = [false; 256];
         let mut over = false;
         scan(
@@ -456,9 +461,12 @@ impl<'a> Dict<'a> {
                         let index = table.entries.len();
                         // The tables grow by doubling, each moved while both are held: checked
                         // against the room before.
+                        // Each within what a `Vec` holds (32-bit targets: past 2^26 words
+                        // the entries' doubling, and the keys' past 2^27 slots, panicked; council
+                        // round 14, Neon M2).
                         if index == table.entries.capacity() {
                             let more = index.max(4);
-                            if taken.saturating_add(16 * (index + more)) > room {
+                            if taken.saturating_add(16usize.saturating_mul(index + more)) > room || index + more > isize::MAX.unsigned_abs() / size_of::<Entry>() {
                                 over = true;
                                 return;
                             }
@@ -470,7 +478,7 @@ impl<'a> Dict<'a> {
                         table.entries.push(Entry { start: at as u32, len: (end - at) as u32, count: 1, code: [0; 2], code_len: 0 });
                         if table.entries.len() * 2 > table.keys.len() {
                             let size = table.keys.len();
-                            if taken.saturating_add(24 * size) > room {
+                            if taken.saturating_add(24usize.saturating_mul(size)) > room || size > isize::MAX.unsigned_abs() / 16 {
                                 over = true;
                                 return;
                             }
@@ -912,6 +920,20 @@ pub fn research_features(base: &[u8], new: &[u8]) -> Vec<f64> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// A text of 512 MiB and more is read into its dictionary within what a `Vec` holds
+    /// (32-bit targets: the occurrences of 2^27 words, doubled, asked for 2 GiB and panicked
+    /// with "capacity overflow"; council round 14, Neon M2). About 1.8 GB: run alone
+    /// (`--ignored`).
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    #[ignore = "1.8 GB: run alone"]
+    fn texts_past_512_mib_have_their_dictionary() {
+        let words = (1 << 27) + 1;
+        let base = b"aaa ".repeat(words);
+        let (dict, rewritten) = Dict::within(&base, usize::MAX).expect("held").expect("a dictionary");
+        assert_eq!((dict.two, rewritten.len()), (0, 2 * words));
+    }
 
     /// Bytes of words: 1 letters and `_`, 2 digits (a run with a digit is no word: numbers,
     /// versions and hashes change in place, and a code would turn a changed digit into a changed

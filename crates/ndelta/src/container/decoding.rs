@@ -54,7 +54,10 @@ pub(crate) fn split_remaps(delta: &[u8]) -> Result<(Vec<RemapTable<'_>>, &[u8]),
     if count == 0 {
         return Err(Error::Corrupt);
     }
-    let mut pairs = Vec::new();
+    // Room for the maps the bytes left can hold, 3 at least a map, made once (32-bit targets:
+    // a 192 MiB delta's maps, 16 bytes each, doubled past what a `Vec` holds and panicked;
+    // council round 14, Neon L4).
+    let mut pairs = crate::held(count.min(delta.len().saturating_sub(pos) / 3))?;
     let mut next = 0usize;
     for _ in 0..count {
         let k = next
@@ -122,7 +125,10 @@ fn read_manifest(delta: &[u8], pos: &mut usize, scan: Scan) -> Result<Vec<Entry>
     if count == 0 {
         return Err(Error::Corrupt);
     }
-    let mut manifest = Vec::new();
+    // Room for the entries the bytes left can hold, 4 at least an entry, made once (32-bit
+    // targets: a 256 MiB delta's entries, 16 bytes each, doubled past what a `Vec` holds and
+    // panicked; council round 14, Neon L4).
+    let mut manifest = crate::held(count.min(delta.len().saturating_sub(*pos) / 4))?;
     for _ in 0..count {
         let gap = read_usize(delta, pos)?;
         let kind = {
@@ -190,7 +196,7 @@ fn decode_body(
     let mut base_streams = streams_within(base, scan, if limited { 1 } else { threads }, None, skips, budget)?;
     // Where the base's streams are, for those the corrections guess from.
     let places: Vec<(usize, usize, bool, usize)> = base_streams.iter().map(|s| (s.start, s.len, s.kind.png(), s.plain.len())).collect();
-    let (mut base_plain, ranges) = expanded(base, &mut base_streams);
+    let (mut base_plain, ranges) = expanded(base, &mut base_streams).ok_or(Error::TooLarge)?;
     drop(base_streams);
     if budget != usize::MAX {
         // Kept: the expanded base, the places and ranges (48 bytes a stream), and the places

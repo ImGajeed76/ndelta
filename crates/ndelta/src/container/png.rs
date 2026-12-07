@@ -62,8 +62,11 @@ pub(super) struct Idat {
 }
 
 impl Idat {
+    /// `None` where the chunks are more than a `Vec` holds: an IDAT chunk
+    /// is 8 bytes of data at least, 20 bytes in the list on 32-bit targets, and 512 MiB of them
+    /// asked for 2.5 GiB ("capacity overflow"; council round 14, Neon L5).
     #[inline(never)]
-    pub(super) fn new(data: &[u8]) -> Self {
+    pub(super) fn new(data: &[u8]) -> Option<Self> {
         let mut chunks = Vec::new();
         let mut from = 4;
         // The text `IDAT` does not overlap itself: each found is one past the last.
@@ -73,6 +76,10 @@ impl Idat {
             if let Some(len) = u32_be(data, at - 4)
                 && let Some(end) = (at + 8).checked_add(len).filter(|&end| end <= data.len())
             {
+                // A push doubles: within what a `Vec` holds (per chunk found).
+                if chunks.len() == chunks.capacity() && chunks.len() > isize::MAX.unsigned_abs() / (2 * size_of::<Chunk>()) {
+                    return None;
+                }
                 chunks.push(Chunk { at, len, total: len, end, next: NO_CHUNK });
             }
         }
@@ -91,7 +98,7 @@ impl Idat {
             chunks[k].end = next.end;
             chunks[k].next = if next.len > 0 { j } else { next.next };
         }
-        Self { chunks }
+        Some(Self { chunks })
     }
 
     /// The chunk whose type is at `i`.
@@ -303,4 +310,31 @@ pub(super) fn read_idat_sizes(data: &[u8], pos: &mut usize, max_count: usize) ->
     }
     let sizes = (0..count).map(|_| read_usize(data, pos)).collect::<Result<_, _>>()?;
     Ok(IdatSizes::Listed(sizes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `n` IDAT chunks of no data, each 8 bytes and a CRC (the shortest a chunk can repeat).
+    fn empty_chunks(n: usize) -> Vec<u8> {
+        let mut data = b"\0\0\0\0IDAT".repeat(n);
+        data.extend_from_slice(&[0; 4]);
+        data
+    }
+
+    #[test]
+    fn chunks_of_8_bytes_are_listed() {
+        assert_eq!(Idat::new(&empty_chunks(1000)).map(|idat| idat.chunks.len()), Some(1000));
+    }
+
+    /// Chunks past what a `Vec` holds are refused (32-bit targets: 2^26 + 1 chunks in 512 MiB,
+    /// 20 bytes each, doubled to 2.5 GiB and panicked with "capacity overflow"; council round 14,
+    /// Neon L5). About 1.8 GB: run alone (`--ignored`).
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    #[ignore = "1.8 GB: run alone"]
+    fn chunks_past_what_a_vec_holds_are_refused() {
+        assert!(Idat::new(&empty_chunks((1 << 26) + 1)).is_none());
+    }
 }

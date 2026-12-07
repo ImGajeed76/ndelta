@@ -316,10 +316,12 @@ impl Drop for SaIndex {
 impl SaIndex {
     /// Builds the index over the base and the new data but the stretches `left` (as
     /// [`unchanged`] finds them, in order), or returns `None` if the input is larger than
-    /// `max_input` (at most [`crate::limits::SUFFIX_ARRAY_MAX`], the builder's own bound).
+    /// `max_input` (at most [`crate::limits::SUFFIX_ARRAY_MAX`], the builder's own bound, and
+    /// what a `Vec` of 4 bytes a byte holds: on 32-bit targets 512 MiB panicked with "capacity
+    /// overflow", council round 14, Sol L2).
     #[allow(clippy::cast_possible_truncation)]
     pub(crate) fn build(base: &[u8], new: &[u8], left: &[(usize, usize, usize)], max_input: usize) -> Option<Self> {
-        if base.len() + new.len() > max_input.min(crate::limits::SUFFIX_ARRAY_MAX) {
+        if base.len() + new.len() > max_input.min(crate::limits::SUFFIX_ARRAY_MAX).min(isize::MAX.unsigned_abs() / 4) {
             return None;
         }
         let mut held = Vec::with_capacity(left.len() + 1);
@@ -600,6 +602,15 @@ fn r_side(r: usize, after: bool, n: usize) -> impl Iterator<Item = usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An input whose arrays (4 bytes a byte) pass what a `Vec` holds is left without the index
+    /// (32-bit targets: 512 MiB, within the configurable 1023 MiB; it panicked with "capacity
+    /// overflow"). Address space only.
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn inputs_whose_arrays_a_vec_cannot_hold_have_no_index() {
+        assert!(SaIndex::build(&alloc::vec![0; 1 << 29], &[], &[], usize::MAX).is_none());
+    }
 
     #[test]
     fn anchors_as_scanned_one_by_one() {

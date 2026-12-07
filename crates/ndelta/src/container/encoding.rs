@@ -185,6 +185,8 @@ fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, b
     #[cfg(ndelta_knobs)]
     let residual: usize = changed.iter().map(|&k| found[k].len).sum();
     let analysed = parallel_map(&changed, threads, |&k| analyse(&found[k], (base, &base_streams), new, (options, budget), threads));
+    // The body within what a `Vec` holds, else not this layer (32-bit targets: Opus r14 S1).
+    let Some(_) = changed.iter().zip(&analysed).filter_map(|(&k, a)| Some(found[k].plain.len() + a.as_ref()?.1.len())).try_fold(new.len(), usize::checked_add).filter(|&n| n <= BODY_MOST) else { return Err(Failed::Png(false)) };
     let mut body = Vec::with_capacity(new.len());
     let mut corrections = Vec::new();
     let mut manifest = Vec::new();
@@ -201,9 +203,9 @@ fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, b
         let s = &mut found[k];
         s.kind = kind;
         new_names.push(s.name.clone());
-        body.extend_from_slice(&new[raw_from..s.start]);
+        append(&mut body, &new[raw_from..s.start], BODY_MOST);
         let at = body.len();
-        append_plain(&mut body, core::mem::take(&mut s.plain), usize::MAX);
+        append_plain(&mut body, core::mem::take(&mut s.plain), BODY_MOST);
         plain_ranges.push(at..body.len());
         manifest.push((s.start - raw_from, s.kind, body.len() - at, these.len()));
         #[cfg(ndelta_knobs)]
@@ -215,14 +217,14 @@ fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, b
     if manifest.is_empty() {
         return Err(Failed::Png(false));
     }
-    body.extend_from_slice(&new[raw_from..]);
-    body.extend_from_slice(&corrections);
+    append(&mut body, &new[raw_from..], BODY_MOST);
+    append(&mut body, &corrections, BODY_MOST);
     // The decoder's bound: corrections pay against a stream's delta, not its length.
     if body.len() > limits(scan).1.saturating_add(new.len()) { return Err(Failed::Png(false)); }
     let base_names: Vec<Option<core::ops::Range<usize>>> =
         base_streams.iter().map(|s| s.name.clone()).collect();
     let layer = layer_work(base_streams.iter().map(|s| s.len).sum(), new.len(), &works) + layer_kernel_work(&base_streams, &plain_ranges);
-    let (mut base_plain, ranges) = expanded(base, &mut base_streams);
+    let Some((mut base_plain, ranges)) = expanded(base, &mut base_streams) else { return Err(Failed::Png(false)) };
     drop(base_streams);
     let pairs = {
         let base_plains: Vec<&[u8]> = ranges.iter().map(|r| &base_plain[r.clone()]).collect();

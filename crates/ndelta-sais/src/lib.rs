@@ -24,10 +24,13 @@ const EMPTY: u32 = u32::MAX;
 ///
 /// # Panics
 ///
-/// If `text` has 2^30 bytes or more.
+/// If `text` has 2^30 bytes or more, or its array (4 bytes a byte) more than a `Vec` holds:
+/// 2^29 bytes or more on 32-bit targets.
 #[must_use]
 pub fn suffix_array(text: &[u8]) -> Vec<u32> {
-    assert!(text.len() < 1 << 30, "text too long");
+    // In the array's bytes: on 32-bit targets a text of 2^29 bytes passed the bound in bytes of
+    // text and panicked with "capacity overflow" (council round 14, Sol L2).
+    assert!(text.len() < 1 << 30 && text.len() <= isize::MAX.unsigned_abs() / 4, "text too long");
     let mut sa = vec![EMPTY; text.len()];
     sais(text, 256, &mut sa);
     sa
@@ -361,6 +364,15 @@ mod tests {
         fn below(&mut self, n: usize) -> usize {
             usize::try_from(self.next() % n as u64).unwrap_or(0)
         }
+    }
+
+    /// A text whose array passes what a `Vec` holds is refused as too long (32-bit targets: 2^29
+    /// bytes, 2 GiB of array; it panicked with "capacity overflow"). Address space only.
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    #[should_panic(expected = "text too long")]
+    fn texts_whose_array_a_vec_cannot_hold_are_too_long() {
+        let _ = suffix_array(&vec![0; 1 << 29]);
     }
 
     #[test]

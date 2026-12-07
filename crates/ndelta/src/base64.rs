@@ -567,7 +567,10 @@ fn header(delta: &[u8], lim: crate::Lim<'_>) -> Result<Header, Error> {
     if count == 0 {
         return Err(Error::Corrupt);
     }
-    let mut runs = Vec::with_capacity(count.min(delta.len()));
+    // Room for the runs the bytes left can hold, 4 at least a run: on 32-bit targets a count
+    // up to the delta's length, 16 bytes a run, asked a 128 MiB delta for 2 GiB and panicked
+    // (council round 14, Neon L4); within the `64` bytes a delta byte of `DecodeOptions::max_memory`.
+    let mut runs = crate::held(count.min(delta.len() / 4))?;
     // The first run may start the data; a later one right at the end of the one before only
     // after padding (a character ends an unpadded run).
     let mut after_padding = true;

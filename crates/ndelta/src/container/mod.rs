@@ -189,6 +189,18 @@ mod tests {
     use crate::prelude::*;
     use miniz_oxide::deflate::compress_to_vec;
 
+    /// Signatures past what the streams found ahead can hold in a `Vec` are not tried ahead: the
+    /// scan finds them in turn (32-bit targets: 40 M zstd signatures, 160 MB, asked for their
+    /// slots, 56 bytes each, and panicked with "capacity overflow"; council round 14, Neon L5).
+    /// About 0.4 GB.
+    #[cfg(all(target_pointer_width = "32", feature = "zstd"))]
+    #[test]
+    fn signatures_past_what_a_vec_holds_are_found_in_turn() {
+        let data = super::ZSTD_MAGIC.repeat(40 << 20);
+        let scan = super::Scan { zstd: true, ..super::Scan::default() };
+        assert_eq!(super::streams_within(&data, scan, 2, None, &[], usize::MAX).map(|s| s.len()), Ok(0));
+    }
+
     /// The new data written over the body keeps no more memory than its room (A9 audit E-1:
     /// the body's capacity, every stream's plain text, stayed with a history's versions).
     #[test]

@@ -398,7 +398,10 @@ pub(crate) fn decode_segmented(base: &[u8], delta: &[u8], lim: crate::Lim<'_>) -
     }
     // The segments' table and places.
     let _held = lim.take(count.saturating_mul(size_of::<(usize, usize)>() + size_of::<(&mut [u8], &[u8])>()))?;
-    let mut table = Vec::with_capacity(count);
+    // Room for the segments the bytes left can hold, 2 at least a segment, and too large where
+    // that or their places are more than a `Vec` holds (32-bit targets: a 256 MiB delta's
+    // table and places asked for 2 GiB and panicked; council round 14, Neon L4).
+    let mut table = crate::held(count.min((delta.len() - pos) / 2))?;
     let (mut total, mut bodies, mut empty) = (0usize, 0usize, false);
     for _ in 0..count {
         let len = usize::try_from(read(delta, &mut pos)?).map_err(|_| Error::Corrupt)?;
@@ -412,7 +415,7 @@ pub(crate) fn decode_segmented(base: &[u8], delta: &[u8], lim: crate::Lim<'_>) -
         return Err(Error::Corrupt);
     }
     let mut out = crate::zeroed(new_len)?;
-    let mut parts = Vec::with_capacity(count);
+    let mut parts = crate::held(count)?;
     let mut rest: &mut [u8] = &mut out;
     for &(len, body) in &table {
         let (part, tail) = core::mem::take(&mut rest).split_at_mut(len);
