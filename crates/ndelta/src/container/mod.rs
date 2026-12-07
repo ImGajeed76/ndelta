@@ -193,6 +193,18 @@ mod tests {
     /// scan finds them in turn (32-bit targets: 40 M zstd signatures, 160 MB, asked for their
     /// slots, 56 bytes each, and panicked with "capacity overflow"; council round 14, Neon L5).
     /// About 0.4 GB.
+    /// A skip list whose marks pass what a `Vec` holds is not made: nothing is skipped (32-bit
+    /// targets: 2^27 + 1 gzip headers inside a skipped stream doubled to 2 GiB and panicked;
+    /// council round 14 sweep). About 1.6 GB: run alone (`--ignored`).
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    #[ignore = "1.6 GB: run alone"]
+    fn skip_lists_past_what_a_vec_holds_are_not_made() {
+        let base = [0x1f, 0x8b, 8, 0].repeat((1 << 27) + 8);
+        let stream = super::Stream { start: 0, len: base.len(), plain: Vec::new(), kind: super::Kind::Deflate, name: None, pdf: false, scanned: 0..base.len() };
+        assert!(super::skip_list(&base, super::Scan::default(), &[stream], &[true]).is_none());
+    }
+
     #[cfg(all(target_pointer_width = "32", feature = "zstd"))]
     #[test]
     fn signatures_past_what_a_vec_holds_are_found_in_turn() {

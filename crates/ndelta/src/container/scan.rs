@@ -514,10 +514,12 @@ impl Nuls {
 /// `skip` marks: each skipped stream's candidates are skipped and each other stream's first one
 /// is kept; the rest (the scan tries them and finds none, or they are inside a stream it takes)
 /// take whichever mark codes shorter, and the shorter form is written (form 0 on a tie).
-/// Empty where nothing is skipped.
-pub(super) fn skip_list(base: &[u8], scan: Scan, streams: &[Stream], skip: &[bool]) -> Vec<u8> {
+/// Empty where nothing is skipped; `None` where the marks are more than a `Vec` holds (8 bytes
+/// a candidate: on 32-bit targets 2^27 in skipped streams doubled to 2 GiB and panicked;
+/// council round 14 sweep).
+pub(super) fn skip_list(base: &[u8], scan: Scan, streams: &[Stream], skip: &[bool]) -> Option<Vec<u8>> {
     if !skip.contains(&true) {
-        return Vec::new();
+        return Some(Vec::new());
     }
     // The candidates whose mark matters, by index, with it (true: skipped).
     let mut marks: Vec<(usize, bool)> = Vec::new();
@@ -530,6 +532,9 @@ pub(super) fn skip_list(base: &[u8], scan: Scan, streams: &[Stream], skip: &[boo
             break;
         };
         if if skip[k] { c >= s.scanned.start } else { c == s.scanned.start } {
+            if marks.len() == marks.capacity() && marks.len() > isize::MAX.unsigned_abs() / (2 * size_of::<(usize, bool)>()) {
+                return None;
+            }
             marks.push((j, skip[k]));
         }
     }
@@ -559,7 +564,7 @@ pub(super) fn skip_list(base: &[u8], scan: Scan, streams: &[Stream], skip: &[boo
         write_varint(&mut runs, (j - from) as u64);
         from = j;
     }
-    if runs.len() < list.len() { runs } else { list }
+    Some(if runs.len() < list.len() { runs } else { list })
 }
 
 /// The skip list of a container header (scan flag 256) as the ranges of `base` its scan passes

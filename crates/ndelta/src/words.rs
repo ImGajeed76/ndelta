@@ -434,6 +434,11 @@ impl<'a> Dict<'a> {
         // round 14, Neon M2).
         let all = base.len() / (MIN_WORD + 1) + 1;
         let most = if limited || base.len() / 8 > isize::MAX.unsigned_abs() / 32 { all } else { base.len() / 8 };
+        // Past 256 MiB of text (32-bit targets) its tables, charged in all, are kept within what a
+        // `Vec` holds: past 2^26 words the entries' doubling and past 2^27 slots the keys' panicked
+        // (council round 14, Neon M2). Below, the most words a text holds keep each table in it
+        // and the charges in 32 bits.
+        let room = if base.len() > isize::MAX.unsigned_abs() / 8 { room.min(isize::MAX.unsigned_abs()) } else { room };
         // Keys and slots, 12 bytes a slot, and the occurrences.
         let mut taken = (capacity * 2).next_power_of_two().max(64).saturating_mul(12).saturating_add(most.saturating_mul(8));
         if taken > room {
@@ -461,12 +466,9 @@ impl<'a> Dict<'a> {
                         let index = table.entries.len();
                         // The tables grow by doubling, each moved while both are held: checked
                         // against the room before.
-                        // Each within what a `Vec` holds (32-bit targets: past 2^26 words
-                        // the entries' doubling, and the keys' past 2^27 slots, panicked; council
-                        // round 14, Neon M2).
                         if index == table.entries.capacity() {
                             let more = index.max(4);
-                            if taken.saturating_add(16usize.saturating_mul(index + more)) > room || index + more > isize::MAX.unsigned_abs() / size_of::<Entry>() {
+                            if taken.saturating_add(16 * (index + more)) > room {
                                 over = true;
                                 return;
                             }
@@ -478,7 +480,7 @@ impl<'a> Dict<'a> {
                         table.entries.push(Entry { start: at as u32, len: (end - at) as u32, count: 1, code: [0; 2], code_len: 0 });
                         if table.entries.len() * 2 > table.keys.len() {
                             let size = table.keys.len();
-                            if taken.saturating_add(24usize.saturating_mul(size)) > room || size > isize::MAX.unsigned_abs() / 16 {
+                            if taken.saturating_add(24 * size) > room {
                                 over = true;
                                 return;
                             }
@@ -921,18 +923,17 @@ pub fn research_features(base: &[u8], new: &[u8]) -> Vec<f64> {
 mod tests {
     use super::*;
 
-    /// A text of 512 MiB and more is read into its dictionary within what a `Vec` holds
-    /// (32-bit targets: the occurrences of 2^27 words, doubled, asked for 2 GiB and panicked
-    /// with "capacity overflow"; council round 14, Neon M2). About 1.8 GB: run alone
+    /// A text of 512 MiB has its dictionary refused as too large on 32-bit targets: its tables
+    /// and rewritten text pass what a `Vec` holds in all (its occurrences of 2^27 words, doubled,
+    /// asked for 2 GiB and panicked with "capacity overflow"; council round 14, Neon M2). The
+    /// encoder skips the layer then, as past a memory limit. Address space and 0.5 GB: run alone
     /// (`--ignored`).
     #[cfg(target_pointer_width = "32")]
     #[test]
-    #[ignore = "1.8 GB: run alone"]
-    fn texts_past_512_mib_have_their_dictionary() {
-        let words = (1 << 27) + 1;
-        let base = b"aaa ".repeat(words);
-        let (dict, rewritten) = Dict::within(&base, usize::MAX).expect("held").expect("a dictionary");
-        assert_eq!((dict.two, rewritten.len()), (0, 2 * words));
+    #[ignore = "1.6 GB: run alone"]
+    fn texts_past_what_their_tables_can_hold_are_too_large() {
+        let base = b"aaa ".repeat((1 << 27) + 1);
+        assert!(matches!(Dict::within(&base, usize::MAX), Err(Error::TooLarge)));
     }
 
     /// Bytes of words: 1 letters and `_`, 2 digits (a run with a digit is no word: numbers,

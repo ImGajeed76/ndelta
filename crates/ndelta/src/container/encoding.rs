@@ -335,7 +335,8 @@ pub(super) fn skipped((base, base_streams): (&[u8], &mut Vec<Stream>), (new, fou
         .enumerate()
         .map(|(k, b)| !partners.contains(&k) && by_len.get(&b.len).is_some_and(|same| same.contains(&&base[b.start..b.start + b.len])))
         .collect();
-    let list = skip_list(base, scan, base_streams, &skip);
+    // Nothing skipped where the list cannot be made (the decoder's scan then finds them all).
+    let Some(list) = skip_list(base, scan, base_streams, &skip) else { return (Vec::new(), 0) };
     let work = base_streams
         .iter()
         .zip(&skip)
