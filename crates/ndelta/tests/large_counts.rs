@@ -190,6 +190,18 @@ mod past_a_vec {
         assert_eq!(decoded(&delta, None).0, Err(ndelta::Error::Truncated));
     }
 
+    /// 77 M manifest entries of 4 bytes (1.2 GiB held) before an empty inner delta: their pieces,
+    /// 28 bytes each (2.1 GiB), cannot be held: too large.
+    #[cfg(feature = "containers")]
+    #[test]
+    fn container_pieces() {
+        let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count = 77 << 20;
+        let mut delta = repeated(&head(&[0x40], &[8, 0, count as u64]), &[0, 3, 0, 0], count);
+        delta.extend_from_slice(&[0x50, 0]);
+        assert_eq!(decoded(&delta, None).0, Err(ndelta::Error::TooLarge));
+    }
+
     /// 2^26 + 1 class maps of 3 bytes (16 bytes each, doubled: 2 GiB): held, then the delta
     /// ends.
     #[cfg(feature = "containers")]

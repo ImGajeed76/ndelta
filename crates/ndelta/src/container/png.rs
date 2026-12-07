@@ -308,7 +308,16 @@ pub(super) fn read_idat_sizes(data: &[u8], pos: &mut usize, max_count: usize) ->
     if count > data.len().saturating_sub(*pos) {
         return Err(Error::Truncated);
     }
-    let sizes = (0..count).map(|_| read_usize(data, pos)).collect::<Result<_, _>>()?;
+    // Grown as the collect grew them (the same capacities), within what a `Vec` holds (32-bit
+    // targets: 2^28 sizes in 256 MiB doubled to 2 GiB and panicked; council round 14 sweep).
+    let mut sizes = Vec::new();
+    for _ in 0..count {
+        let size = read_usize(data, pos)?;
+        if sizes.len() == sizes.capacity() && sizes.len() > isize::MAX.unsigned_abs() / (2 * size_of::<usize>()) {
+            return Err(Error::TooLarge);
+        }
+        sizes.push(size);
+    }
     Ok(IdatSizes::Listed(sizes))
 }
 
@@ -321,6 +330,32 @@ mod tests {
         let mut data = b"\0\0\0\0IDAT".repeat(n);
         data.extend_from_slice(&[0; 4]);
         data
+    }
+
+    /// Listed sizes past what a `Vec` holds are too large (32-bit targets: 2^28 + 1 one-byte
+    /// sizes doubled to 2 GiB and panicked with "capacity overflow"; council round 14 sweep).
+    /// About 1.1 GB: run alone (`--ignored`).
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    #[ignore = "1.1 GB: run alone"]
+    fn listed_sizes_past_what_a_vec_holds_are_too_large() {
+        let count = (1usize << 28) + 1;
+        let mut data = alloc::vec![0u8; count + 8];
+        data[..5].copy_from_slice(&[0x82, 0x80, 0x80, 0x80, 0x02]);
+        assert!(matches!(read_idat_sizes(&data, &mut 0, usize::MAX), Err(Error::TooLarge)));
+    }
+
+    /// Listed sizes are read back in order, in the capacities a collect gave them.
+    #[test]
+    fn listed_sizes_are_read() {
+        let mut data = Vec::new();
+        write_varint(&mut data, 5 << 1);
+        for v in [3u64, 0, 200, 70_000, 1] {
+            write_varint(&mut data, v);
+        }
+        let mut pos = 0;
+        let Ok(IdatSizes::Listed(sizes)) = read_idat_sizes(&data, &mut pos, 100) else { panic!("listed") };
+        assert_eq!((sizes, pos), (alloc::vec![3, 0, 200, 70_000, 1], data.len()));
     }
 
     #[test]

@@ -252,8 +252,10 @@ fn decode_unchecked(parts: &[&[u8]], delta: &[u8], lim: crate::Lim<'_>, out: &mu
         }
         return Ok(());
     }
-    // Aliased versions may add up past the address space (32-bit targets): too large.
-    let len = parts.iter().try_fold(0usize, |a, p| a.checked_add(p.len())).ok_or(Error::TooLarge)?;
+    // Aliased versions may add up past the address space or what a `Vec` holds (32-bit
+    // targets: two of 1.1 GiB grew the join past it and panicked; council round 14 sweep): too
+    // large.
+    let len = parts.iter().try_fold(0usize, |a, p| a.checked_add(p.len())).filter(|&n| n <= isize::MAX.unsigned_abs()).ok_or(Error::TooLarge)?;
     // The versions joined.
     let hold = lim.hold(len)?;
     let mut joined = if hold.limited() { crate::room(len)? } else { spare.version(len) };
@@ -1479,6 +1481,20 @@ fn layered(backs: &[usize], inner: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
 mod tests {
+    /// Versions joined past what a `Vec` holds are too large (32-bit targets: two of 1.1 GiB
+    /// grew the join to 2.2 GiB and panicked with "capacity overflow"; council round 14 sweep).
+    /// 2.2 GiB of address space: run alone (`--ignored`).
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    #[ignore = "2.2 GiB of address space: run alone"]
+    fn versions_joined_past_what_a_vec_holds_are_too_large() {
+        let (older, newer) = (alloc::vec![0u8; 1100 << 20], alloc::vec![0u8; 1100 << 20]);
+        let delta = [HISTORY_BYTE, 2, 0, 0, 0x50, 0];
+        let (mut out, mut spare) = (Output::plain(Vec::new()), Spare::default());
+        let r = decode_unchecked(&[&newer, &older], &delta, crate::Lim::none(usize::MAX), &mut out, &mut spare);
+        assert_eq!(r, Err(Error::TooLarge));
+    }
+
     use super::*;
 
     fn text(seed: u64, lines: usize) -> Vec<u8> {

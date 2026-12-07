@@ -759,7 +759,7 @@ fn record_steps(data: &mut [u8], at: usize, layout: &PeLayout, (records, pieces)
 /// Whether `data` is an x86-64 PE image with enough unwind records with handlers for
 /// [`pe_unwind`].
 fn has_pe_unwind(data: &[u8]) -> bool {
-    let Some(layout) = pe_layout(data) else { return false };
+    let Some(layout) = pe_layout(data).filter(|l| pdata_holds(l.pdata.1 - l.pdata.0)) else { return false };
     let mut handlers = 0;
     let mut last = None;
     for e in (layout.pdata.0..layout.pdata.1).step_by(12) {
@@ -1650,6 +1650,7 @@ fn macho_in(data: &mut [u8], at: usize, m: MachoUnwind, forward: bool) {
 /// Whether `data` is a Mach-O image with enough functions in `__unwind_info` for its filter.
 fn has_macho_unwind(data: &[u8]) -> bool {
     macho_unwind_tables(data)
+        .filter(|m| info_holds(m.info.1 - m.info.0))
         .and_then(|m| Some(info_functions(data.get(m.info.0..m.info.1)?, m.base).len() > UNWIND_MIN_ENTRIES))
         .unwrap_or(false)
 }
@@ -1946,6 +1947,14 @@ impl Undo {
             if e > decoded {
                 break;
             }
+            // Too large where its tables are more than a `Vec` holds ([`info_holds`]).
+            if match table {
+                Table::Macho(m) => !info_holds(m.info.1 - m.info.0),
+                Table::PeUnwind => self.pe.as_ref().is_some_and(|l| !pdata_holds(l.pdata.1 - l.pdata.0)),
+                _ => false,
+            } {
+                return Err(Error::TooLarge);
+            }
             let scratch = if lim.limited() {
                 match table {
                     Table::Unwind(u) => unwind_scratch(u),
@@ -2030,6 +2039,20 @@ const fn unwind_scratch(u: Unwind) -> usize {
     u.entries.saturating_mul(16).saturating_add((u.frames.1 - u.frames.0).saturating_mul(6))
 }
 
+/// Whether [`macho_in`]'s functions and index for `__unwind_info` of `len` bytes fit in what a
+/// `Vec` holds: a function a 4-byte entry, its index of 24 bytes doubled as it grows (12 bytes a
+/// byte). On 32-bit targets past 170 MiB the index panicked with "capacity overflow" (council
+/// round 14 sweep).
+const fn info_holds(len: usize) -> bool {
+    len <= isize::MAX.unsigned_abs() / 12
+}
+
+/// Whether [`pe_unwind_in`]'s records for `.pdata` of `len` bytes fit in what a `Vec` holds:
+/// 16 bytes a 12-byte entry (on 32-bit targets past 1.5 GiB, as [`info_holds`]).
+const fn pdata_holds(len: usize) -> bool {
+    len / 12 <= isize::MAX.unsigned_abs() / 16
+}
+
 /// The scratch [`macho_in`] takes on `m` (`info`: its `__unwind_info`, if at hand). With
 /// `__eh_frame`, the functions and their index by FDE: at most 36 bytes a byte of
 /// `__unwind_info` (a function a 4-byte entry), and 6 a byte of the frames. Without, only
@@ -2056,8 +2079,18 @@ impl Choice {
         apply(self.filter, self.go[side], self.filter & ADDENDS << side != 0, data, forward);
     }
 
-    /// [`Choice::apply`] reserving the filter's scratch memory from `lim` when a limit is set.
+    /// [`Choice::apply`] reserving the filter's scratch memory from `lim` when a limit is set;
+    /// too large where its tables are more than a `Vec` holds ([`info_holds`], [`pdata_holds`]).
     pub(crate) fn apply_limited(self, data: &mut [u8], side: usize, forward: bool, lim: crate::Lim<'_>) -> Result<(), Error> {
+        let holds = data.len() <= isize::MAX.unsigned_abs() / 12
+            || match table_filter(self.filter) {
+                MACHO_TABLES => macho_unwind_tables(data).is_none_or(|m| info_holds(m.info.1 - m.info.0)),
+                PE_UNWIND => pdata_range(data).is_none_or(|(s, e)| pdata_holds(e - s)),
+                _ => true,
+            };
+        if !holds {
+            return Err(Error::TooLarge);
+        }
         let _held = lim.take(self.scratch(data, lim))?;
         self.apply(data, side, forward);
         Ok(())
@@ -2292,6 +2325,67 @@ mod tests {
             let len = self.below(max);
             (0..len).map(|_| self.below(256) as u8).collect()
         }
+    }
+
+    /// Unwind tables past what a `Vec` holds: their filter is too large to undo and not chosen
+    /// (32-bit targets: a Mach-O's index of functions past 170 MiB of `__unwind_info`, a PE's
+    /// records past 1.5 GiB of `.pdata`; council round 14 sweep).
+    #[test]
+    fn unwind_tables_hold_within_a_vec() {
+        assert!(info_holds(1 << 20) && pdata_holds(12 << 20));
+        assert_eq!(info_holds(171 << 20), usize::BITS > 32);
+        assert_eq!(pdata_holds(1537 << 20), usize::BITS > 32);
+        assert!(info_holds(isize::MAX.unsigned_abs() / 12) && pdata_holds(isize::MAX.unsigned_abs() / 16 * 12 + 11));
+    }
+
+    /// A Mach-O whose `__unwind_info` holds 72 M functions (1,100 compressed pages of 65,535
+    /// entries, 288 MB): undoing its filter is too large and the encoder does not choose it
+    /// (32-bit targets: its index by FDE doubled to 3 GiB and panicked with "capacity
+    /// overflow"; council round 14 sweep). Address space for the image only: run alone
+    /// (`--ignored`).
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    #[ignore = "288 MB of address space, more before the fix: run alone"]
+    fn unwind_info_past_what_a_vec_holds_is_too_large() {
+        let (pages, per) = (1100usize, 65_535usize);
+        let index = 32;
+        let first = index + 12 * (pages + 1);
+        let page = 12 + 4 * per;
+        let info_len = first + pages * page;
+        let (info_at, commands) = (4096usize, 72 + 2 * 80u32);
+        let mut d = alloc::vec![0u8; info_at + info_len + 64];
+        let put32 = |d: &mut [u8], at: usize, v: u32| d[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        d[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+        put32(&mut d, 4, 0x0100_0007);
+        put32(&mut d, 16, 1);
+        put32(&mut d, 20, commands);
+        put32(&mut d, 32, 0x19);
+        put32(&mut d, 36, commands);
+        d[40..46].copy_from_slice(b"__TEXT");
+        d[56..64].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
+        put32(&mut d, 96, 2);
+        for (k, (name, at, len)) in [(&b"__unwind_info"[..], info_at, info_len), (b"__eh_frame", info_at + info_len, 64)].into_iter().enumerate() {
+            let s = 104 + 80 * k;
+            d[s..s + name.len()].copy_from_slice(name);
+            d[s + 16..s + 22].copy_from_slice(b"__TEXT");
+            d[s + 32..s + 40].copy_from_slice(&(0x1_0000_0000u64 + at as u64).to_le_bytes());
+            d[s + 40..s + 48].copy_from_slice(&(len as u64).to_le_bytes());
+            put32(&mut d, s + 48, at as u32);
+        }
+        // Version 1, one common encoding (an FDE's: every entry's), the index, the pages.
+        for (k, v) in [1u32, 28, 1, 0, 0, index as u32, (pages + 1) as u32].into_iter().enumerate() {
+            put32(&mut d, info_at + 4 * k, v);
+        }
+        put32(&mut d, info_at + 28, dwarf_mode(false));
+        for p in 0..pages {
+            let at = first + p * page;
+            put32(&mut d, info_at + index + 12 * p + 4, at as u32);
+            put32(&mut d, info_at + at, 3);
+            d[info_at + at + 4..info_at + at + 8].copy_from_slice(&[12, 0, 0xff, 0xff]);
+        }
+        let filter = Choice { filter: MACHO_TABLES, go: [0; 2] };
+        assert_eq!(filter.apply_limited(&mut d, 1, true, crate::Lim::none(usize::MAX)), Err(Error::TooLarge));
+        assert!(!has_macho_unwind(&d));
     }
 
     fn put(data: &mut [u8], at: usize, bytes: &[u8]) {

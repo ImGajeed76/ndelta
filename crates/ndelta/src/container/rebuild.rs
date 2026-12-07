@@ -483,7 +483,9 @@ fn zlib_following(plain: &[u8], these: &[u8], (base_plain, tokens): (alloc::borr
     if count > these.len() {
         return None;
     }
-    let mut exceptions = Vec::with_capacity(count);
+    // Within what a `Vec` holds (32-bit targets: 512 MiB of corrections declared 2^29
+    // exceptions, 2 GiB, and panicked; council round 14 sweep).
+    let mut exceptions = crate::held(count).ok()?;
     let mut at = 0u32;
     for _ in 0..count {
         let gap = u32::try_from(read_varint_at(these, &mut pos).ok()?).ok()?;
@@ -561,4 +563,19 @@ pub(super) fn parallel_map<T: Sync, R: Send>(
     f: impl Fn(&T) -> R + Sync,
 ) -> Vec<R> {
     crate::parallel(items.len(), threads, |i| f(&items[i]))
+}
+
+#[cfg(all(test, target_pointer_width = "32"))]
+mod tests {
+    use super::*;
+
+    /// Exceptions past what a `Vec` holds are refused (32-bit targets: 2^29 declared in 512 MiB
+    /// of corrections asked for 2 GiB and panicked; council round 14 sweep). Address space only.
+    #[test]
+    fn exceptions_past_what_a_vec_holds_are_refused() {
+        let mut these = alloc::vec![0u8; (512 << 20) + 16];
+        these[..2].copy_from_slice(&ndelta_deflate::zlib::Settings::default().to_bytes());
+        these[2..7].copy_from_slice(&[0x80, 0x80, 0x80, 0x80, 0x02]);
+        assert!(zlib_following(&[], &these, (alloc::borrow::Cow::Borrowed(&[]), Vec::new()), (usize::MAX, 1)).is_none());
+    }
 }

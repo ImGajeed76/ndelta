@@ -181,6 +181,11 @@ fn decode_body(
     lim: crate::Lim<'_>,
     remaps: &[RemapTable<'_>],
 ) -> Result<Vec<u8>, Error> {
+    // Its pieces (28 bytes a manifest entry of 4 delta bytes) within what a `Vec` holds (32-bit
+    // targets: 77 M entries asked for 2.1 GiB and panicked; council round 14 sweep).
+    if manifest.len() > isize::MAX.unsigned_abs() / size_of::<Piece>() {
+        return Err(Error::TooLarge);
+    }
     // One scan at a time, then the inner output: a caller's base's streams are in `E`; a made base
     // is scanned holding all the chain may take, the rest given back (with a limit, one thread).
     let limited = lim.limited();
@@ -306,7 +311,17 @@ fn decode_body(
     if total != Some(new_len) {
         return Err(Error::Corrupt);
     }
-    Ok(assemble(body, &pieces, &streams, at..split, new_len))
+    assembled(body, &pieces, &streams, at..split, new_len)
+}
+
+/// [`assemble`], too large where the output is more than a `Vec` holds (32-bit targets: raw
+/// parts and rebuilt streams past 2 GiB in all panicked with "capacity overflow"; council
+/// round 14 sweep).
+fn assembled(body: Vec<u8>, pieces: &[Piece], streams: &[Vec<u8>], tail: core::ops::Range<usize>, new_len: usize) -> Result<Vec<u8>, Error> {
+    if new_len > isize::MAX.unsigned_abs() {
+        return Err(Error::TooLarge);
+    }
+    Ok(assemble(body, pieces, streams, tail, new_len))
 }
 
 /// libzstd releases a zstd piece may name ([`ZSTD_VERSIONS`]).
@@ -550,4 +565,21 @@ pub(super) fn assemble(mut body: Vec<u8>, pieces: &[Piece], streams: &[Vec<u8>],
     }
     out.extend_from_slice(&body[tail]);
     out
+}
+
+#[cfg(all(test, target_pointer_width = "32"))]
+mod tests {
+    use super::*;
+
+    /// An output past what a `Vec` holds is too large (32-bit targets: 1.45 GiB of raw parts and
+    /// a stream of 600 MiB longer than its plain text panicked with "capacity overflow";
+    /// council round 14 sweep). 2.1 GiB of address space: run alone (`--ignored`).
+    #[test]
+    #[ignore = "2.1 GiB of address space: run alone"]
+    fn outputs_past_what_a_vec_holds_are_too_large() {
+        let (raw, stream) = (1485usize << 20, 600usize << 20);
+        let pieces = [(0..raw, Kind::Deflate, raw..raw, raw..raw)];
+        let out = assembled(alloc::vec![0; raw], &pieces, &[alloc::vec![0; stream]], raw..raw, raw + stream);
+        assert_eq!(out.map(|o| o.len()), Err(Error::TooLarge));
+    }
 }

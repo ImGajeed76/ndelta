@@ -134,7 +134,9 @@ impl<'a> Keys<'a> {
         let scan_budget = data.len().saturating_mul(4);
         let mut scanned = 0usize;
         let mut str_cache: BTreeMap<u32, u32> = BTreeMap::new();
-        let mut strings: Vec<&'a [u8]> = Vec::with_capacity(t.counts[STRING]);
+        // Within what a `Vec` holds (32-bit targets: a 1 GiB string table, 8 bytes an entry of
+        // 4, panicked; council round 14 sweep): else no maps.
+        let mut strings: Vec<&'a [u8]> = crate::held(t.counts[STRING]).ok()?;
         for i in 0..t.counts[STRING] {
             let off_u32 = u32_at(data, t.entry(STRING, i))?;
             let s = if let Some(&prev) = str_cache.get(&off_u32) {
@@ -605,6 +607,10 @@ fn read_maps_with(data: &[u8], t: &Tables) -> Result<Maps, Error> {
     let next = |pos: &mut usize| next_varint(data, pos);
     let mut maps: [Vec<Option<u32>>; SPACES] = Default::default();
     for (space, map) in maps.iter_mut().enumerate() {
+        // Too large past what a `Vec` holds (as `Keys::read`).
+        if t.counts[space] > isize::MAX.unsigned_abs() / size_of::<Option<u32>>() {
+            return Err(Error::TooLarge);
+        }
         map.reserve_exact(t.counts[space]);
         let runs = next(&mut pos)?;
         for _ in 0..runs {
@@ -1132,6 +1138,22 @@ fn payload_units(data: &[u8], p: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    /// A DEX base whose 1 GiB string table gives maps and keys past what a `Vec` holds (8 bytes
+    /// an entry of 4) is refused: too large to decode, no maps to encode (32-bit targets: they
+    /// panicked with "capacity overflow"; council round 14 sweep). 1 GiB of address space: run
+    /// alone (`--ignored`).
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    #[ignore = "1 GiB of address space: run alone"]
+    fn string_tables_past_what_a_vec_holds_are_refused() {
+        let mut d = alloc::vec![0u8; 0x70 + (1 << 30)];
+        d[..8].copy_from_slice(b"dex\n035\0");
+        d[0x38..0x40].copy_from_slice(&[0, 0, 0, 0x10, 0x70, 0, 0, 0]);
+        let t = Tables::read(&d).expect("tables");
+        assert!(Keys::read(&d, &t).is_none());
+        assert!(matches!(read_maps_with(&[0, 0, 0, 0, 0], &t), Err(Error::TooLarge)));
+    }
+
     use super::*;
 
     /// The references of annotations, encoded arrays, annotation directories and method

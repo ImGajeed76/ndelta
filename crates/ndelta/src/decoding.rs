@@ -452,9 +452,30 @@ fn decode_splice(base: &[u8], delta: &[u8], lim: Lim<'_>, mut out: Vec<u8>) -> R
         return Err(Error::Corrupt);
     }
     out.clear();
+    // Too large past what a `Vec` holds (32-bit targets: a base and inserted bytes past 2 GiB
+    // panicked with "capacity overflow"; council round 14 sweep).
+    if new_len > isize::MAX.unsigned_abs() {
+        return Err(Error::TooLarge);
+    }
     out.reserve_exact(new_len);
     out.extend_from_slice(&base[..prefix]);
     out.extend_from_slice(inserted);
     out.extend_from_slice(&base[prefix + removed..]);
     Ok(out)
+}
+
+#[cfg(all(test, target_pointer_width = "32"))]
+mod tests {
+    use super::*;
+
+    /// A splice whose output passes what a `Vec` holds is too large (32-bit targets: a base of
+    /// 1.45 GiB and 600 MiB inserted panicked with "capacity overflow"; council round 14
+    /// sweep). 2.1 GiB of address space: run alone (`--ignored`).
+    #[test]
+    #[ignore = "2.1 GiB of address space: run alone"]
+    fn splices_past_what_a_vec_holds_are_too_large() {
+        let delta = splice(&[], &alloc::vec![0; 600 << 20], 0, 0);
+        let base = alloc::vec![0; 1485 << 20];
+        assert_eq!(decode_splice(&base, &delta, Lim::none(usize::MAX), Vec::new()).map(|d| d.len()), Err(Error::TooLarge));
+    }
 }
