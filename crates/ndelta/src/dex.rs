@@ -315,9 +315,26 @@ struct Anchors<'a> {
     /// Count of `[base_off, new_off, kind]` pairs for `class_data_item` (0) and ann dirs (1),
     /// walked once in [`finish`] with their exact multiplicity.
     seen: BTreeMap<[u32; 3], u32>,
+    /// The steps the walks may still take (a list entry, a field or method walked or paired):
+    /// one for each byte of the two files, and none once spent, when there are no maps. Real
+    /// files took at most 0.039 a byte (106 pairs of 9 apps' DEX files); lists of lists shared
+    /// by many entries were walked once per entry, and a 50 KB pair asked for 8 * 10^9 pairs
+    /// (cubic; C20 sweep N5).
+    left: Option<u64>,
 }
 
-impl Anchors<'_> {
+impl<'a> Anchors<'a> {
+    /// None found yet in `base` and `new`, with a step for each of their bytes.
+    fn new(base: &'a [u8], new: &'a [u8]) -> Self {
+        Self { base, new, found: Vec::new(), keyed: Vec::new(), seen: BTreeMap::new(), left: Some(base.len() as u64 + new.len() as u64) }
+    }
+
+    /// Takes `n` of the walks' steps: false once they are spent.
+    fn spend(&mut self, n: u64) -> bool {
+        self.left = self.left.and_then(|left| left.checked_sub(n));
+        self.left.is_some()
+    }
+
     /// Notes the offsets at `b` in the base and `n` in the new file, if both are items.
     fn at(&mut self, b: usize, n: usize, weight: u32) {
         self.pair(u32_at(self.base, b), u32_at(self.new, n), weight);
@@ -346,6 +363,9 @@ impl Anchors<'_> {
             let (Some(x), Some(y)) = (u32_at(self.base, b + 4 + 4 * k), u32_at(self.new, n + 4 + 4 * k)) else {
                 return;
             };
+            if !self.spend(1) {
+                return;
+            }
             self.pair(Some(x), Some(y), weight);
             if depth > 0 {
                 self.lists(Some(x), Some(y), depth - 1, weight);
@@ -398,6 +418,10 @@ impl Anchors<'_> {
                 continue;
             };
             if kind == 0 {
+                // The new class data walked, and the base's methods paired.
+                if !self.spend(class_steps(new, no).saturating_add(class_steps(base, bo))) {
+                    break;
+                }
                 keyed.clear();
                 class_methods(new, no, |m, code, _, _| keyed.push((u64::from(m), code)));
                 keyed.sort_unstable();
@@ -421,9 +445,19 @@ impl Anchors<'_> {
             } else {
                 self.lists(u32_at(base, bo), u32_at(new, no), 0, weight);
                 keyed.clear();
-                entries(new, no, &mut |key, at| keyed.extend(u32_at(new, at).map(|off| (key, off))));
+                let mut walked = 0;
+                entries(new, no, &mut |key, at| {
+                    walked += 1;
+                    keyed.extend(u32_at(new, at).map(|off| (key, off)));
+                });
+                if !self.spend(walked) {
+                    break;
+                }
                 keyed.sort_unstable();
                 entries(base, bo, &mut |key, at| {
+                    if !self.spend(1) {
+                        return;
+                    }
                     let space = if key >> 32 == 0 { FIELD } else { METHOD };
                     #[allow(clippy::cast_possible_truncation)]
                     let Some(to) = maps.get(space, key as u32).and_then(|i| find(&keyed, key >> 32 << 32 | u64::from(i))) else {
@@ -527,13 +561,7 @@ pub(crate) fn maps(base: &[u8], new: &[u8]) -> Option<Maps> {
         .map(|&[c, pr, n]| methods.get(&[t(c)?, p(pr)?, s(n)?]).copied())
         .collect();
     let mut maps = Maps([smap, tmap, pmap, fmap, mmap], Offsets::default());
-    let mut anchors = Anchors {
-        base,
-        new,
-        found: Vec::new(),
-        keyed: Vec::new(),
-        seen: BTreeMap::new(),
-    };
+    let mut anchors = Anchors::new(base, new);
     for i in 0..tb.counts[STRING] {
         if let Some(n) = maps.get(STRING, i as u32) {
             anchors.at(tb.entry(STRING, i), tn.entry(STRING, n as usize), 1);
@@ -553,7 +581,19 @@ pub(crate) fn maps(base: &[u8], new: &[u8]) -> Option<Maps> {
     }
     anchors.finish(&maps);
     maps.1 = Offsets::from_anchors(anchors.found);
-    Some(maps)
+    anchors.left.map(|_| maps)
+}
+
+/// The fields and methods the `class_data_item` at `at` in `data` declares, the most steps a
+/// walk of it takes; all of them where its counts are not minimal varints (or past `data`).
+#[inline(never)]
+fn class_steps(data: &[u8], mut at: usize) -> u64 {
+    let mut steps = 0u64;
+    for _ in 0..4 {
+        let Ok(n) = next_varint(data, &mut at) else { return u64::MAX };
+        steps = steps.saturating_add(n);
+    }
+    steps
 }
 
 /// Appends the maps: per table a varint count of runs, then per run a varint length and a
@@ -890,11 +930,8 @@ fn walks_within(base: &[u8], t: &Tables, tn: &Tables) -> bool {
     }
     let mut steps = 0u64;
     for i in 0..t.classes {
-        let Some(mut at) = u32_at(base, t.classes_off + 32 * i + 24).filter(|&d| d != 0).map(|d| d as usize) else { continue };
-        for _ in 0..4 {
-            let Ok(n) = next_varint(base, &mut at) else { return false };
-            steps += n;
-        }
+        let Some(at) = u32_at(base, t.classes_off + 32 * i + 24).filter(|&d| d != 0).map(|d| d as usize) else { continue };
+        steps = steps.saturating_add(class_steps(base, at));
     }
     steps <= base.len().min(isize::MAX.unsigned_abs() / 24) as u64
 }
@@ -1466,5 +1503,104 @@ mod tests {
         let d = overlapping_class_data(1);
         let t = Tables::read(&d).expect("tables");
         assert!(walks_within(&d, &t, &t));
+    }
+
+    /// A DEX as the decode fuzz target's base: `n` strings, types, fields and methods ("nameNN",
+    /// class and name `i`), one proto (no parameters) and `classes` class definitions of type 0,
+    /// with no class data or annotations; where the class definitions start.
+    fn small_dex(n: usize, classes: usize) -> (Vec<u8>, usize) {
+        let (str_off, type_off) = (0x70, 0x70 + 4 * n);
+        let (proto_off, field_off) = (type_off + 4 * n, type_off + 4 * n + 12);
+        let (method_off, class_off) = (field_off + 8 * n, field_off + 16 * n);
+        let mut d = vec![0u8; class_off + 32 * classes];
+        d[..8].copy_from_slice(b"dex\n035\0");
+        let tables = [(n, str_off), (n, type_off), (1, proto_off), (n, field_off), (n, method_off), (classes, class_off)];
+        for (k, (count, off)) in tables.into_iter().enumerate() {
+            put(&mut d, 0x38 + 8 * k, count);
+            put(&mut d, 0x3c + 8 * k, off);
+        }
+        for i in 0..n {
+            let at = d.len();
+            put(&mut d, str_off + 4 * i, at);
+            d.extend_from_slice(format!("\x06name{i:02}\0").as_bytes());
+            put(&mut d, type_off + 4 * i, i);
+            let index = u16::try_from(i).expect("an index").to_le_bytes();
+            d[field_off + 8 * i..field_off + 8 * i + 2].copy_from_slice(&index);
+            put(&mut d, field_off + 8 * i + 4, i);
+            d[method_off + 8 * i..method_off + 8 * i + 2].copy_from_slice(&index);
+            put(&mut d, method_off + 8 * i + 4, i);
+        }
+        d.resize(d.len().next_multiple_of(4), 0);
+        (d, class_off)
+    }
+
+    fn put(d: &mut [u8], at: usize, v: usize) {
+        d[at..at + 4].copy_from_slice(&u32::try_from(v).expect("a u32").to_le_bytes());
+    }
+
+    /// An annotation directory whose `k` parameter annotations all name one list of `k` sets,
+    /// each the same set of `k` entries: walked once per entry, it took k^3 steps (k = 2,000 in
+    /// 50 KB: 8 * 10^9 pairs, 96 GiB on 64-bit targets; C20 sweep N5, C21 Neon B3). Past a step
+    /// a byte of the two files there are no maps; a few such lists have them.
+    #[test]
+    fn annotation_lists_walked_past_a_step_a_byte_have_no_maps() {
+        for (k, mapped) in [(3, true), (160, false)] {
+            let (mut d, class_off) = small_dex(40, 1);
+            let set = d.len();
+            d.extend_from_slice(&u32::try_from(k).expect("a count").to_le_bytes());
+            for _ in 0..k {
+                d.extend_from_slice(&u32::try_from(set).expect("an offset").to_le_bytes());
+            }
+            let list = d.len();
+            d.extend_from_within(set..list);
+            let dir = d.len();
+            d.extend_from_slice(&[0; 12]);
+            d.extend_from_slice(&u32::try_from(k).expect("a count").to_le_bytes());
+            for i in 0..k {
+                d.extend_from_slice(&u32::try_from(i % 40).expect("an index").to_le_bytes());
+                d.extend_from_slice(&u32::try_from(list).expect("an offset").to_le_bytes());
+            }
+            put(&mut d, class_off + 20, dir);
+            let mut new = d.clone();
+            new.extend_from_slice(&[0; 4]);
+            assert_eq!(maps(&d, &new).is_some(), mapped, "{k}");
+        }
+    }
+
+    /// 1,000 base classes of one type, each with its own (empty) class data, against a new class
+    /// with 20,000 methods: the new class data was walked for each, quadratic in the files (C20
+    /// sweep N5). Past a step a byte of the two files there are no maps; one base class has them.
+    #[test]
+    fn class_data_walked_past_a_step_a_byte_have_no_maps() {
+        for (classes, mapped) in [(1, true), (1000, false)] {
+            let (mut base, class_off) = small_dex(40, classes);
+            let empty = base.len();
+            base.extend_from_slice(&[0; 1004]);
+            for c in 0..classes {
+                put(&mut base, class_off + 32 * c + 24, empty + c);
+            }
+            let (mut new, class_off) = small_dex(40, 1);
+            let data = new.len();
+            put(&mut new, class_off + 24, data);
+            new.extend_from_slice(&[0, 0, 0xa0, 0x9c, 0x01, 0]);
+            for _ in 0..20_000 {
+                new.extend_from_slice(&[1, 1, 0]);
+            }
+            assert_eq!(maps(&base, &new).is_some(), mapped, "{classes}");
+        }
+    }
+
+    /// Class data counts near 2^64 are past the remap's bound: their sum does not wrap (four of
+    /// 2^62 summed to 0 without overflow checks, and panicked with them; C21, Sol A).
+    #[test]
+    fn class_data_counts_near_2_64_are_past_the_remaps_bound() {
+        let (mut d, class_off) = small_dex(40, 1);
+        let data = d.len();
+        put(&mut d, class_off + 24, data);
+        for _ in 0..4 {
+            write_varint(&mut d, 1 << 62);
+        }
+        let t = Tables::read(&d).expect("tables");
+        assert!(!walks_within(&d, &t, &t));
     }
 }

@@ -501,19 +501,34 @@ fn components_len(c: &[u8]) -> Option<usize> {
     (p <= c.len()).then_some(p)
 }
 
+/// [`streams_within`] of any length.
+#[cfg(test)]
+fn streams(d: &[u8], s: &Sfnt, min_run: usize, glyphs: usize, threads: usize) -> Option<(Streams, Vec<usize>)> {
+    streams_within(d, s, min_run, glyphs, threads, usize::MAX)
+}
+
 /// The glyphs of `d` as streams, with simple glyphs written again with runs from `min_run`:
 /// in pieces of `STREAM_PIECE` glyphs on all threads, joined stream by stream (each glyph's
-/// part depends on it alone; a 15.7 MB CJK font's base took 14% of its level 4 decoding).
-fn streams(d: &[u8], s: &Sfnt, min_run: usize, glyphs: usize, threads: usize) -> Option<(Streams, Vec<usize>)> {
+/// part depends on it alone; a 15.7 MB CJK font's base took 14% of its level 4 decoding). None
+/// past `most` bytes of triplets (a byte a point at least), found as they are written, pieces
+/// started past it stopping at once: a degenerate font's points made its streams 600 times its
+/// size (C18 open item 2). The other streams take at most a few bytes a byte of the glyphs.
+fn streams_within(d: &[u8], s: &Sfnt, min_run: usize, glyphs: usize, threads: usize, most: usize) -> Option<(Streams, Vec<usize>)> {
     let piece = crate::tune::get("GLYPHPIECE", STREAM_PIECE);
     let pieces = glyphs.div_ceil(piece);
     if pieces < 2 || threads < 2 {
         let mut st = Streams::default();
-        return streams_of(d, s, min_run, 0..glyphs, &mut st).map(|lengths| (st, lengths));
+        return streams_of(d, s, min_run, 0..glyphs, &mut st, most).map(|lengths| (st, lengths));
     }
+    let written = core::sync::atomic::AtomicUsize::new(0);
     let parts = crate::parallel(pieces, threads, |k| {
+        if written.load(core::sync::atomic::Ordering::Relaxed) > most {
+            return None;
+        }
         let mut st = Streams::default();
-        streams_of(d, s, min_run, k * piece..((k + 1) * piece).min(glyphs), &mut st).map(|lengths| (st, lengths))
+        let lengths = streams_of(d, s, min_run, k * piece..((k + 1) * piece).min(glyphs), &mut st, most)?;
+        written.fetch_add(st.triplets.len(), core::sync::atomic::Ordering::Relaxed);
+        Some((st, lengths))
     });
     let mut parts = parts.into_iter();
     let (mut st, mut lengths) = parts.next()??;
@@ -532,8 +547,9 @@ fn streams(d: &[u8], s: &Sfnt, min_run: usize, glyphs: usize, threads: usize) ->
 /// 6.3 ms; a 26 MB CJK font 99 and 103 ms; 64 no faster).
 const STREAM_PIECE: usize = 128;
 
-/// [`streams`] of the glyphs `range`, appended to `st`; their lengths.
-fn streams_of(d: &[u8], s: &Sfnt, min_run: usize, range: core::ops::Range<usize>, st: &mut Streams) -> Option<Vec<usize>> {
+/// [`streams_within`] of the glyphs `range`, appended to `st`; their lengths. None once its
+/// triplets pass `most` bytes.
+fn streams_of(d: &[u8], s: &Sfnt, min_run: usize, range: core::ops::Range<usize>, st: &mut Streams, most: usize) -> Option<Vec<usize>> {
     let entry = if s.long_loca { 4 } else { 2 };
     let offset = |k: usize| -> Option<usize> {
         let at = s.loca.0 + entry * k;
@@ -620,6 +636,9 @@ fn streams_of(d: &[u8], s: &Sfnt, min_run: usize, range: core::ops::Range<usize>
             st.pad_lengths.push(u8::try_from(pad).ok()?);
             st.pads.extend_from_slice(&g[end..]);
         }
+        if st.triplets.len() > most {
+            return None;
+        }
     }
     Some(lengths)
 }
@@ -633,11 +652,12 @@ pub(crate) fn may_be_font(d: &[u8]) -> bool {
 
 #[cfg(test)]
 pub(crate) fn transform(d: &[u8]) -> Option<Vec<u8>> {
-    transform_threads(d, crate::decode_cores())
+    transform_threads(d, crate::decode_cores(), usize::MAX)
 }
 
-fn transform_threads(d: &[u8], threads: usize) -> Option<Vec<u8>> {
-    let out = transform_with(d, None, threads)?;
+/// [`transform`] on `threads` threads, none where its triplets pass `most` bytes.
+fn transform_threads(d: &[u8], threads: usize, most: usize) -> Option<Vec<u8>> {
+    let out = transform_with(d, None, threads, most)?;
     (rebuild(&out, d.len(), None, threads).ok()? == d).then_some(out)
 }
 
@@ -645,12 +665,12 @@ fn transform_threads(d: &[u8], threads: usize) -> Option<Vec<u8>> {
 /// encoder checked: the same bytes either way).
 #[cfg(test)]
 fn transform_unchecked(d: &[u8]) -> Option<Vec<u8>> {
-    transform_with(d, None, crate::decode_cores())
+    transform_with(d, None, crate::decode_cores(), usize::MAX)
 }
 
 /// [`transform`] without the check, with the repeat threshold `min_run` if known (else found
-/// by probing the first glyphs).
-fn transform_with(d: &[u8], min_run: Option<usize>, threads: usize) -> Option<Vec<u8>> {
+/// by probing the first glyphs); none where the triplets pass `most` bytes.
+fn transform_with(d: &[u8], min_run: Option<usize>, threads: usize, most: usize) -> Option<Vec<u8>> {
     if d.len() < MIN_FONT {
         return None;
     }
@@ -662,11 +682,11 @@ fn transform_with(d: &[u8], min_run: Option<usize>, threads: usize) -> Option<Ve
         Some(m) => m,
         None => [3usize, 2]
             .into_iter()
-            .filter_map(|m| streams(d, &s, m, probe, threads).map(|(st, _)| (st.raw.len(), m)))
+            .filter_map(|m| streams_within(d, &s, m, probe, threads, most).map(|(st, _)| (st.raw.len(), m)))
             .min()?
             .1,
     };
-    let (mut st, lengths) = streams(d, &s, min_run, s.glyphs, threads)?;
+    let (mut st, lengths) = streams_within(d, &s, min_run, s.glyphs, threads, most)?;
     // `loca` from the lengths, where that gives it back.
     let mut loca = Vec::with_capacity(s.loca.1);
     let mut at = 0usize;
@@ -724,15 +744,17 @@ fn form_room(d: &[u8], s: &Sfnt, st: &Streams) -> Vec<u8> {
 /// What the streams of the simple glyphs of `d` take beyond their bytes, as their headers give
 /// their contours and points (cheap: no outline is read): a byte a contour (a count of up to 3
 /// bytes for an end point of 2), and 3 a point (its flag, and a triplet up to 2 bytes longer
-/// than its coordinates).
+/// than its coordinates). Summed as `u64`, all the address space past it (32-bit targets: glyphs
+/// sharing their bytes wrapped the sum; C21 sweep).
 fn point_bytes(d: &[u8], s: &Sfnt) -> usize {
-    (0..s.glyphs)
+    let bytes: u64 = (0..s.glyphs)
         .filter_map(|k| {
             let g = glyph_of(d, s, k)?;
             let n = usize::try_from(i16_at(g, 0)?).ok().filter(|&n| n > 0)?;
-            Some(n + 3 * (u16_at(g, 8 + 2 * n)? + 1))
+            Some((n + 3 * (u16_at(g, 8 + 2 * n)? + 1)) as u64)
         })
-        .sum()
+        .sum();
+    usize::try_from(bytes).unwrap_or(usize::MAX)
 }
 
 /// The glyphs from the streams `r`: `count` of them appended to `glyf` (at most `glyf_len`
@@ -1176,8 +1198,11 @@ fn loca_given(offsets: &[usize], stored: &[u8], long_loca: bool) -> bool {
 /// back (`inner` codes the transformed forms).
 pub(crate) fn encode(base: &[u8], new: &[u8], inner: crate::Options) -> Option<Vec<u8>> {
     let threads = inner.thread_count();
-    let t_new = transform_threads(new, threads).filter(|t| t.len() <= transformed_limit(new.len()))?;
-    let t_base = transform_threads(base, threads);
+    // Transforms past what the decoder takes are not made: their streams stop there (a degenerate
+    // font's took 600 times its bytes; C18 open item 2). Such a base is coded as it is, as a base
+    // that does not transform.
+    let t_new = transform_threads(new, threads, transformed_limit(new.len())).filter(|t| t.len() <= transformed_limit(new.len()))?;
+    let t_base = transform_threads(base, threads, transformed_limit(base.len()));
     let mut out = vec![FONT_BYTE];
     write_varint(&mut out, new.len() as u64);
     // The base's repeat threshold, so that the decoder need not probe for it.
@@ -1239,7 +1264,7 @@ const RUN_CANDIDATES: usize = 64;
 fn glyph_of<'a>(d: &'a [u8], s: &Sfnt, i: usize) -> Option<&'a [u8]> {
     let at = |k: usize| if s.long_loca { u32_at(d, s.loca.0 + 4 * k) } else { u16_at(d, s.loca.0 + 2 * k).map(|x| 2 * x) };
     let (from, to) = (at(i)?, at(i + 1)?);
-    d.get(s.glyf.0 + from..s.glyf.0.checked_add(to)?)
+    d.get(s.glyf.0..)?.get(from..to)
 }
 
 /// The reduced transformed form of font `d` (FORMAT.md, font layer v2): the transformed form's
@@ -1257,7 +1282,7 @@ fn transform_subset(d: &[u8], s: &Sfnt, min_run: usize, keep: &[bool]) -> Option
         while k < s.glyphs && keep[k] {
             k += 1;
         }
-        streams_of(d, s, min_run, from..k, &mut st)?;
+        streams_of(d, s, min_run, from..k, &mut st, usize::MAX)?;
         kept += k - from;
     }
     let mut out = form_room(d, s, &st);
@@ -1519,7 +1544,7 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], lim: crate::Lim<'_>, spare: &mut
         let base = if base_run == 0 {
             base
         } else {
-            t_base = transform_with(base, Some(base_run), threads).ok_or(Error::Corrupt)?;
+            t_base = transform_with(base, Some(base_run), threads, usize::MAX).ok_or(Error::Corrupt)?;
             &t_base[..]
         };
         crate::layers::check_inner(crate::layers::Kind::Font, inner)?;
@@ -2239,6 +2264,40 @@ mod tests {
         for i in (0..t.len()).step_by(3) {
             let _ = untransform(&t[..i], f.len());
         }
+    }
+
+    /// The points of 25,000 glyphs sharing one glyph's bytes of 65,536 points (`loca` going back
+    /// and forth) count past 4 GiB as on 64-bit targets, or as all the address space (32-bit
+    /// targets: their sum wrapped, and a memory limit was charged a few bytes for them; C21
+    /// sweep).
+    #[test]
+    fn point_bytes_past_4_gib_do_not_wrap() {
+        let mut g = vec![0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0];
+        g.extend_from_slice(&[0x39, 0xff].repeat(256));
+        let glyphs = 50_000;
+        let mut d = font(&[g.clone()], true);
+        let s = sfnt(&d).unwrap();
+        // `loca` again, longer: 0, the glyph's end, 0, ..., at the end of the font.
+        let loca = d.len();
+        for k in 0..=glyphs {
+            d.extend_from_slice(&(if k % 2 == 0 { 0 } else { g.len() as u32 }).to_be_bytes());
+        }
+        let s = Sfnt { loca: (loca, 4 * (glyphs + 1)), glyphs, ..s };
+        assert_eq!(glyph_of(&d, &s, 0), Some(&g[..]));
+        let each = 1 + 3 * 65_536u64;
+        assert_eq!(point_bytes(&d, &s), usize::try_from(each * 25_000).unwrap_or(usize::MAX));
+    }
+
+    /// A `loca` offset near 4 GiB gives no glyph, as on 64-bit targets (32-bit targets: `glyf`'s
+    /// start plus it wrapped, and the glyph was read from before `glyf`, so a font delta the
+    /// 64-bit decoder refuses rebuilt other bytes; a checked build panicked; C21, Neon B1).
+    #[test]
+    fn glyph_offsets_past_the_address_space_give_no_glyph() {
+        let mut d = vec![0u8; 0x500];
+        d[0x300..0x304].copy_from_slice(&0xFFFF_FD00u32.to_be_bytes());
+        d[0x304..0x308].copy_from_slice(&0x50u32.to_be_bytes());
+        let s = Sfnt { glyf: (0x400, 0x100), loca: (0x300, 8), long_loca: true, glyphs: 1 };
+        assert_eq!(glyph_of(&d, &s, 0), None);
     }
 }
 

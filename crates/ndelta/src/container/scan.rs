@@ -502,11 +502,14 @@ impl Nuls {
         }
     }
 
-    /// Forgets the NULs before `i`: the gzip headers asked about later start at `i` or after.
+    /// Forgets the NULs before `i`, and the data before it is searched: the gzip headers asked
+    /// about later start at `i` or after (the NULs of a long run before the first candidate
+    /// were all held; C20 sweep N1).
     fn forget_before(&mut self, i: usize) {
         while self.found.front().is_some_and(|&nul| nul < i) {
             self.found.pop_front();
         }
+        self.searched = self.searched.max(i);
     }
 }
 
@@ -694,4 +697,26 @@ fn stream_at(
     };
     *over |= hit && cap < most;
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The NULs before a candidate are not held once it is reached: the search for a gzip
+    /// header's name starts there (a base of NULs before a named gzip member held 8 bytes a NUL
+    /// before any limit was checked, a capacity overflow on 32-bit targets past 2^27; C20 sweep
+    /// N1).
+    #[test]
+    fn nuls_before_the_candidate_are_not_held() {
+        let mut d = vec![0u8; 1 << 16];
+        d.extend_from_slice(b"name\0");
+        let mut nuls = Nuls::default();
+        nuls.forget_before(1 << 16);
+        assert_eq!(nuls.at_or_after(&d, 1 << 16), Some((1 << 16) + 4));
+        assert_eq!(nuls.found.len(), 1);
+        // Asked again after the candidate, and before it (not asked by the scan): the same NUL.
+        assert_eq!(nuls.at_or_after(&d, (1 << 16) + 2), Some((1 << 16) + 4));
+        assert_eq!(nuls.at_or_after(&d, (1 << 16) + 5), None);
+    }
 }

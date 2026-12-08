@@ -245,9 +245,10 @@ pub(crate) fn decode_one_mut(base: &mut [u8], delta: &[u8], lim: Lim<'_>) -> Res
             #[cfg(ndelta_knobs)]
             let base_len = base.len();
             // The filter's scratch, held while the base is filtered: it is undone (and its scratch
-            // made again) once the inner delta is decoded.
+            // made again) once the inner delta is decoded. Applied as anywhere else, where its
+            // tables hold (C20 sweep N3), the scratch held here.
             let held = lim.hold(choice.scratch(base, lim))?;
-            choice.apply(base, 0, true);
+            choice.apply_limited(base, 0, true, Lim::none(usize::MAX))?;
             let filtered = Filtered::new(base, |base| choice.apply(base, 0, false), held.lim(lim.out));
             let out = decode_one(&filtered, inner, filtered.lim(lim.out));
             drop(filtered);

@@ -189,7 +189,7 @@ fn xz_data_start(stream: &[u8]) -> Option<usize> {
 fn xz_first_block(stream: &[u8]) -> Option<u64> {
     let footer = stream.len().checked_sub(12)?;
     let backward = u32::from_le_bytes(stream.get(footer + 4..footer + 8)?.try_into().ok()?);
-    let index = footer.checked_sub((usize::try_from(backward).ok()? + 1) * 4)?;
+    let index = footer.checked_sub(usize::try_from(backward).ok()?.checked_add(1)?.checked_mul(4)?)?;
     let records = stream.get(index + 1..footer)?;
     let (count, used) = read_varint(records).ok()?;
     let (_, unpadded) = read_varint(records.get(used..)?).ok()?;
@@ -247,4 +247,21 @@ pub(super) fn xz_params(stream: &[u8], plain: &[u8], threads: usize, memory: usi
         block_size,
     };
     (xz_deflate(plain, params, threads, (memory, usize::MAX))? == stream).then_some(params)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An xz footer's Backward Size of 2^30 is past the stream (32-bit targets: the index's size,
+    /// four times it, wrapped to 4, and the index was read from the footer's last bytes; C21
+    /// sweep).
+    #[test]
+    fn index_sizes_past_4_gib_are_past_the_stream() {
+        let mut stream = vec![0u8; 64];
+        let footer = stream.len() - 12;
+        stream[footer + 4..footer + 8].copy_from_slice(&0x4000_0000u32.to_le_bytes());
+        stream[footer - 3..footer].copy_from_slice(&[2, 1, 5]);
+        assert_eq!(xz_first_block(&stream), None);
+    }
 }

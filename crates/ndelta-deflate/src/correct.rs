@@ -1207,9 +1207,12 @@ fn encode_count(e: &mut Encoder, m: &mut Model, count: usize) {
     m.count.encode(e, (count >> tz) as u32);
 }
 
+/// A count [`encode_count`] wrote; past the address space, `usize::MAX` (refused by every caller):
+/// shifted as a `usize`, a count's high bits were lost on 32-bit targets, where a count a 64-bit
+/// decoder refuses read as a small one (C21 sweep).
 fn decode_count(d: &mut Decoder<'_>, m: &mut Model) -> usize {
     let tz = m.count_zeros.decode(d);
-    (m.count.decode(d) as usize).checked_shl(tz).unwrap_or(usize::MAX)
+    u64::from(m.count.decode(d)).checked_shl(tz).and_then(|c| usize::try_from(c).ok()).unwrap_or(usize::MAX)
 }
 
 /// Codes the tokens of `stream` (inflated with its tokens) against the predictor: the
@@ -2473,6 +2476,20 @@ mod tests {
     use super::*;
     use crate::zlib::{Settings, deflate};
     use alloc::format;
+
+    /// A count of 2^32 reads as one past every stream on every target (32-bit targets: its high
+    /// bit was shifted out and it read as 0, so a delta a 64-bit decoder refuses rebuilt another
+    /// stream; C21 sweep).
+    #[test]
+    fn counts_past_the_address_space_read_as_too_many() {
+        let mut e = Encoder::new();
+        let mut m = Model::new();
+        m.count_zeros.encode(&mut e, 31);
+        m.count.encode(&mut e, 2);
+        let bytes = e.finish();
+        let mut m = Model::new();
+        assert_eq!(decode_count(&mut Decoder::new(&bytes), &mut m), usize::try_from(2u64 << 31).unwrap_or(usize::MAX));
+    }
 
     #[test]
     fn rebuilds_zlib_streams() {

@@ -617,7 +617,7 @@ impl Pieces {
             .iter()
             .rev()
             .map(|&p| ((p >> 32) as usize, (p >> 32) as usize + (p as u32 as usize)))
-            .take_while(|r| r.0 + self.1 > start)
+            .take_while(|r| r.0.saturating_add(self.1) > start)
             .filter(|r| r.0 < r.1 && start < end && r.1 > start)
             .any(|r| own.take_if(|o| *o == r).is_none())
     }
@@ -1724,7 +1724,7 @@ fn go_entries(entries: &mut [u8], count: usize, records: usize, forward: bool, m
         let [code, record_at] = entry.as_chunks_mut::<4>().0 else { break };
         step_u32(code, &mut last_entry[0], forward);
         let at = step_u32(record_at, &mut last_entry[1], forward) as usize;
-        let Some(at) = at.checked_sub(start).filter(|&at| at >= free && k < count && at + 40 <= records) else {
+        let Some(at) = at.checked_sub(start).filter(|&at| at >= free && k < count && at.checked_add(40).is_some_and(|end| end <= records)) else {
             continue;
         };
         free = at + 40;
@@ -2116,6 +2116,8 @@ impl Choice {
 
     /// [`Choice::apply`] reserving the filter's scratch memory from `lim` when a limit is set;
     /// too large where its tables are more than a `Vec` holds ([`info_holds`], [`pdata_holds`]).
+    /// Every caller of [`Choice::apply`] on data it did not filter itself comes here (the in-place
+    /// decoder did not; C20 sweep N3).
     pub(crate) fn apply_limited(self, data: &mut [u8], side: usize, forward: bool, lim: crate::Lim<'_>) -> Result<(), Error> {
         let holds = data.len() <= isize::MAX.unsigned_abs() / 12
             || match table_filter(self.filter) {
@@ -2428,6 +2430,108 @@ mod tests {
         let filter = Choice { filter: MACHO_TABLES, go: [0; 2] };
         assert_eq!(filter.apply_limited(&mut d, 1, true, crate::Lim::none(usize::MAX)), Err(Error::TooLarge));
         assert!(!has_macho_unwind(&d));
+    }
+
+    /// The in-place decoder applies the filter through [`Choice::apply_limited`] as the others do
+    /// (it did not ask whether the tables hold; C20 sweep N3): a small Mach-O image's filtered
+    /// delta decodes in place as out of place, the base given back.
+    #[cfg(any(feature = "std", feature = "containers"))]
+    #[test]
+    fn in_place_decodes_apply_the_filter_as_out_of_place() {
+        let mut rng = Rng(11);
+        let (base, choice) = macho(&mut rng, false, 70);
+        let (new, _) = macho(&mut rng, false, 80);
+        let mut delta = vec![FILTER_BYTE];
+        write(choice, &mut delta);
+        delta.extend(crate::encode_one(&choice.filtered(&base, 0), &choice.filtered(&new, 1), crate::Options::default()));
+        let mut b = base.clone();
+        assert_eq!(crate::decode_one_mut(&mut b, &delta, crate::Lim::none(usize::MAX)).as_ref(), Ok(&new));
+        assert_eq!(b, base);
+        assert_eq!(crate::decode_one(&base, &delta, crate::Lim::none(usize::MAX)), Ok(new));
+    }
+
+    /// The Mach-O of [`unwind_info_past_what_a_vec_holds_is_too_large`] as a base decoded in place
+    /// (`decode_stream_mut`, the CLI's decode): too large, the base as it was (32-bit targets: the
+    /// in-place decoder filtered it without asking whether its tables hold, and its index of
+    /// functions doubled past what a `Vec` holds and panicked; C20 sweep N3). Run alone
+    /// (`--ignored`).
+    #[cfg(all(target_pointer_width = "32", any(feature = "std", feature = "containers")))]
+    #[test]
+    #[ignore = "288 MB of address space, more before the fix: run alone"]
+    fn unwind_info_past_what_a_vec_holds_is_too_large_in_place() {
+        let (pages, per) = (1100usize, 65_535usize);
+        let index = 32;
+        let first = index + 12 * (pages + 1);
+        let page = 12 + 4 * per;
+        let info_len = first + pages * page;
+        let (info_at, commands) = (4096usize, 72 + 2 * 80u32);
+        let mut d = alloc::vec![0u8; info_at + info_len + 64];
+        let put32 = |d: &mut [u8], at: usize, v: u32| d[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        d[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+        put32(&mut d, 4, 0x0100_0007);
+        put32(&mut d, 16, 1);
+        put32(&mut d, 20, commands);
+        put32(&mut d, 32, 0x19);
+        put32(&mut d, 36, commands);
+        d[40..46].copy_from_slice(b"__TEXT");
+        d[56..64].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
+        put32(&mut d, 96, 2);
+        for (k, (name, at, len)) in [(&b"__unwind_info"[..], info_at, info_len), (b"__eh_frame", info_at + info_len, 64)].into_iter().enumerate() {
+            let s = 104 + 80 * k;
+            d[s..s + name.len()].copy_from_slice(name);
+            d[s + 16..s + 22].copy_from_slice(b"__TEXT");
+            d[s + 32..s + 40].copy_from_slice(&(0x1_0000_0000u64 + at as u64).to_le_bytes());
+            d[s + 40..s + 48].copy_from_slice(&(len as u64).to_le_bytes());
+            put32(&mut d, s + 48, at as u32);
+        }
+        for (k, v) in [1u32, 28, 1, 0, 0, index as u32, (pages + 1) as u32].into_iter().enumerate() {
+            put32(&mut d, info_at + 4 * k, v);
+        }
+        put32(&mut d, info_at + 28, dwarf_mode(false));
+        for p in 0..pages {
+            let at = first + p * page;
+            put32(&mut d, info_at + index + 12 * p + 4, at as u32);
+            put32(&mut d, info_at + at, 3);
+            d[info_at + at + 4..info_at + at + 8].copy_from_slice(&[12, 0, 0xff, 0xff]);
+        }
+        let sum = |d: &[u8]| d.iter().fold(0u32, |h, &b| h.rotate_left(5) ^ u32::from(b));
+        let before = sum(&d);
+        let mut delta = vec![FILTER_BYTE];
+        write(Choice { filter: MACHO_TABLES, go: [0; 2] }, &mut delta);
+        delta.extend(crate::encode_one(&[], &[], crate::Options::default()));
+        assert_eq!(crate::decode_one_mut(&mut d, &delta, crate::Lim::none(usize::MAX)), Err(Error::TooLarge));
+        assert_eq!(sum(&d), before);
+    }
+
+    /// A range near 4 GiB overlaps as one below it (32-bit targets: its start plus the longest
+    /// range's length wrapped, and the search stopped before it; C21 sweep).
+    #[test]
+    fn pieces_near_4_gib_overlap() {
+        let top = (u32::MAX - 0xff) as usize;
+        let pieces = Pieces::new(vec![Pieces::key((0, 0x200)), Pieces::key((top, top + 0xf0))], false);
+        assert!(pieces.overlap((top + 0x80, top + 0xff), None));
+    }
+
+    /// A Go function record offset near 4 GiB is past the records, as on 64-bit targets, both
+    /// ways (32-bit targets: the offset plus the record's 40 bytes wrapped past the check, and
+    /// slicing the record panicked on a 108-byte file or delta; C21, Neon B2).
+    #[test]
+    fn go_record_offsets_near_4_gib_are_past_the_records() {
+        // Go 1.20's header, one function, every table at 72; the function table (16 bytes: an
+        // entry and the end), then 20 bytes of records.
+        let mut d = vec![0u8; 108];
+        d[..8].copy_from_slice(&[0xf1, 0xff, 0xff, 0xff, 0, 0, 1, 8]);
+        d[8..16].copy_from_slice(&1u64.to_le_bytes());
+        for k in 3..8 {
+            d[8 + 8 * k..16 + 8 * k].copy_from_slice(&72u64.to_le_bytes());
+        }
+        d[76..80].copy_from_slice(&0xFFFF_FFEBu32.to_le_bytes());
+        assert_eq!(go_functab(&d[..], 0), Some((72, 1)));
+        for forward in [true, false] {
+            let mut e = d.clone();
+            go_funcs(&mut e, 0, forward);
+            assert_eq!(e[88..], d[88..], "forward {forward}");
+        }
     }
 
     fn put(data: &mut [u8], at: usize, bytes: &[u8]) {
