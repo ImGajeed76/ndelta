@@ -1,5 +1,6 @@
 //! Threads, locks and values built on first use. With `std` they are the standard library's;
 //! without it there is one thread, and the lock and the lazy value are built on atomics.
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use alloc::vec::Vec;
 

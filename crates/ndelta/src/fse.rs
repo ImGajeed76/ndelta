@@ -5,6 +5,7 @@
 //! the same bitstream. The encoder runs backwards over the symbols and writes bits forwards;
 //! the decoder reads the bits backwards, from a marker bit at the end, so it sees symbols
 //! in their original order. The final state costs only `LOG` bits.
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 

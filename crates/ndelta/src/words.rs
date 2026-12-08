@@ -7,6 +7,7 @@
 //!
 //! Layer: `WORDS_BYTE`, the size difference as in a core header (zigzag varint), the inner
 //! delta. A byte of the new data that is a code byte is written after the escape byte.
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 

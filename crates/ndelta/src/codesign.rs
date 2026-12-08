@@ -6,6 +6,7 @@
 //! bytes no delta can predict (Mach-O ARM64 tuning pairs at level 3: a median 8.7% of the
 //! delta). The encoder zeroes the hashes it has verified in the new data and codes that; the
 //! decoder computes them again from the data it rebuilt, which lies before them.
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 

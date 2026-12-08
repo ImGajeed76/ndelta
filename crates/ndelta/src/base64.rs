@@ -5,6 +5,7 @@
 //!
 //! A run is found the same way in the base by encoder and decoder ([`runs`]); the new data's
 //! runs are listed in the delta, each with how its text was laid out.
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 use crate::{Error, Options, read_varint, write_varint};

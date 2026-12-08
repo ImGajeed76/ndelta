@@ -3,6 +3,7 @@
 //!
 //! Block layout: a mode byte, then for rANS the frequency table, the four final states and
 //! the renormalization bytes, read forwards by the decoder.
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 

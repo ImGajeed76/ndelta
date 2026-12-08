@@ -10,7 +10,9 @@
 //! or against the version before alone where that is smaller. Merge commits of rails and
 //! rust-analyzer (240 changed files, level 3, both parents joined against parent 1 alone):
 //! median per file 0.38x, total 0.21x; 5-version text histories: total 0.98x, median 1.00x.
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
+use crate::grow::{Full, Grow};
 use crate::prelude::*;
 use crate::{encode_one, parallel, read_varint, write_varint, Error, Options};
 use alloc::borrow::Cow;
@@ -1039,8 +1041,11 @@ impl Chain {
                 return picks(&window, before, new, self.options.history_refs);
             }
             // The new version beside the version before: the missing fingerprints are those of
-            // the cuts hashed where they differ that the version before lacks.
-            let (added, removed) = changed_cuts(before, new);
+            // the cuts hashed where they differ that the version before lacks. None picked where
+            // they cannot be held (32-bit targets; C20 sweep N7).
+            let Some((added, removed)) = changed_cuts_held(before, new).ok() else {
+                return Picks { others: Vec::new(), missing: 0, supplied: 0 };
+            };
             let fresh: Vec<u64> = added.iter().filter(|&&(_, f)| !held.counted(f)).map(|&(_, f)| f).collect();
             let (missing, _, _) = Table::distinct(&fresh);
             changed = Some((added, removed));
@@ -1051,11 +1056,18 @@ impl Chain {
                 .map(|k| (k, (0..).zip(&missing).filter_map(|(j, &f)| held.holds(f, stamp(k)).then_some(j)).collect()));
             pick(&missing, candidates, self.options.history_refs)
         });
-        let (added, removed) = changed.unwrap_or_else(|| match window.last() {
-            Some(before) => changed_cuts(before, new),
-            None => (all_cuts(new), Vec::new()),
-        });
-        prints.step(&removed, &added);
+        let cuts = changed.map_or_else(
+            || match window.last() {
+                Some(before) => changed_cuts_held(before, new),
+                None => all_cuts_held(new).map(|cuts| (cuts, Vec::new())),
+            },
+            Ok,
+        );
+        match cuts {
+            Ok((added, removed)) => prints.step(&removed, &added),
+            // Cuts that cannot be held (32-bit targets): the counts are made again next time.
+            Err(_) => self.prints = None,
+        }
         self.remember(new.to_vec());
         crate::check::wrap(delta, new, self.options)
     }
@@ -1172,7 +1184,9 @@ impl Window {
         let mut prints = Self { now: 0, slots: vec![Entry::default(); 64], shift: 64 - 6, used: 0 };
         let mut last = Vec::new();
         for v in window {
-            let cuts = all_cuts(v);
+            // Versions whose cuts cannot be held (32-bit targets) and those after are not
+            // counted: picks only weigh what is.
+            let Some(cuts) = all_cuts_held(v).ok() else { break };
             prints.step(&last, &cuts);
             last = cuts;
         }
@@ -1305,8 +1319,35 @@ impl Places {
     }
 }
 
-/// The cuts of `data` at `from..to` appended to `out`, increasing.
-fn cuts_in(data: &[u8], from: usize, to: usize, out: &mut Vec<Cut>) {
+/// The cuts of `data` at `from..to` appended to `out`, increasing; [`Full`] where they cannot be
+/// held (32-bit targets: 15 byte values cut every byte, and 128 MiB of one of them doubled the
+/// cuts past what a `Vec` holds; C20 sweep N7). There the data is hashed in pieces, each with
+/// room for a cut a byte first (the cuts are the same: a cut depends on the 64 bytes up to it).
+#[allow(clippy::unnecessary_wraps)] // fallible on 32-bit targets
+fn cuts_in(data: &[u8], from: usize, to: usize, out: &mut Vec<Cut>) -> Result<(), Full> {
+    #[cfg(any(not(target_pointer_width = "64"), test))]
+    {
+        let mut at = from;
+        while at < to {
+            let end = to.min(at.saturating_add(CUT_PIECE));
+            out.room_for(end - at)?;
+            cuts_of(data, at, end, out);
+            at = end;
+        }
+    }
+    #[cfg(all(target_pointer_width = "64", not(test)))]
+    cuts_of(data, from, to, out);
+    Ok(())
+}
+
+/// Bytes [`cuts_in`] hashes at a time where its cuts may not be held.
+#[cfg(any(not(target_pointer_width = "64"), test))]
+const CUT_PIECE: usize = 1 << 20;
+
+/// [`cuts_in`], the cuts' growth plain: on 64-bit targets, and within the room made on 32-bit
+/// ones.
+#[allow(clippy::disallowed_methods)] // see above; the lanes' lists hold a piece's at most
+fn cuts_of(data: &[u8], from: usize, to: usize, out: &mut Vec<Cut>) {
     if from >= to {
         return;
     }
@@ -1325,11 +1366,18 @@ fn cuts_in(data: &[u8], from: usize, to: usize, out: &mut Vec<Cut>) {
 /// A cut and its fingerprint.
 type Cut = (usize, u64);
 
-/// All cuts of `data`, increasing.
+/// [`all_cuts_held`] where they can be held.
+#[cfg(test)]
 fn all_cuts(data: &[u8]) -> Vec<Cut> {
+    all_cuts_held(data).expect("cuts held")
+}
+
+/// All cuts of `data`, increasing; [`Full`] where they cannot be held ([`cuts_in`]).
+fn all_cuts_held(data: &[u8]) -> Result<Vec<Cut>, Full> {
+    #[allow(clippy::disallowed_methods)] // a sixteenth of the data
     let mut out = Vec::with_capacity(data.len() / 16 + 1);
-    cuts_in(data, 0, data.len(), &mut out);
-    out
+    cuts_in(data, 0, data.len(), &mut out)?;
+    Ok(out)
 }
 
 /// The cuts of `new` and of `before` outside the stretches the two share (each side's
@@ -1338,7 +1386,13 @@ fn all_cuts(data: &[u8]) -> Vec<Cut> {
 /// least [`MIN_RUN`] after match the other at a cut of the same fingerprint, or at the distance
 /// they last matched at; both sides go forward only, hashed in pieces that double while none
 /// is found.
+#[cfg(test)]
 fn changed_cuts(before: &[u8], new: &[u8]) -> (Vec<Cut>, Vec<Cut>) {
+    changed_cuts_held(before, new).expect("cuts held")
+}
+
+/// [`changed_cuts`], [`Full`] where the cuts cannot be held ([`cuts_in`]).
+fn changed_cuts_held(before: &[u8], new: &[u8]) -> Result<(Vec<Cut>, Vec<Cut>), Full> {
     let (mut added, mut removed) = (Vec::new(), Vec::new());
     let mut i = common(new, before);
     let mut j = i;
@@ -1361,8 +1415,8 @@ fn changed_cuts(before: &[u8], new: &[u8]) -> (Vec<Cut>, Vec<Cut>) {
         let found = loop {
             let (ne, oe) = ((ni + piece).min(new.len()), (nj + piece).min(before.len()));
             let (n0, o0) = (new_cuts.len(), old_cuts.len());
-            cuts_in(new, ni, ne, &mut new_cuts);
-            cuts_in(before, nj, oe, &mut old_cuts);
+            cuts_in(new, ni, ne, &mut new_cuts)?;
+            cuts_in(before, nj, oe, &mut old_cuts)?;
             for &(x, f) in &old_cuts[o0..] {
                 old_at.insert(f, x);
             }
@@ -1380,21 +1434,21 @@ fn changed_cuts(before: &[u8], new: &[u8]) -> (Vec<Cut>, Vec<Cut>) {
             piece = (piece * 2).min(1 << 16);
         };
         let Some((q, x, run)) = found else {
-            added.extend_from_slice(&new_cuts);
-            removed.extend_from_slice(&old_cuts);
-            return (added, removed);
+            added.grown_from(new_cuts.iter().copied())?;
+            removed.grown_from(old_cuts.iter().copied())?;
+            return Ok((added, removed));
         };
         // Cuts from 48 after the realigning ones on are shared: hashed up to there.
         for (data, cuts, hashed, from, out) in [(new, &mut new_cuts, ni, q + 48, &mut added), (before, &mut old_cuts, nj, x + 48, &mut removed)] {
-            cuts_in(data, hashed, from, cuts);
-            out.extend(cuts.iter().take_while(|&&(c, _)| c < from));
+            cuts_in(data, hashed, from, cuts)?;
+            out.grown_from(cuts.iter().take_while(|&&(c, _)| c < from).copied())?;
         }
         ahead = x.wrapping_sub(q).cast_signed();
         (i, j) = (q + run, x + run);
     }
-    cuts_in(new, i, new.len(), &mut added);
-    cuts_in(before, j, before.len(), &mut removed);
-    (added, removed)
+    cuts_in(new, i, new.len(), &mut added)?;
+    cuts_in(before, j, before.len(), &mut removed)?;
+    Ok((added, removed))
 }
 
 /// New data up to this size is encoded against each earlier version of the look-back alone and
@@ -1750,6 +1804,47 @@ mod tests {
             assert_eq!(hit, held(&missing, data), "version {i}");
             chain.push(next);
         }
+    }
+
+    /// Each growth of a `Chain`'s pushes failed in turn, as on a 32-bit target out of room
+    /// ([`crate::grow::faults`]): every delta still reads back (C21; C20 sweep N7: the
+    /// fingerprint cuts, a cut a byte of some data).
+    #[cfg(feature = "std")]
+    #[test]
+    fn failed_growths_give_chain_deltas_that_read_back() {
+        use crate::grow::faults;
+        let versions = [text(1, 2_000), text(2, 2_000), [vec![0x6e; 20_000], text(3, 1_000)].concat()];
+        let options = Options::level(2).threads(1);
+        let push_all = || {
+            let mut chain = Chain::new(options);
+            versions.iter().map(|v| chain.push(v)).collect::<Vec<_>>()
+        };
+        faults::fail(usize::MAX);
+        let _ = push_all();
+        let (growths, _) = faults::seen();
+        assert!(growths > 0);
+        for k in (0..growths).step_by(growths.div_ceil(40)) {
+            faults::fail(k);
+            let deltas = push_all();
+            faults::fail(usize::MAX);
+            let mut reader = Chain::new(options);
+            for (delta, v) in deltas.iter().zip(&versions) {
+                assert_eq!(reader.read(delta, crate::DecodeOptions::default()).as_deref(), Ok(&v[..]), "growth {k}");
+            }
+        }
+    }
+
+    /// One push of 2^27 + 64 Ki bytes of 0x6E (a cut a byte) to a `Chain`: its cuts cannot be held
+    /// on 32-bit targets and it is coded without picks (they doubled to 2 GiB and panicked with
+    /// "capacity overflow"; C20 sweep N7). Run alone (`--ignored`).
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    #[ignore = "128 MiB, 1 GiB of cuts before they stop: run alone"]
+    fn cuts_past_what_a_vec_holds_are_not_made() {
+        let data = vec![0x6e; (1 << 27) + (1 << 16)];
+        let mut chain = Chain::new(Options::level(2).threads(1));
+        let delta = chain.push(&data);
+        assert_eq!(crate::decode(&[] as &[u8], &delta).map(|d| d.len()), Ok(data.len()));
     }
 
     #[test]

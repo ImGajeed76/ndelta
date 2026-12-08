@@ -21,6 +21,7 @@
 //! that copy goes on to the end: almost every delta ends with a copy of the common suffix,
 //! whose length took two or three bytes. (One-byte base copies are written as literals
 //! elsewhere, so that a delta cut after one is refused.)
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 

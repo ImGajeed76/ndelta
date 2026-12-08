@@ -1,6 +1,7 @@
 //! The encoder around the core delta: which layers wrap it (containers, fonts, base64, filters,
 //! code signatures, call sites, a zstd frame after the base), each priced against the plain
 //! delta, and the chain of levels a level tries.
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 #[allow(clippy::wildcard_imports)] // a part of the parent module, split by topic
 use super::*;
@@ -305,11 +306,17 @@ fn encode_rest(base: &[u8], new: &[u8], options: Options) -> Timed {
     }
     match unfiltered(base, new, options) {
         Unfiltered::Done(delta) => delta,
-        Unfiltered::Filter(choice, delta, priced) => {
-            let (base, new) = (choice.filtered(base, 0), choice.filtered(new, 1));
-            with_filtered((delta, priced), choice, encode_at_least_as_small_timed(&base, &new, options.tuned()), (base.len(), new.len(), options))
-        }
+        Unfiltered::Filter(choice, delta, priced) => filtered_delta((delta, priced), choice, base, new, options),
     }
+}
+
+/// The delta through filter `choice` ([`with_filtered`]), or the plain one where its tables cannot
+/// be held (32-bit targets).
+fn filtered_delta(delta: (Timed, Option<(u64, usize)>), choice: filter::Choice, base: &[u8], new: &[u8], options: Options) -> Timed {
+    choice.filtered(base, 0).and_then(|b| Ok((b, choice.filtered(new, 1)?))).map_or_else(
+        |_| plain_delta(base, new, options),
+        |(base, new)| with_filtered(delta, choice, encode_at_least_as_small_timed(&base, &new, options.tuned()), (base.len(), new.len(), options)),
+    )
 }
 
 /// [`encode_with_mut`] without the check value (a layer's inner delta).
@@ -375,18 +382,15 @@ fn encode_rest_mut(base: &mut [u8], new: &mut [u8], options: Options) -> Timed {
         Unfiltered::Done(delta) => delta,
         Unfiltered::Filter(choice, delta, priced) if filter::in_place(choice.filter) => {
             let lens = (base.len(), new.len(), options);
-            choice.apply(base, 0, true);
-            let base = InPlace::new(base, |base| choice.apply(base, 0, false));
-            choice.apply(new, 1, true);
-            let new = InPlace::new(new, |new| choice.apply(new, 1, false));
+            choice.apply_held(base, 0, true);
+            let base = InPlace::new(base, |base| choice.apply_held(base, 0, false));
+            choice.apply_held(new, 1, true);
+            let new = InPlace::new(new, |new| choice.apply_held(new, 1, false));
             let inner = encode_at_least_as_small_timed(&base, &new, options.tuned());
             drop((new, base));
             with_filtered((delta, priced), choice, inner, lens)
         }
-        Unfiltered::Filter(choice, delta, priced) => {
-            let (base, new) = (choice.filtered(base, 0), choice.filtered(new, 1));
-            with_filtered((delta, priced), choice, encode_at_least_as_small_timed(&base, &new, options.tuned()), (base.len(), new.len(), options))
-        }
+        Unfiltered::Filter(choice, delta, priced) => filtered_delta((delta, priced), choice, base, new, options),
     }
 }
 
@@ -711,11 +715,7 @@ fn container_print(container: Option<&(Vec<u8>, u64)>, (plain, plain_time): (usi
 /// filter's ([`filter::fallback`]) where `choice` has one, else the plain delta.
 fn fallback_delta(base: &[u8], new: &[u8], choice: Option<filter::Choice>, options: Options) -> Timed {
     match choice.and_then(|c| filter::fallback(c, base, new)) {
-        Some(other) => {
-            let (base, new) = (other.filtered(base, 0), other.filtered(new, 1));
-            let inner = encode_at_least_as_small_timed(&base, &new, options.tuned());
-            with_filtered(((Vec::new(), None), None), other, inner, (base.len(), new.len(), options))
-        }
+        Some(other) => filtered_delta(((Vec::new(), None), None), other, base, new, options),
         None => plain_delta(base, new, options),
     }
 }

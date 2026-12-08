@@ -1,5 +1,6 @@
 //! Research knobs read from `NDT_<NAME>` environment variables (in builds with
 //! `RUSTFLAGS="--cfg ndelta_knobs"`, not a Cargo feature). Not part of the format.
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 /// The knob `NDT_<name>`, or `default` if it is not set (always without `ndelta_knobs`).
 pub(crate) fn get(name: &str, default: usize) -> usize {

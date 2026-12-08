@@ -1,5 +1,6 @@
 //! The hash indexes of the base and the new data: keys hashed into slots with tags, buckets of
 //! several ways, filled by several threads for large data ([`Index`]).
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 #[allow(clippy::wildcard_imports)] // a part of the parent module, split by topic
 use super::*;

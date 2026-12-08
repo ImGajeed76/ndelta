@@ -3,6 +3,7 @@
 //! sample like order 2) and a word model, combined by a logistic mixer and refined by an
 //! adaptive probability map, as in lpaq1 (M. Mahoney). Probabilities are of a zero bit, `PROB_BITS` wide, as in `rc`; all
 //! arithmetic is in integers, so that encoder and decoder agree.
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 

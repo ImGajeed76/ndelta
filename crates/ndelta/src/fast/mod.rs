@@ -6,6 +6,7 @@
 //! frequencies are fixed, learned from real file histories (`fast_tables.rs`), so decoding
 //! needs no model setup and one table lookup per symbol. Symbols a table has never seen
 //! are sent as an escape followed by raw bits.
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 

@@ -3,6 +3,7 @@
 //! contexts by the byte before the run, and the first literal after a copy in the context of
 //! the byte that follows the copy's source (where a row copied from the row before differs,
 //! its byte there predicts the new one). A 4.2 MB CSV: 259 → 187 KB (simulated), decoded as fast.
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 

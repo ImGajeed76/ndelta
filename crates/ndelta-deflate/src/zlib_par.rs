@@ -134,18 +134,40 @@ pub fn deflate_parallel<'a, M>(plain: &'a [u8], settings: Settings, piece: usize
 where
     M: Fn(usize, &(dyn Fn(usize) -> Piece<'a> + Sync)) -> Vec<Piece<'a>>,
 {
-    joined(plain, settings, piece, map).0
+    deflate_parallel_within(plain, settings, piece, map).expect("deflate stream past what memory or a Vec holds")
 }
 
-/// [`deflate_parallel`], and how many pieces the parse joined (the others it ran through).
+/// [`deflate_parallel`], `None` where the stream's tokens cannot be held (past what a `Vec`
+/// holds, or memory): what a decoder rebuilding a stream calls (on 32-bit targets, unlimited and
+/// on two threads, a stream of 343 MiB and more panicked there; C20 sweep N9).
+///
+/// # Panics
+/// If the settings are out of range, or `map` returns other than `n` pieces.
+pub fn deflate_parallel_within<'a, M>(plain: &'a [u8], settings: Settings, piece: usize, map: M) -> Option<Vec<u8>>
+where
+    M: Fn(usize, &(dyn Fn(usize) -> Piece<'a> + Sync)) -> Vec<Piece<'a>>,
+{
+    joined_within(plain, settings, piece, map).map(|j| j.0)
+}
+
+/// [`joined_within`] where the stream can be held.
+#[cfg(test)]
 fn joined<'a, M>(plain: &'a [u8], settings: Settings, piece: usize, map: M) -> (Vec<u8>, usize)
+where
+    M: Fn(usize, &(dyn Fn(usize) -> Piece<'a> + Sync)) -> Vec<Piece<'a>>,
+{
+    joined_within(plain, settings, piece, map).expect("held")
+}
+
+/// [`deflate_parallel_within`], and how many pieces the parse joined (the others it ran through).
+fn joined_within<'a, M>(plain: &'a [u8], settings: Settings, piece: usize, map: M) -> Option<(Vec<u8>, usize)>
 where
     M: Fn(usize, &(dyn Fn(usize) -> Piece<'a> + Sync)) -> Vec<Piece<'a>>,
 {
     assert!(settings.valid(), "settings out of range");
     let w = 1usize << settings.window_bits;
     if !splits(settings, plain.len(), piece) {
-        return (super::deflate(plain, settings), 0);
+        return Some((super::deflate(plain, settings), 0));
     }
     let piece = piece.max(w);
     let n = plain.len().div_ceil(piece);
@@ -187,14 +209,14 @@ where
             }
             runner.stop = at + 1;
             ended = runner.slow_until();
-            joined_with(&mut tokens, &take(&mut runner));
+            join(&mut tokens, &take(&mut runner))?;
         }
         match joined {
             Some(made) => {
                 joins += 1;
                 let (mut d, e) = next;
                 let theirs = take(&mut d);
-                joined_with(&mut tokens, &theirs[made..]);
+                join(&mut tokens, &theirs[made..])?;
                 (runner, ended) = (d, e);
             }
             None => {
@@ -202,7 +224,7 @@ where
                 if !ended {
                     runner.stop = next.0.stop;
                     ended = runner.slow_until();
-                    joined_with(&mut tokens, &take(&mut runner));
+                    join(&mut tokens, &take(&mut runner))?;
                 }
             }
         }
@@ -210,12 +232,12 @@ where
     if !ended {
         runner.stop = usize::MAX;
         runner.slow_until();
-        joined_with(&mut tokens, &take(&mut runner));
+        join(&mut tokens, &take(&mut runner))?;
     }
     if runner.match_available {
-        joined_with(&mut tokens, &[Token::Literal(runner.window[(runner.strstart - 1) & (POS - 1)])]);
+        join(&mut tokens, &[Token::Literal(runner.window[(runner.strstart - 1) & (POS - 1)])])?;
     }
-    (write(plain, settings, &tokens, (false, usize::MAX), &map), joins)
+    Some((write(plain, settings, &tokens, (false, usize::MAX), &map), joins))
 }
 
 /// The tokens a piece made so far, taken out of it.
@@ -231,12 +253,6 @@ pub(super) fn join(tokens: &mut Vec<Token>, more: &[Token]) -> Option<()> {
     crate::make_room(tokens, more.len())?;
     tokens.extend_from_slice(more);
     Some(())
-}
-
-/// [`join`] for [`deflate_parallel`], which panics (documented) where the stream's tokens cannot
-/// be held.
-fn joined_with(tokens: &mut Vec<Token>, more: &[Token]) {
-    join(tokens, more).expect("deflate stream past what memory or a Vec holds");
 }
 
 /// Where a block's tokens and plain text end, and whether it may be stored (its start still
@@ -567,6 +583,17 @@ mod tests {
         }
         out.truncate(len);
         out
+    }
+
+    /// A stream whose joined tokens cannot be held (a growth failing, as on a 32-bit target past
+    /// 343 MiB of plain text) is `None` for a decoder, never a panic (C20 sweep N9: `expect`).
+    #[test]
+    fn joins_that_cannot_be_held_are_none() {
+        let plain = sample(5, 300_000);
+        let s = Settings { level: 6, ..Settings::default() };
+        assert!(deflate_parallel_within(&plain, s, 1 << 16, sequential).is_some_and(|d| d == deflate(&plain, s)));
+        crate::faults::fail(1);
+        assert!(deflate_parallel_within(&plain, s, 1 << 16, sequential).is_none());
     }
 
     #[test]

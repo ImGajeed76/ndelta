@@ -5,6 +5,7 @@
 //! hundred bytes); both sides then rewrite the base's references into the new version's
 //! numbering, and the delta of the new file against that base finds code that only moved its
 //! references unchanged.
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 

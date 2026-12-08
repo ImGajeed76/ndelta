@@ -19,7 +19,7 @@ mod follow;
 #[path = "zlib_par.rs"]
 mod par;
 pub use follow::{Followed, Following, deflate_following, follow_tokens};
-pub use par::{Piece, deflate_parallel, write_tokens};
+pub use par::{Piece, deflate_parallel, deflate_parallel_within, write_tokens};
 
 /// zlib's strategies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]

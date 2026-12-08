@@ -18,6 +18,7 @@
 //! DEX files among the streams (the code of an `.apk`): each expanded new one is paired with a
 //! base one, whose plain text in the expanded base is rewritten into the new one's numbering
 //! ([`crate::dex`]); the maps go in front, in the filter layer (filter 5).
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 
@@ -211,6 +212,37 @@ mod tests {
         let data = super::ZSTD_MAGIC.repeat(40 << 20);
         let scan = super::Scan { zstd: true, ..super::Scan::default() };
         assert_eq!(super::streams_within(&data, scan, 2, None, &[], usize::MAX).map(|s| s.len()), Ok(0));
+    }
+
+    /// Empty zstd frames (9 bytes: no window, one empty last raw block) are streams of no plain
+    /// text: every one found, the scan's list of them its only growth (C20 sweep N2).
+    #[cfg(feature = "zstd")]
+    fn empty_zstd_frames(count: usize) -> Vec<u8> {
+        [0x28, 0xb5, 0x2f, 0xfd, 0, 0, 1, 0, 0].repeat(count)
+    }
+
+    /// A growth of the scan's streams failing (as on a 32-bit target out of room) makes the scan
+    /// too large, never a panic or another list (C21; C20 sweep N2).
+    #[cfg(all(feature = "zstd", feature = "std"))]
+    #[test]
+    fn scans_whose_streams_cannot_be_held_are_too_large() {
+        let scan = super::Scan { zstd: true, ..super::Scan::default() };
+        let data = empty_zstd_frames(16);
+        assert_eq!(super::streams_within(&data, scan, 1, None, &[], usize::MAX).map(|s| s.len()), Ok(16));
+        crate::grow::faults::fail(3);
+        assert_eq!(super::streams_within(&data, scan, 1, None, &[], usize::MAX).map(|s| s.len()), Err(crate::Error::TooLarge));
+    }
+
+    /// 2^25 + 1 empty zstd frames (288 MiB) are more streams than a `Vec` holds on 32-bit targets
+    /// (44 bytes each): too large, as the encoder's scan and the decoder's (they doubled to 2.8
+    /// GiB and panicked with "capacity overflow"; C20 sweep N2). Run alone (`--ignored`).
+    #[cfg(all(target_pointer_width = "32", feature = "zstd"))]
+    #[test]
+    #[ignore = "288 MiB, 1.4 GiB before the fix: run alone"]
+    fn empty_zstd_frames_past_what_a_vec_holds_are_too_large() {
+        let data = empty_zstd_frames((1 << 25) + 1);
+        let scan = super::Scan { zstd: true, ..super::Scan::default() };
+        assert_eq!(super::streams_within(&data, scan, 1, None, &[], usize::MAX).map(|s| s.len()), Err(crate::Error::TooLarge));
     }
 
     /// The new data written over the body keeps no more memory than its room (A9 audit E-1:

@@ -1129,8 +1129,10 @@ struct Wrong {
 
 /// The predictor's wrong guesses over `stream`'s tokens (only the first `cap + 1` of them:
 /// trials stop once they cannot rank), over the plain ranges `sample` only (if given), and
-/// each token's guess context (`why`).
-fn guesses_in(stream: &Stream, p: Params, cap: usize, base: Option<(&Base<'_>, u8)>, st: &mut Stats, why: Option<&mut Vec<u8>>) -> Vec<Wrong> {
+/// each token's guess context (`why`); `None` where they cannot be held (on 32-bit targets
+/// 34 M of them, 40 bytes each, doubled past what a `Vec` holds and panicked on full trials,
+/// whose `cap` is any; C20 sweep N10).
+fn guesses_in(stream: &Stream, p: Params, cap: usize, base: Option<(&Base<'_>, u8)>, st: &mut Stats, why: Option<&mut Vec<u8>>) -> Option<Vec<Wrong>> {
     let mut why_out = why;
     let mut pr = Predictor::new(&stream.plain, p);
     let mut follower = Follower::new(base.map(|b| b.0), base.map_or(LOOSE, |b| b.1));
@@ -1183,9 +1185,12 @@ fn guesses_in(stream: &Stream, p: Params, cap: usize, base: Option<(&Base<'_>, u
                         st.off_chain += usize::from(w.hop == cands.len());
                     }
                 }
+                if out.len() == out.capacity() {
+                    crate::make_room(&mut out, 1)?;
+                }
                 out.push(w);
                 if out.len() > cap {
-                    return out;
+                    return Some(out);
                 }
             }
             let len = token_len(t);
@@ -1195,7 +1200,7 @@ fn guesses_in(stream: &Stream, p: Params, cap: usize, base: Option<(&Base<'_>, u
         }
     }
     st.untrusted = follower.untrusted;
-    out
+    Some(out)
 }
 
 
@@ -1227,7 +1232,7 @@ fn encode_inner(stream: &Stream, p: Params, st: &mut Stats) -> (bool, Vec<u8>) {
 /// guessing from `base` where it can.
 fn encode_capped(stream: &Stream, p: Params, cap: usize, base: Option<(&Base<'_>, u8)>, st: &mut Stats) -> Option<(usize, bool, Vec<u8>)> {
     let mut why = Vec::new();
-    let wrongs = guesses_in(stream, p, cap, base, st, Some(&mut why));
+    let wrongs = guesses_in(stream, p, cap, base, st, Some(&mut why))?;
     if wrongs.len() > cap {
         return None;
     }
@@ -2476,6 +2481,19 @@ mod tests {
     use super::*;
     use crate::zlib::{Settings, deflate};
     use alloc::format;
+
+    /// Wrong guesses that cannot be held (a growth failing, as on a 32-bit target past 34 M of
+    /// them) give no corrections, never a panic (C20 sweep N10).
+    #[test]
+    fn wrong_guesses_that_cannot_be_held_give_no_corrections() {
+        let text: Vec<u8> = (0..20_000u32).flat_map(|i| format!("line {} of {}\n", i % 977, i % 13).into_bytes()).collect();
+        let raw = deflate(&text, Settings { level: 6, ..Settings::default() });
+        let stream = inflate_tokens(&raw, usize::MAX).expect("a stream");
+        let p = Params::level(6, 15, true, false, false, 15);
+        assert!(encode_capped(&stream, p, usize::MAX, None, &mut Stats::default()).is_some());
+        crate::faults::fail(0);
+        assert!(encode_capped(&stream, p, usize::MAX, None, &mut Stats::default()).is_none());
+    }
 
     /// A count of 2^32 reads as one past every stream on every target (32-bit targets: its high
     /// bit was shifted out and it read as 0, so a delta a 64-bit decoder refuses rebuilt another

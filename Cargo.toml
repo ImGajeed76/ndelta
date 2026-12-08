@@ -33,6 +33,9 @@ print_stdout = "warn"
 unwrap_used = "warn"
 module_name_repetitions = "allow"
 inline_always = "allow"
+# Denied in the library crates' own code (C21: `clippy.toml`, `ndelta::grow`); tests, the CLI,
+# research and benches grow as they like.
+disallowed_methods = "allow"
 
 [profile.release]
 codegen-units = 1

@@ -1,5 +1,6 @@
 //! Floating-point functions that `core` lacks, the same on every platform (the platform's
 //! `log2` differs between C libraries in the last bits, and decisions compare these values).
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 /// The base-2 logarithm of `x`: within a few units in the last place, exact for powers of two.
 /// A `const fn`, so that tables of it can be made at compile time, with the same roundings.

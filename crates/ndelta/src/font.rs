@@ -14,10 +14,12 @@
 //! coordinate delta of 0 as "same", below 256 as one byte. A glyph that does not come out
 //! the same is kept as it is (a "raw" glyph). The transform runs its own inverse before it
 //! is used, so a font it cannot give back is left alone.
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 // The format packs fields into bytes and 16-bit words whose ranges the parsing checks.
 #![allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::many_single_char_names)]
 
+use crate::grow::Grow;
 use crate::prelude::*;
 
 use crate::{Error, read_varint, write_varint};
@@ -840,9 +842,14 @@ fn glyphs_back(r: &mut [Reader<'_>; 13], count: usize, min_run: usize, glyf: &mu
     Ok(())
 }
 
-/// Whether `more` bytes appended to `glyf` keep the glyphs from `start` on within `glyf_len`.
-fn fits(glyf: &[u8], start: usize, glyf_len: usize, more: usize) -> Result<(), Error> {
-    if (glyf.len() - start).saturating_add(more) > glyf_len { Err(Error::Corrupt) } else { Ok(()) }
+/// Whether `more` bytes appended to `glyf` keep the glyphs from `start` on within `glyf_len`,
+/// and room for them (too large where it cannot be had: on 32-bit targets, unlimited, a piece's
+/// glyphs doubled past what a `Vec` holds; C20 sweep N4).
+fn fits(glyf: &mut Vec<u8>, start: usize, glyf_len: usize, more: usize) -> Result<(), Error> {
+    if (glyf.len() - start).saturating_add(more) > glyf_len {
+        return Err(Error::Corrupt);
+    }
+    Ok(glyf.room_for(more)?)
 }
 
 /// A simple glyph's points from their classes and triplet data (`overlap`: the first point's
@@ -2264,6 +2271,30 @@ mod tests {
         for i in (0..t.len()).step_by(3) {
             let _ = untransform(&t[..i], f.len());
         }
+    }
+
+    /// Each growth of a font delta's decode failed in turn, as on a 32-bit target out of room
+    /// ([`crate::grow::faults`]): the decoder gives the font or `TooLarge`, never other output
+    /// (C21; C20 sweep N4: the rebuilt glyphs' room).
+    #[cfg(feature = "std")]
+    #[test]
+    fn failed_growths_give_too_large_or_the_font() {
+        use crate::grow::faults;
+        let (base, new) = (font(&glyphs(3, 400, 3), true), font(&glyphs(4, 400, 3), true));
+        let delta = crate::encode_with(&base[..], &new, crate::Options::level(3).threads(1));
+        assert_eq!(delta.first(), Some(&FONT_BYTE));
+        let one = crate::DecodeOptions::default().threads(1);
+        faults::fail(usize::MAX);
+        assert_eq!(crate::decode_with(&base[..], &delta, one).as_ref(), Ok(&new));
+        let (growths, _) = faults::seen();
+        assert!(growths > 0);
+        for k in 0..growths {
+            faults::fail(k);
+            let r = crate::decode_with(&base[..], &delta, one);
+            assert!(faults::seen().1, "growth {k} not reached");
+            assert!(r.as_ref() == Ok(&new) || r == Err(Error::TooLarge), "growth {k} failed: {r:?}");
+        }
+        faults::fail(usize::MAX);
     }
 
     /// The points of 25,000 glyphs sharing one glyph's bytes of 65,536 points (`loca` going back

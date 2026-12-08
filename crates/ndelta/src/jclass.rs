@@ -5,6 +5,7 @@
 //! the pool entries of both versions by content and sends where each base entry went (runs
 //! of equal shifts); both sides rewrite the base's references into the new numbering before
 //! the delta, which then finds unchanged code unchanged.
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 

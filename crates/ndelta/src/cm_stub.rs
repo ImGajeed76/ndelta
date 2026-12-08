@@ -1,5 +1,6 @@
 //! Stand-in for the context-mixing literal model where the `cm` feature is off: never made
 //! (the encoder does not choose it, the decoder refuses deltas that name it).
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 /// No model can exist without the feature.
 #[derive(Clone, Debug)]

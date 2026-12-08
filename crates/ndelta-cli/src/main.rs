@@ -664,12 +664,7 @@ fn decode_list(a: &Args) -> Result<ExitCode, Failure> {
     } else {
         fs::read(list).map_err(|e| cannot_read("the list", list, &e))?
     };
-    let items: Vec<(usize, &[u8])> = text
-        .split(|&b| b == b'\n')
-        .enumerate()
-        .map(|(n, line)| (n + 1, line.strip_suffix(b"\r").unwrap_or(line)))
-        .filter(|(_, line)| !line.is_empty())
-        .collect();
+    let items = list_items(&text).ok_or_else(|| Failure::Failed(format!("the list {} has more items than this system can hold", quoted(list))))?;
     debug(|| format!("{}; list {}: {} items", settings(a), quoted(list), items.len()));
     let start = Instant::now();
     let threads = a.threads;
@@ -738,6 +733,22 @@ fn list_path(bytes: &[u8]) -> Option<PathBuf> {
     }
 }
 
+/// The non-empty lines of a list and their numbers; `None` where more than a `Vec` holds (on
+/// 32-bit targets a list of 180 M lines asked for more and panicked; C20 sweep N13).
+fn list_items(text: &[u8]) -> Option<Vec<(usize, &[u8])>> {
+    let mut items = Vec::new();
+    for (n, line) in text.split(|&b| b == b'\n').enumerate() {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if !line.is_empty() {
+            if items.len() == items.capacity() {
+                items.try_reserve(1).ok()?;
+            }
+            items.push((n + 1, line));
+        }
+    }
+    Some(items)
+}
+
 /// One `BASE<TAB>DELTA<TAB>OUT` item of `list`, decoded with `decoder` into `data` and written:
 /// the output only once decoded whole, and put in place only once written whole.
 fn decode_item(list: &Path, item: &[u8], decoder: &mut ndelta::Decoder, data: &mut Vec<u8>, options: ndelta::DecodeOptions) -> Result<(), String> {
@@ -758,6 +769,22 @@ fn decode_item(list: &Path, item: &[u8], decoder: &mut ndelta::Decoder, data: &m
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A list's items are its non-empty lines, numbered from 1 (CR-LF too).
+    #[test]
+    fn list_items_are_the_non_empty_lines() {
+        assert_eq!(list_items(b"a\tb\tc\n\nd\te\tf\r\n"), Some(vec![(1, &b"a\tb\tc"[..]), (3, &b"d\te\tf"[..])]));
+    }
+
+    /// A list of 180 M one-byte lines has more items than a `Vec` holds on 32-bit targets: none,
+    /// a clean failure (it panicked with "capacity overflow"; C20 sweep N13). Run alone.
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    #[ignore = "360 MB of list, 1.5 GB of items: run alone"]
+    fn lists_past_what_a_vec_holds_have_no_items() {
+        let text = b"a\n".repeat(180 << 20);
+        assert!(list_items(&text).is_none());
+    }
 
     #[test]
     fn info_reports_missing_feature_instead_of_failing() {

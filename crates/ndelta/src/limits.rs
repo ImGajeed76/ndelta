@@ -1,6 +1,7 @@
 //! The encoder's size and memory limits ([`Limits`]): each a default that bounds encoding time or
 //! memory, never something the format needs. Every one can be raised, and those where it makes
 //! sense removed.
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use core::fmt;
 

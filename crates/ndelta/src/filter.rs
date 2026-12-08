@@ -11,6 +11,7 @@
 //! decoder applies the filter to the base, decodes the inner delta against it and undoes the
 //! filter on the result.
 
+use crate::grow::{Full, Grow, collected, with_room};
 use crate::prelude::*;
 
 use crate::Error;
@@ -128,6 +129,7 @@ pub(crate) fn code_ranges(data: &[u8]) -> Vec<(usize, usize)> {
         let start = start.max(headers_end);
         let end = start.max(start.saturating_add(len)).min(data.len());
         if start < end {
+            #[allow(clippy::disallowed_methods)] // at most a segment each: 65,535 ELF program headers or 4,096 Mach-O commands
             ranges.push((start, end));
         }
     }
@@ -145,6 +147,7 @@ fn elf_segments(data: &[u8]) -> Option<(usize, Vec<(usize, usize)>)> {
         let at = phoff + k * entsize;
         // PT_LOAD with PF_X.
         if u32_at(data, at)? == 1 && u32_at(data, at + 4)? & 1 != 0 {
+            #[allow(clippy::disallowed_methods)] // at most 65,535: a 16-bit count of program headers
             segments.push((u64_at(data, at + 8)?, u64_at(data, at + 32)?));
         }
     }
@@ -164,6 +167,7 @@ fn macho_segments(data: &[u8]) -> Option<(usize, Vec<(usize, usize)>)> {
         let len = usize::try_from(u32_at(data, at + 4)?).ok()?;
         // LC_SEGMENT_64 with VM_PROT_EXECUTE in its initial protection.
         if cmd == 0x19 && u32_at(data, at + 60)? & 4 != 0 {
+            #[allow(clippy::disallowed_methods)] // at most 4,096 load commands
             segments.push((u64_at(data, at + 40)?, u64_at(data, at + 48)?));
         }
         if len < 8 {
@@ -208,6 +212,7 @@ pub(crate) fn x86_code_ranges(data: &[u8]) -> Vec<(usize, usize)> {
                 let start = start.max(headers_end);
                 let end = start.max(start.saturating_add(len)).min(data.len());
                 if start < end {
+                    #[allow(clippy::disallowed_methods)] // at most 65,535: a 16-bit count of program headers
                     ranges.push((start, end));
                 }
             }
@@ -242,6 +247,7 @@ fn macho_x86_sections(data: &[u8]) -> Option<Vec<(usize, usize)>> {
                     let offset = usize::try_from(u32_at(data, section + 48)?).ok()?;
                     let end = offset.saturating_add(u64_at(data, section + 40)?).min(data.len());
                     if offset < end {
+                        #[allow(clippy::disallowed_methods)] // one a section header of 80 bytes at most
                         ranges.push((offset, end));
                     }
                 }
@@ -277,6 +283,7 @@ fn pe_code_sections(data: &[u8]) -> Option<Vec<(usize, usize)>> {
             let raw = usize::try_from(u32_at(data, at + 20)?).ok()?;
             let end = raw.saturating_add(raw_size).min(data.len());
             if raw < end {
+                #[allow(clippy::disallowed_methods)] // at most 65,535: a 16-bit count of sections
                 ranges.push((raw, end));
             }
         }
@@ -503,9 +510,12 @@ fn pe_layout(data: &(impl Bytes + ?Sized)) -> Option<PeLayout> {
         let size = |k: usize| u32_at(data, at + k).and_then(|v| usize::try_from(v).ok());
         let (raw_size, raw) = (size(16)?, size(20)?);
         let raw_size = raw_size.min(data.size().saturating_sub(raw));
+        #[allow(clippy::disallowed_methods)] // at most 65,535: a 16-bit count of sections
         sections.push(PeSection { address: u32_at(data, at + 12)?, raw, raw_size, code: u32_at(data, at + 36)? & 0x2000_0000 != 0 });
     }
+    #[allow(clippy::disallowed_methods)] // three
     let mut fixed = vec![(0, table + 40 * count), pdata];
+    #[allow(clippy::disallowed_methods)] // three
     fixed.extend(pe_directory(data, 5));
     let start = sections.iter().filter(|s| !s.code && s.raw_size > 0 && s.raw < pdata.1).map(|s| s.raw).min()?;
     Some(PeLayout { sections, pdata, fixed, span: (start.min(pdata.0), pdata.1) })
@@ -516,6 +526,7 @@ fn pe_layout(data: &(impl Bytes + ?Sized)) -> Option<PeLayout> {
 /// [`pe_unwind`]'s time, at 8% of a level 1 decode).
 #[allow(clippy::cast_possible_truncation)]
 fn sort_by_high(keys: &mut Vec<u64>) {
+    #[allow(clippy::disallowed_methods)] // as long as the keys held
     let mut other = vec![0u64; keys.len()];
     for shift in [32, 43, 54] {
         let mut counts = [0usize; 2048];
@@ -572,10 +583,17 @@ fn relative_nonzero(word: &mut [u8; 4], base: u32, forward: bool) {
 /// than its own (for the `FuncInfo`s and maps), the headers, the exception table or the base
 /// relocations, so every record and `FuncInfo` is found again as it was. The exception table
 /// must be as it is unfiltered.
-pub(crate) fn pe_unwind(data: &mut [u8], forward: bool) {
-    if let Some(layout) = pe_layout(data) {
-        pe_unwind_in(data, 0, &layout, forward);
+pub(crate) fn pe_unwound(data: &mut [u8], forward: bool) -> Result<(), Full> {
+    match pe_layout(data) {
+        Some(layout) => pe_unwind_in(data, 0, &layout, forward),
+        None => Ok(()),
     }
+}
+
+/// [`pe_unwound`] where its tables can be held.
+#[cfg(test)]
+fn pe_unwind(data: &mut [u8], forward: bool) {
+    pe_unwound(data, forward).expect("tables held");
 }
 
 /// A `FuncInfo` [`pe_unwind`] rewrites: its file offset, its address and its function's start.
@@ -631,18 +649,14 @@ pub(crate) const PE_UNWIND_SCRATCH: usize = 9;
 
 /// [`pe_unwind`] on `data`, the file from offset `at` on, holding the span of `layout`.
 #[allow(clippy::cast_possible_truncation)]
-fn pe_unwind_in(data: &mut [u8], at: usize, layout: &PeLayout, forward: bool) {
+fn pe_unwind_in(data: &mut [u8], at: usize, layout: &PeLayout, forward: bool) -> Result<(), Full> {
     let word = |data: &[u8], k: usize| k.checked_sub(at).and_then(|k| u32_at(data, k)).unwrap_or(0);
     // The unwind records by address, each for the first function naming it: file offset, end
     // of the unwind codes, 0 / 8 / 12 bytes of handler or chained entry, the function's start.
-    let mut keys: Vec<u64> = (layout.pdata.0..layout.pdata.1)
-        .step_by(12)
-        .enumerate()
-        .map(|(k, e)| u64::from(word(data, e + 8)) << 32 | k as u64)
-        .collect();
+    let mut keys: Vec<u64> = collected((layout.pdata.0..layout.pdata.1).step_by(12).enumerate().map(|(k, e)| u64::from(word(data, e + 8)) << 32 | k as u64))?;
     sort_by_high(&mut keys);
     keys.dedup_by_key(|k| *k >> 32);
-    let mut records = Vec::with_capacity(keys.len());
+    let mut records = with_room(keys.len())?;
     for key in keys {
         let (rva, first) = ((key >> 32) as u32, layout.pdata.0 + 12 * (key as u32 as usize));
         let Some(o) = layout.at(rva, 4) else { continue };
@@ -650,21 +664,27 @@ fn pe_unwind_in(data: &mut [u8], at: usize, layout: &PeLayout, forward: bool) {
         let q = o + 4 + 2 * ((codes + 1) & !1);
         let extra = if flags & 3 != 0 { 8 } else if flags & 4 != 0 { 12 } else { 0 };
         if layout.at(rva, q - o + extra).is_some() {
+            #[allow(clippy::disallowed_methods)] // within the room made
             records.push((o, q, extra, word(data, first)));
         }
     }
-    let pieces = Pieces::new(records.iter().map(|r| Pieces::key((r.0, r.1 + r.2))).collect(), false);
+    let pieces = Pieces::new(collected(records.iter().map(|r| Pieces::key((r.0, r.1 + r.2))))?, false);
     if !forward {
         record_steps(data, at, layout, (&records, &pieces), false);
     }
     // The FuncInfos the records name (all that could be, protected), each rewritten for the
     // first record naming it (FuncInfos follow their records in address order).
     // Room for every record's at once (not grown: [`PE_UNWIND_SCRATCH`]).
+    #[allow(clippy::disallowed_methods)] // as many as the records at most, and smaller
     let mut named: Vec<(u32, usize, u32)> = Vec::with_capacity(records.len());
+    #[allow(clippy::disallowed_methods)] // within the room made
     named.extend(records.iter().filter(|r| r.2 == 8).filter_map(|r| { let rva = word(data, r.1 + 4); Some((rva, layout.at(rva, 40)?, r.3)) }));
+    #[allow(clippy::disallowed_methods)] // as many as the records at most, and smaller
     let headers = Pieces::new(named.iter().map(|n| Pieces::key((n.1, n.1 + 40))).collect(), true);
     let mut last = 0;
+    #[allow(clippy::disallowed_methods)] // as many as the records at most, and smaller
     let mut infos: Vec<PeInfo> = Vec::with_capacity(named.len());
+    #[allow(clippy::disallowed_methods)] // within the room made
     infos.extend(named.iter().filter_map(|&(rva, fo, begin)| {
         let first = rva > last && matches!(word(data, fo), 0x1993_0520..=0x1993_0522);
         last = last.max(rva);
@@ -680,6 +700,7 @@ fn pe_unwind_in(data: &mut [u8], at: usize, layout: &PeLayout, forward: bool) {
             pe_info(data, at, (layout, &pieces, &headers), i, false);
         }
     }
+    Ok(())
 }
 
 /// The `FuncInfo` `info` of [`pe_unwind`] rewritten (`forward`), or back: its map offsets if its
@@ -703,6 +724,7 @@ fn pe_info(data: &mut [u8], at: usize, (layout, records, headers): (&PeLayout, &
     let mut maps = Vec::new();
     for (offset, n, size, field) in [(8, count(data, 4), 8, 4), (24, count(data, 20), 8, 0), (16, count(data, 12), 20, usize::MAX)] {
         if let Some(m) = layout.at(word(data, fo + offset), n * size) {
+            #[allow(clippy::disallowed_methods)] // three
             maps.push((m, m + n * size, size, field));
         }
     }
@@ -710,11 +732,14 @@ fn pe_info(data: &mut [u8], at: usize, (layout, records, headers): (&PeLayout, &
         for t in (m..end).step_by(20).take(16) {
             let handlers = usize::try_from(word(data, t + 12)).unwrap_or(0).min(1 << 16);
             if let Some(h) = layout.at(word(data, t + 16), 20 * handlers) {
+                #[allow(clippy::disallowed_methods)] // 16 at most
                 maps.push((h, h + 20 * handlers, 20, 12));
             }
         }
     }
+    #[allow(clippy::disallowed_methods)] // 19 at most
     let mut ranges: Vec<(usize, usize)> = maps.iter().map(|m| (m.0, m.1)).collect();
+    #[allow(clippy::disallowed_methods)] // 19 at most
     ranges.push(header);
     if apart(&ranges, &layout.fixed) && !maps.iter().any(|m| records.overlap((m.0, m.1), None) || headers.overlap((m.0, m.1), None)) {
         for &(start, end, size, field) in maps.iter().filter(|m| m.3 != usize::MAX) {
@@ -778,13 +803,14 @@ fn has_pe_unwind(data: &[u8]) -> bool {
 
 /// The PE tables and unwind data of an x86-64 PE image ([`pe_tables`], [`pe_unwind`]): the
 /// unwind data first, while the exception table is as it is.
-fn pe_all(data: &mut [u8], forward: bool) {
+fn pe_all(data: &mut [u8], forward: bool) -> Result<(), Full> {
     if forward {
-        pe_unwind(data, true);
+        pe_unwound(data, true)?;
         pe_tables(data, true);
+        Ok(())
     } else {
         pe_tables(data, false);
-        pe_unwind(data, false);
+        pe_unwound(data, false)
     }
 }
 
@@ -906,6 +932,7 @@ fn rela_ranges(data: &(impl Bytes + ?Sized)) -> Vec<(usize, usize)> {
         if kind == 4 && entry == 24 && offset >= 0x40 && end > offset && end <= data.size()
             && (end <= shoff || offset >= table_end)
         {
+            #[allow(clippy::disallowed_methods)] // at most 65,535: a 16-bit count of section headers
             ranges.push((offset, end));
         }
     }
@@ -990,6 +1017,7 @@ impl Relocated {
                 // In address order, as linkers write them (others are left out, without a sort).
                 let apart = sections.last().is_none_or(|&(a, _, n): &(usize, usize, usize)| a + n <= addr);
                 if apart && offset.checked_add(size).is_some_and(|e| e <= data.size()) && addr.checked_add(size).is_some() {
+                    #[allow(clippy::disallowed_methods)] // at most 65,535: a 16-bit count of section headers
                     sections.push((addr, offset, size));
                 }
             }
@@ -1151,15 +1179,16 @@ fn has_unwind(data: &[u8]) -> bool {
 /// length as the gap to the next entry's address, and its LSDA pointer as the step from the
 /// previous FDE's LSDA (`forward`), or back. Its code addresses and lengths came to about half
 /// of what `.eh_frame` added to deltas (light updates of Rust programs: 4-7% of the delta).
-pub(crate) fn unwind(data: &mut [u8], forward: bool) {
-    if let Some(u) = unwind_tables(data) {
-        unwind_in(data, 0, u, forward);
+pub(crate) fn unwind(data: &mut [u8], forward: bool) -> Result<(), Full> {
+    match unwind_tables(data) {
+        Some(u) => unwind_in(data, 0, u, forward),
+        None => Ok(()),
     }
 }
 
 /// [`unwind`] on `data`, the file from offset `at` on, holding [`Unwind::span`] of `u`.
 #[allow(clippy::cast_possible_truncation)]
-fn unwind_in(data: &mut [u8], at: usize, u: Unwind, forward: bool) {
+fn unwind_in(data: &mut [u8], at: usize, u: Unwind, forward: bool) -> Result<(), Full> {
     let table = u.table - at..u.table - at + 8 * u.entries;
     let frames = u.frames.0 - at..u.frames.1 - at;
     let (table, frames) = two_ranges(data, table, frames);
@@ -1168,19 +1197,20 @@ fn unwind_in(data: &mut [u8], at: usize, u: Unwind, forward: bool) {
     }
     let entry = |k: usize| u64::from(u.table_addr.wrapping_add(u32_at(&*table, 8 * k).unwrap_or(0)));
     // Sort only the FDE offsets and entry positions; addresses stay in the table.
-    let mut keys: Vec<u64> = (0..u.entries).map(|k| {
+    let mut keys: Vec<u64> = collected((0..u.entries).map(|k| {
         let frame = u.table_addr.wrapping_add(u32_at(&*table, 8 * k + 4).unwrap_or(0)).wrapping_sub(u.frames_addr);
         u64::from(frame) << 32 | k as u64
-    }).collect();
+    }))?;
     keys.sort_unstable();
     let index = keys.into_iter().map(|key| {
         let k = key as u32 as usize;
         ((key >> 32) as u32, entry(k), (k + 1 < u.entries).then(|| entry(k + 1)))
     });
-    frame_entries(frames, (u64::from(u.frames_addr), 0x1b), index, forward);
+    frame_entries(frames, (u64::from(u.frames_addr), 0x1b), index, forward)?;
     if forward {
         table_steps(table, true);
     }
+    Ok(())
 }
 
 /// `.eh_frame_hdr`'s table `table` as steps ([`unwind`]), or back.
@@ -1275,10 +1305,10 @@ type Indexed = (u32, u64, Option<u64>);
 /// `index` by FDE offset, functions that name the same FDE in their order (sorting the offsets
 /// with the positions, which the decoder's other sorts share, not the entries).
 #[allow(clippy::cast_possible_truncation)]
-fn by_frame(index: &[Indexed]) -> impl Iterator<Item = Indexed> + '_ {
-    let mut keys: Vec<u64> = index.iter().enumerate().map(|(k, e)| u64::from(e.0) << 32 | k as u64).collect();
+fn by_frame(index: &[Indexed]) -> Result<impl Iterator<Item = Indexed> + '_, Full> {
+    let mut keys: Vec<u64> = collected(index.iter().enumerate().map(|(k, e)| u64::from(e.0) << 32 | k as u64))?;
     keys.sort_unstable();
-    keys.into_iter().map(move |key| index[key as u32 as usize])
+    Ok(keys.into_iter().map(move |key| index[key as u32 as usize]))
 }
 
 /// The FDEs of `.eh_frame` `frames` (at address `addr`) rewritten ([`unwind`]): those whose
@@ -1286,13 +1316,13 @@ fn by_frame(index: &[Indexed]) -> impl Iterator<Item = Indexed> + '_ {
 /// `10`, 64-bit, in Mach-O images), their code addresses and lengths through the functions
 /// of `index` (sorted by FDE offset) as they are unfiltered. Records are walked from the start
 /// to a zero or 64-bit length or one that ends past the section.
-fn frame_entries(frames: &mut [u8], address: (u64, u8), mut index: impl Iterator<Item = Indexed>, forward: bool) {
-    frame_entries_in(frames, address, &mut index, forward);
+fn frame_entries(frames: &mut [u8], address: (u64, u8), mut index: impl Iterator<Item = Indexed>, forward: bool) -> Result<(), Full> {
+    frame_entries_in(frames, address, &mut index, forward)
 }
 
 #[inline(never)]
 #[allow(clippy::cast_possible_truncation)]
-fn frame_entries_in(frames: &mut [u8], (addr, encoding): (u64, u8), index: &mut dyn Iterator<Item = Indexed>, forward: bool) {
+fn frame_entries_in(frames: &mut [u8], (addr, encoding): (u64, u8), index: &mut dyn Iterator<Item = Indexed>, forward: bool) -> Result<(), Full> {
     let width = if encoding == 0x10 { 8 } else { 4 };
     let mask = u64::MAX >> (64 - 8 * width);
     let get = |data: &[u8], at: usize| {
@@ -1322,7 +1352,7 @@ fn frame_entries_in(frames: &mut [u8], (addr, encoding): (u64, u8), index: &mut 
         at = end;
         let Some(id) = u32_at(frames, id_at).filter(|_| length >= 4) else { continue };
         if id == 0 {
-            cies.push((record, cie_pointers(&frames[id_at + 4..end], encoding)));
+            cies.grown((record, cie_pointers(&frames[id_at + 4..end], encoding)))?;
             continue;
         }
         // The CIE pointer (the distance back from its field) as the CIE's offset plus 1: the
@@ -1359,16 +1389,18 @@ fn frame_entries_in(frames: &mut [u8], (addr, encoding): (u64, u8), index: &mut 
         put(frames, lsda_at, coded & mask);
         last_lsda = plain;
     }
+    Ok(())
 }
 
 /// The relocation and unwind tables of an ELF64 file ([`rela`], [`unwind`]).
-fn elf_tables(data: &mut [u8], forward: bool) {
+fn elf_tables(data: &mut [u8], forward: bool) -> Result<(), Full> {
     if forward {
         rela(data, true);
-        unwind(data, true);
+        unwind(data, true)
     } else {
-        unwind(data, false);
+        unwind(data, false)?;
         rela(data, false);
+        Ok(())
     }
 }
 
@@ -1469,57 +1501,67 @@ struct InfoLayout {
     lsda: (usize, usize),
 }
 
-/// [`InfoLayout`] of `info`, its first-level index `index` as it is unfiltered.
-fn info_layout(info: &[u8], index: (usize, usize)) -> Option<InfoLayout> {
+/// [`InfoLayout`] of `info`, its first-level index `index` as it is unfiltered; none where it is
+/// not one, [`Full`] where its lists cannot be held (apart: a layout that cannot be held is not
+/// one that is absent, C21).
+fn info_layout(info: &[u8], index: (usize, usize)) -> Result<Option<InfoLayout>, Full> {
     let field = |at: usize| u32_at(info, at).and_then(|v| usize::try_from(v).ok());
     let short = |at: usize| u16_at(info, at);
-    let (commons_at, commons) = (field(4)?, field(8)?);
-    let commons = (commons_at, commons.checked_mul(4)?.checked_add(commons_at)?);
+    let (Some(commons_at), Some(commons)) = (field(4), field(8)) else { return Ok(None) };
+    let Some(commons) = commons.checked_mul(4).and_then(|c| c.checked_add(commons_at)).map(|end| (commons_at, end)) else { return Ok(None) };
+    #[allow(clippy::disallowed_methods)] // three
     let mut ranges = vec![(0, 28), index, commons];
-    let entries: Vec<usize> = (index.0..index.1).step_by(12).collect();
+    let entries: Vec<usize> = collected((index.0..index.1).step_by(12))?;
     let mut pages = Vec::new();
     for &e in entries.iter().take(entries.len().saturating_sub(1)) {
-        let page = field(e + 4)?;
+        let Some(page) = field(e + 4) else { return Ok(None) };
         if page == 0 {
             continue;
         }
-        let kind = u32_at(info, page)?;
+        let Some(kind) = u32_at(info, page) else { return Ok(None) };
         // A table: from `page` plus the 16-bit offset at `page + at`, the count at `page + n`.
         let table = |at: usize, n: usize, width: usize| -> Option<(usize, usize)> {
             let start = page.checked_add(short(page + at)?)?;
             Some((start, start.checked_add(width * short(page + n)?)?))
         };
-        match kind {
-            2 => ranges.extend([(page, page.checked_add(8)?), table(4, 6, 8)?]),
-            3 => ranges.extend([(page, page.checked_add(12)?), table(4, 6, 4)?, table(8, 10, 4)?]),
-            _ => ranges.push((page, page.checked_add(4)?)),
-        }
-        pages.push((page, kind));
+        let added = || {
+            Some(match kind {
+                2 => ([(page, page.checked_add(8)?), table(4, 6, 8)?, (0, 0)], 2),
+                3 => ([(page, page.checked_add(12)?), table(4, 6, 4)?, table(8, 10, 4)?], 3),
+                _ => ([(page, page.checked_add(4)?), (0, 0), (0, 0)], 1),
+            })
+        };
+        let Some((added, n)) = added() else { return Ok(None) };
+        ranges.grown_from(added[..n].iter().copied())?;
+        pages.grown((page, kind))?;
     }
     let (first, last) = match (entries.first(), entries.last()) {
-        (Some(&a), Some(&b)) => (field(a + 8)?, field(b + 8)?),
+        (Some(&a), Some(&b)) => match (field(a + 8), field(b + 8)) {
+            (Some(first), Some(last)) => (first, last),
+            _ => return Ok(None),
+        },
         _ => (0, 0),
     };
-    let lsda = (first, first.checked_add(last.saturating_sub(first) / 8 * 8)?);
-    ranges.push(lsda);
+    let Some(lsda) = first.checked_add(last.saturating_sub(first) / 8 * 8).map(|end| (first, end)) else { return Ok(None) };
+    ranges.grown(lsda)?;
     // Every table lies in `info`, empty ones too (they are sliced as well).
     if ranges.iter().any(|r| r.1 > info.len()) {
-        return None;
+        return Ok(None);
     }
     ranges.retain(|r| r.0 < r.1);
     crate::sort_ranges(&mut ranges);
-    ranges.windows(2).all(|w| w[0].1 <= w[1].0).then_some(InfoLayout { commons, pages, lsda })
+    Ok(ranges.windows(2).all(|w| w[0].1 <= w[1].0).then_some(InfoLayout { commons, pages, lsda }))
 }
 
 /// The functions of `__unwind_info` `info` in index order, from `base`: address and compact
 /// encoding, then the end of the last one (the index's last entry) with encoding 0.
-fn info_functions(info: &[u8], base: u64) -> Vec<(u64, u32)> {
+fn info_functions(info: &[u8], base: u64) -> Result<Vec<(u64, u32)>, Full> {
     let mut functions = Vec::new();
-    let Some(index) = info_index(info) else { return functions };
-    let Some(layout) = info_layout(info, index) else { return functions };
+    let Some(index) = info_index(info) else { return Ok(functions) };
+    let Some(layout) = info_layout(info, index)? else { return Ok(functions) };
     let word = |at: usize| u32_at(info, at).unwrap_or(0);
     let short = |at: usize| u16_at(info, at).unwrap_or(0);
-    let commons: Vec<u32> = (layout.commons.0..layout.commons.1).step_by(4).map(word).collect();
+    let commons: Vec<u32> = collected((layout.commons.0..layout.commons.1).step_by(4).map(word))?;
     let mut pages = layout.pages.iter();
     for e in (index.0..index.1).step_by(12) {
         if word(e + 4) == 0 || e + 12 == index.1 {
@@ -1533,16 +1575,16 @@ fn info_functions(info: &[u8], base: u64) -> Vec<(u64, u32)> {
                 let v = word(at + 4 * k);
                 let (codes, slot) = (page + short(page + 8), (v >> 24) as usize);
                 let encoding = commons.get(slot).copied().unwrap_or_else(|| word(codes + 4 * (slot - commons.len())));
-                functions.push((base.wrapping_add(start + u64::from(v & 0xff_ffff)), encoding));
+                functions.grown((base.wrapping_add(start + u64::from(v & 0xff_ffff)), encoding))?;
             } else if kind == 2 {
-                functions.push((base.wrapping_add(u64::from(word(at + 8 * k))), word(at + 8 * k + 4)));
+                functions.grown((base.wrapping_add(u64::from(word(at + 8 * k))), word(at + 8 * k + 4)))?;
             }
         }
     }
     if let Some(e) = index.1.checked_sub(12).filter(|&e| e >= index.0) {
-        functions.push((base.wrapping_add(u64::from(word(e))), 0));
+        functions.grown((base.wrapping_add(u64::from(word(e))), 0))?;
     }
-    functions
+    Ok(functions)
 }
 
 /// The compact unwind encoding mode that points to an FDE (its offset in the low 24 bits).
@@ -1556,13 +1598,13 @@ const fn dwarf_mode(arm: bool) -> u32 {
 /// steps from the previous such, the pages' function offsets as steps from the previous entry's
 /// in the page (compressed entries: their low 24 bits), and the LSDA index's function and
 /// LSDA offsets as steps (`forward`), or back.
-fn info_pages(info: &mut [u8], arm: bool, forward: bool) {
-    let Some(index) = info_index(info) else { return };
+fn info_pages(info: &mut [u8], arm: bool, forward: bool) -> Result<(), Full> {
+    let Some(index) = info_index(info) else { return Ok(()) };
     let index_steps = |info: &mut [u8]| column_steps(&mut info[index.0..index.1], 12, forward);
     if !forward {
         index_steps(info);
     }
-    if let Some(layout) = info_layout(info, index) {
+    if let Some(layout) = info_layout(info, index)? {
         let mode = dwarf_mode(arm);
         let mut last = 0u32;
         let mut encodings = |info: &mut [u8], (start, end): (usize, usize), stride: usize| {
@@ -1598,6 +1640,7 @@ fn info_pages(info: &mut [u8], arm: bool, forward: bool) {
     if forward {
         index_steps(info);
     }
+    Ok(())
 }
 
 /// Codes the low 24 bits of `word` as their step from `last` (`forward`, modulo 2^24), or
@@ -1616,42 +1659,39 @@ fn step_low24(word: &mut [u8; 4], last: &mut u32, forward: bool) {
 /// the FDEs (64-bit PC-relative pointers) as [`unwind`] does, each through the function whose
 /// compact encoding points to it in `__unwind_info` and the one after it (`forward`), or back.
 /// Undone `__unwind_info` first.
-pub(crate) fn macho_tables(data: &mut [u8], forward: bool) {
-    if let Some(m) = macho_unwind_tables(data) {
-        macho_in(data, 0, m, forward);
+pub(crate) fn macho_tables(data: &mut [u8], forward: bool) -> Result<(), Full> {
+    match macho_unwind_tables(data) {
+        Some(m) => macho_in(data, 0, m, forward),
+        None => Ok(()),
     }
 }
 
 /// [`macho_tables`] on `data`, the file from offset `at` on, holding [`MachoUnwind::span`] of `m`.
-fn macho_in(data: &mut [u8], at: usize, m: MachoUnwind, forward: bool) {
+fn macho_in(data: &mut [u8], at: usize, m: MachoUnwind, forward: bool) -> Result<(), Full> {
     let info = m.info.0 - at..m.info.1 - at;
     let Some((start, end, addr)) = m.frames else {
-        info_pages(&mut data[info], m.arm, forward);
-        return;
+        return info_pages(&mut data[info], m.arm, forward);
     };
     let frames = start - at..end - at;
     let (info, frames) = two_ranges(data, info, frames);
     if !forward {
-        info_pages(info, m.arm, false);
+        info_pages(info, m.arm, false)?;
     }
     let mode = dwarf_mode(m.arm);
-    let functions = info_functions(info, m.base);
-    let index: Vec<Indexed> = functions
-        .windows(2)
-        .filter(|w| w[0].1 & 0x0f00_0000 == mode)
-        .map(|w| (w[0].1 & 0xff_ffff, w[0].0, Some(w[1].0)))
-        .collect();
-    frame_entries(frames, (addr, 0x10), by_frame(&index), forward);
+    let functions = info_functions(info, m.base)?;
+    let index: Vec<Indexed> = collected(functions.windows(2).filter(|w| w[0].1 & 0x0f00_0000 == mode).map(|w| (w[0].1 & 0xff_ffff, w[0].0, Some(w[1].0))))?;
+    frame_entries(frames, (addr, 0x10), by_frame(&index)?, forward)?;
     if forward {
-        info_pages(info, m.arm, true);
+        info_pages(info, m.arm, true)?;
     }
+    Ok(())
 }
 
 /// Whether `data` is a Mach-O image with enough functions in `__unwind_info` for its filter.
 fn has_macho_unwind(data: &[u8]) -> bool {
     macho_unwind_tables(data)
         .filter(|m| macho_frames_hold(m) && data.get(m.info.0..m.info.1).is_some_and(|info| info_holds(info, false)))
-        .and_then(|m| Some(info_functions(data.get(m.info.0..m.info.1)?, m.base).len() > UNWIND_MIN_ENTRIES))
+        .and_then(|m| Some(info_functions(data.get(m.info.0..m.info.1)?, m.base).ok()?.len() > UNWIND_MIN_ENTRIES))
         .unwrap_or(false)
 }
 
@@ -1831,12 +1871,16 @@ impl Undo {
         }
         match table_filter(choice.filter) {
             0 => {}
+            #[allow(clippy::disallowed_methods)] // at most 65,535: one a section header
             ELF_RELA => tables.extend(rela_ranges(data).into_iter().map(|(s, e)| (s, e, Table::Rela))),
             ELF_TABLES => {
+                #[allow(clippy::disallowed_methods)] // at most 65,535: one a section header
                 tables.extend(rela_ranges(data).into_iter().map(|(s, e)| (s, e, Table::Rela)));
+                #[allow(clippy::disallowed_methods)] // one
                 tables.extend(unwind_tables(data).map(|u| (u.span().0, u.span().1, Table::Unwind(u))));
                 tables.sort_unstable_by_key(|t| t.0);
             }
+            #[allow(clippy::disallowed_methods)] // one
             MACHO_TABLES => tables.extend(macho_unwind_tables(data).map(|m| (m.span().0, m.span().1, Table::Macho(m)))),
             PE_TABLES => {
                 // The whole data's undoing reads the exception table's headers after restoring
@@ -1848,8 +1892,10 @@ impl Undo {
                     if reads.hit.get() {
                         return None;
                     }
+                    #[allow(clippy::disallowed_methods)] // one
                     tables.push((s, e, Table::Relocations));
                 }
+                #[allow(clippy::disallowed_methods)] // one
                 tables.extend(pdata.map(|(s, e)| (s, e, Table::Pdata)));
                 tables.sort_unstable_by_key(|t| t.0);
             }
@@ -1863,9 +1909,11 @@ impl Undo {
                     if reads.hit.get() {
                         return None;
                     }
+                    #[allow(clippy::disallowed_methods)] // one
                     tables.push((s, e, Table::Relocations));
                 }
                 if let Some(layout) = layout {
+                    #[allow(clippy::disallowed_methods)] // one
                     tables.push((layout.span.0, layout.span.1, Table::PeUnwind));
                     pe = Some(layout);
                 }
@@ -1947,16 +1995,6 @@ impl Undo {
             if e > decoded {
                 break;
             }
-            // Too large where its tables are more than a `Vec` holds ([`info_holds`],
-            // [`frames_hold`]).
-            if match table {
-                Table::Macho(m) => !macho_frames_hold(&m) || held.get(m.info.0.wrapping_sub(held_at)..m.info.1.wrapping_sub(held_at)).is_some_and(|info| !info_holds(info, true)),
-                Table::Unwind(u) => !frames_hold(u.frames),
-                Table::PeUnwind => self.pe.as_ref().is_some_and(|l| !pdata_holds(l.pdata.1 - l.pdata.0)),
-                _ => false,
-            } {
-                return Err(Error::TooLarge);
-            }
             let scratch = if lim.limited() {
                 match table {
                     Table::Unwind(u) => unwind_scratch(u),
@@ -1976,19 +2014,21 @@ impl Undo {
                     if let Some(relocated) = &mut self.relocated {
                         for entry in range.as_chunks::<24>().0 {
                             if let Some(word) = relocated.word(entry) {
-                                self.words.push((word, u64::from_le_bytes(*entry[16..].first_chunk().unwrap_or(&[0; 8]))));
+                                self.words.grown((word, u64::from_le_bytes(*entry[16..].first_chunk().unwrap_or(&[0; 8]))))?;
                             }
                         }
                     }
                 }
                 Table::Pdata => pdata_entries(range, false),
                 Table::Relocations => relocation_blocks(range, false),
-                Table::Unwind(u) => unwind_in(range, s, u, false),
-                Table::Macho(m) => macho_in(range, s, m, false),
+                // Too large where their tables cannot be held (32-bit targets): the data is the
+                // decoder's output, given up with them.
+                Table::Unwind(u) => unwind_in(range, s, u, false)?,
+                Table::Macho(m) => macho_in(range, s, m, false)?,
                 Table::PeUnwind => {
                     if let Some(layout) = &self.pe {
                         pdata_entries(&mut range[layout.pdata.0 - s..layout.pdata.1 - s], false);
-                        pe_unwind_in(range, s, layout, false);
+                        pe_unwind_in(range, s, layout, false)?;
                     }
                 }
             }
@@ -2013,6 +2053,7 @@ impl Undo {
                     change(table, end);
                     let mut records = Vec::new();
                     go_entries(&mut held[table - held_at..end - held_at], count, size - end, false, |at| {
+                        #[allow(clippy::disallowed_methods)] // one an 8-byte entry of the table held at most, half its size
                         records.push(end + at);
                     });
                     self.records = Some(records);
@@ -2109,16 +2150,43 @@ pub(crate) struct Choice {
 }
 
 impl Choice {
-    /// `data` (the base: `side` 0, the new data: 1) with the filter applied (`forward`) or undone.
-    pub(crate) fn apply(self, data: &mut [u8], side: usize, forward: bool) {
-        apply(self.filter, self.go[side], self.filter & ADDENDS << side != 0, data, forward);
+    /// `data` (the base: `side` 0, the new data: 1) with the filter applied (`forward`) or undone;
+    /// [`Full`] where its tables cannot be held (32-bit targets), `data` left part rewritten.
+    pub(crate) fn applied(self, data: &mut [u8], side: usize, forward: bool) -> Result<(), Full> {
+        apply(self.filter, self.go[side], self.filter & ADDENDS << side != 0, data, forward)
     }
 
-    /// [`Choice::apply`] reserving the filter's scratch memory from `lim` when a limit is set;
-    /// too large where its tables are more than a `Vec` holds ([`info_holds`], [`pdata_holds`]).
-    /// Every caller of [`Choice::apply`] on data it did not filter itself comes here (the in-place
-    /// decoder did not; C20 sweep N3).
+    /// [`Choice::applied`] where its tables can be held.
+    #[cfg(test)]
+    pub(crate) fn apply(self, data: &mut [u8], side: usize, forward: bool) {
+        self.applied(data, side, forward).expect("tables held");
+    }
+
+    /// [`Choice::applied`] in place where the tables were found to hold ([`choice`]'s
+    /// `has_*` checks, [`Choice::apply_limited`]), or undoing it: only memory the system no
+    /// longer gives can fail then, and that aborts, as it does anywhere (the caller's data must
+    /// not be left part rewritten).
+    pub(crate) fn apply_held(self, data: &mut [u8], side: usize, forward: bool) {
+        if self.applied(data, side, forward).is_err() {
+            alloc::alloc::handle_alloc_error(core::alloc::Layout::new::<u8>());
+        }
+    }
+
+    /// [`Choice::applied`] reserving the filter's scratch memory from `lim` when a limit is set;
+    /// too large where its tables are more than a `Vec` holds ([`Choice::holds`]), or where a growth
+    /// fails after that (the data, a copy or the decoder's output, given up).
     pub(crate) fn apply_limited(self, data: &mut [u8], side: usize, forward: bool, lim: crate::Lim<'_>) -> Result<(), Error> {
+        self.holds(data, forward)?;
+        let _held = lim.take(self.scratch(data, lim))?;
+        Ok(self.applied(data, side, forward)?)
+    }
+
+    /// Too large where the tables applying (`forward`) or undoing the filter on `data` takes are
+    /// more than a `Vec` holds ([`info_holds`], [`frames_hold`], [`pdata_holds`]): asked before
+    /// the data is rewritten, so that it is not left part rewritten (the in-place decoder did not
+    /// ask; C20 sweep N3).
+    #[inline(never)]
+    pub(crate) fn holds(self, data: &[u8], forward: bool) -> Result<(), Error> {
         let holds = data.len() <= isize::MAX.unsigned_abs() / 12
             || match table_filter(self.filter) {
                 MACHO_TABLES => macho_unwind_tables(data).is_none_or(|m| macho_frames_hold(&m) && info_holds(&data[m.info.0..m.info.1], !forward)),
@@ -2126,12 +2194,7 @@ impl Choice {
                 PE_UNWIND => pdata_range(data).is_none_or(|(s, e)| pdata_holds(e - s)),
                 _ => true,
             };
-        if !holds {
-            return Err(Error::TooLarge);
-        }
-        let _held = lim.take(self.scratch(data, lim))?;
-        self.apply(data, side, forward);
-        Ok(())
+        if holds { Ok(()) } else { Err(Error::TooLarge) }
     }
 
     /// The scratch memory applying or undoing the filter on `data` takes, with a limit.
@@ -2147,11 +2210,12 @@ impl Choice {
         }
     }
 
-    /// `data` (`side` as for [`Choice::apply`]) with the filter applied.
-    pub(crate) fn filtered(self, data: &[u8], side: usize) -> Vec<u8> {
+    /// `data` (`side` as for [`Choice::applied`]) with the filter applied.
+    pub(crate) fn filtered(self, data: &[u8], side: usize) -> Result<Vec<u8>, Full> {
+        #[allow(clippy::disallowed_methods)] // a copy of what is held
         let mut out = data.to_vec();
-        self.apply(&mut out, side, true);
-        out
+        self.applied(&mut out, side, true)?;
+        Ok(out)
     }
 }
 
@@ -2275,7 +2339,9 @@ pub(crate) const fn never_lost(filter: u64) -> bool {
 
 /// `data` with filter `filter` applied (`forward`) or undone; Go's function table from the
 /// header at `go`, the RELATIVE relocations' words first if `with_addends` ([`addends`]).
-fn apply(filter: u64, go: usize, with_addends: bool, data: &mut [u8], forward: bool) {
+/// [`Full`] where the unwind tables' lists cannot be held (32-bit targets), the data left part
+/// rewritten: [`Choice::apply_limited`] asks first where that must not happen.
+fn apply(filter: u64, go: usize, with_addends: bool, data: &mut [u8], forward: bool) -> Result<(), Full> {
     let with_go = filter & GO_FUNCS != 0;
     if with_go && forward {
         go_funcs(data, go, true);
@@ -2290,9 +2356,9 @@ fn apply(filter: u64, go: usize, with_addends: bool, data: &mut [u8], forward: b
         ARM64 => arm64(data, forward),
         ELF_RELA => rela(data, forward),
         PE_TABLES => pe_tables(data, forward),
-        PE_UNWIND => pe_all(data, forward),
-        ELF_TABLES => elf_tables(data, forward),
-        MACHO_TABLES => macho_tables(data, forward),
+        PE_UNWIND => pe_all(data, forward)?,
+        ELF_TABLES => elf_tables(data, forward)?,
+        MACHO_TABLES => macho_tables(data, forward)?,
         _ => {}
     }
     if filter & ARM64_CODE != 0 && forward {
@@ -2304,6 +2370,7 @@ fn apply(filter: u64, go: usize, with_addends: bool, data: &mut [u8], forward: b
     if with_go && !forward {
         go_funcs(data, go, false);
     }
+    Ok(())
 }
 
 /// The filter of a filtered delta (with Go's function table: the header offsets in the base
@@ -2443,7 +2510,7 @@ mod tests {
         let (new, _) = macho(&mut rng, false, 80);
         let mut delta = vec![FILTER_BYTE];
         write(choice, &mut delta);
-        delta.extend(crate::encode_one(&choice.filtered(&base, 0), &choice.filtered(&new, 1), crate::Options::default()));
+        delta.extend(crate::encode_one(&choice.filtered(&base, 0).unwrap(), &choice.filtered(&new, 1).unwrap(), crate::Options::default()));
         let mut b = base.clone();
         assert_eq!(crate::decode_one_mut(&mut b, &delta, crate::Lim::none(usize::MAX)).as_ref(), Ok(&new));
         assert_eq!(b, base);
@@ -2501,6 +2568,59 @@ mod tests {
         delta.extend(crate::encode_one(&[], &[], crate::Options::default()));
         assert_eq!(crate::decode_one_mut(&mut d, &delta, crate::Lim::none(usize::MAX)), Err(Error::TooLarge));
         assert_eq!(sum(&d), before);
+    }
+
+    /// Each growth of the unwind tables' filters (Mach-O, ELF, PE) failed in turn, as on a 32-bit
+    /// target out of room ([`crate::grow::faults`]): the decoder gives the new data or
+    /// `TooLarge`, in memory and streamed (in place the base is filtered only where its tables
+    /// hold, and a growth failing after that aborts), and the encoder a delta that decodes back
+    /// (fifty of its growths, spread); never other output (C21).
+    #[cfg(feature = "std")]
+    #[test]
+    fn failed_growths_give_too_large_or_the_same_output() {
+        use crate::grow::faults;
+        let mut rng = Rng(5);
+        let pairs = [
+            (macho(&mut rng, false, 90), macho(&mut rng, false, 100)),
+            (elf(&mut rng, false, true, false), elf(&mut rng, false, true, false)),
+            (pe(&mut rng, false, true), pe(&mut rng, false, true)),
+        ];
+        let one = crate::DecodeOptions::default().threads(1);
+        for ((base, choice), (new, _)) in pairs {
+            let options = crate::Options::level(3).threads(1);
+            let delta = crate::encode_with(&base[..], &new, options);
+            assert_eq!(delta.first(), Some(&FILTER_BYTE), "{choice:?}: filtered");
+            for streamed in [false, true] {
+                let decode = || {
+                    if streamed {
+                        let mut out = Vec::new();
+                        crate::decode_stream(&base[..], &delta[..], &mut out, one).map(|_| out).map_err(|e| e.get_ref().and_then(|e| e.downcast_ref::<Error>()).copied().unwrap_or(Error::Corrupt))
+                    } else {
+                        crate::decode_with(&base[..], &delta, one)
+                    }
+                };
+                faults::fail(usize::MAX);
+                assert_eq!(decode().as_ref(), Ok(&new));
+                let (growths, _) = faults::seen();
+                assert!(growths > 0, "{choice:?}: no growth");
+                for k in 0..growths {
+                    faults::fail(k);
+                    let r = decode();
+                    assert!(faults::seen().1, "{choice:?}: growth {k} not reached");
+                    assert!(r.as_ref() == Ok(&new) || r == Err(Error::TooLarge), "{choice:?}, streamed {streamed}: growth {k} failed: {r:?}");
+                }
+            }
+            faults::fail(usize::MAX);
+            let _ = crate::encode_with(&base[..], &new, options);
+            let (growths, _) = faults::seen();
+            // Fifty of the encoder's growths, spread (each a whole encode).
+            for k in (0..growths).step_by(growths.div_ceil(50)) {
+                faults::fail(k);
+                let delta = crate::encode_with(&base[..], &new, options);
+                faults::fail(usize::MAX);
+                assert_eq!(crate::decode(&base, &delta).as_ref(), Ok(&new), "{choice:?}: encoder growth {k} failed");
+            }
+        }
     }
 
     /// A range near 4 GiB overlaps as one below it (32-bit targets: its start plus the longest

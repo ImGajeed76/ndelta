@@ -6,6 +6,7 @@
 //! with the distance in suffix order, so a search compares bytes only at the neighbours it
 //! offers and stops at the first too short (no array of common prefix lengths: building one
 //! took about as long as sorting, and 2 bytes per position).
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::encode::prefetch;
 use crate::prelude::*;

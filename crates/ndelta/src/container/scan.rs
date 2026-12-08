@@ -3,6 +3,7 @@
 
 #[allow(clippy::wildcard_imports)] // a part of the parent module, split by topic
 use super::*;
+use crate::grow::Grow;
 
 /// Deflate streams shorter than this stay as they are.
 pub(super) const MIN_STREAM: usize = 32;
@@ -304,7 +305,7 @@ pub(super) fn streams_within(data: &[u8], scan: Scan, threads: usize, known: Opt
         if used > budget {
             return Err(Error::TooLarge);
         }
-        found.push(stream);
+        found.grown(stream)?;
         i = end;
     }
     Ok(found)
@@ -352,6 +353,7 @@ fn found_ahead(data: &[u8], scan: Scan, threads: usize, known: Option<Known<'_>>
             if at.len() == MOST_AHEAD {
                 return Vec::new();
             }
+            #[allow(clippy::disallowed_methods)] // at most `MOST_AHEAD`
             at.push(next);
         }
         from = next + 1;
@@ -371,6 +373,7 @@ fn found_ahead(data: &[u8], scan: Scan, threads: usize, known: Option<Known<'_>>
         }
         Some(stream)
     });
+    #[allow(clippy::disallowed_methods)] // at most `MOST_AHEAD`
     at.into_iter().zip(found).collect()
 }
 
@@ -494,6 +497,7 @@ impl Nuls {
                 return None;
             };
             let nul = self.searched + at;
+            #[allow(clippy::disallowed_methods)] // those of a gzip header's extra field and name: 64 Ki and a few at most
             self.found.push_back(nul);
             self.searched = nul + 1;
             if nul >= p {
@@ -535,14 +539,12 @@ pub(super) fn skip_list(base: &[u8], scan: Scan, streams: &[Stream], skip: &[boo
             break;
         };
         if if skip[k] { c >= s.scanned.start } else { c == s.scanned.start } {
-            if marks.len() == marks.capacity() && marks.len() > isize::MAX.unsigned_abs() / (2 * size_of::<(usize, bool)>()) {
-                return None;
-            }
-            marks.push((j, skip[k]));
+            marks.grown((j, skip[k])).ok()?;
         }
     }
     debug_assert_eq!(marks.iter().filter(|m| !m.1).count(), skip.iter().filter(|&&s| !s).count(), "every kept stream starts at a candidate");
     // Form 0: the kept candidates (the rest skipped).
+    #[allow(clippy::disallowed_methods)] // fewer than the marks, and smaller
     let kept: Vec<usize> = marks.iter().filter(|m| !m.1).map(|m| m.0).collect();
     let mut list = Vec::new();
     write_varint(&mut list, (kept.len() as u64) << 1);
@@ -556,6 +558,7 @@ pub(super) fn skip_list(base: &[u8], scan: Scan, streams: &[Stream], skip: &[boo
     let mut skipping = false;
     for &(j, skipped) in &marks {
         if skipped != skipping {
+            #[allow(clippy::disallowed_methods)] // fewer than the marks, and smaller
             flips.push(j);
             skipping = skipped;
         }
@@ -592,6 +595,7 @@ pub(super) fn read_skips(delta: &[u8], pos: &mut usize, base: &[u8], scan: Scan)
         };
         if flips[f] == j {
             match start.take() {
+                #[allow(clippy::disallowed_methods)] // within the room held
                 Some(from) => ranges.push(from..c),
                 None => start = Some(c),
             }
@@ -600,6 +604,7 @@ pub(super) fn read_skips(delta: &[u8], pos: &mut usize, base: &[u8], scan: Scan)
         j += 1;
     }
     if let Some(from) = start {
+        #[allow(clippy::disallowed_methods)] // within the room held
         ranges.push(from..base.len());
     }
     // Encoders write a list only to skip a stream.
@@ -634,6 +639,7 @@ pub(super) fn skip_flips(delta: &[u8], pos: &mut usize) -> Result<(Vec<usize>, b
             if flips.last() == Some(&at) {
                 flips.pop();
             } else {
+                #[allow(clippy::disallowed_methods)] // within the room held: two an entry and one more
                 flips.push(at);
             }
         };
@@ -653,6 +659,7 @@ pub(super) fn skip_flips(delta: &[u8], pos: &mut usize) -> Result<(Vec<usize>, b
                 return Err(Error::Corrupt);
             }
             at = at.checked_add(run).ok_or(Error::Corrupt)?;
+            #[allow(clippy::disallowed_methods)] // within the room held: one an entry
             flips.push(at);
         }
     }

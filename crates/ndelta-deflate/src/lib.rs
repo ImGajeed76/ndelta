@@ -65,6 +65,10 @@ pub mod zlib;
 /// not given (C17). The half step alone asked past 4/3 GiB for more than a `Vec` holds, and
 /// musl's `malloc` refuses 2 GiB less 4 KiB: every write then grew exactly (council round 13).
 pub(crate) fn make_room<T>(out: &mut alloc::vec::Vec<T>, n: usize) -> Option<()> {
+    #[cfg(test)]
+    if faults::due() {
+        return None;
+    }
     if out.try_reserve(n).is_err() {
         let most = isize::MAX.unsigned_abs() / size_of::<T>().max(1);
         let mut more = (out.capacity() / 2).min(most.saturating_sub(out.len()));
@@ -76,6 +80,36 @@ pub(crate) fn make_room<T>(out: &mut alloc::vec::Vec<T>, n: usize) -> Option<()>
         }
     }
     Some(())
+}
+
+/// Fault injection for the unit tests: the `k`-th [`make_room`] on this thread after
+/// [`faults::fail`] fails, as where a stream's tokens cannot be held (C21).
+#[cfg(test)]
+pub(crate) mod faults {
+    use core::cell::Cell;
+
+    std::thread_local! {
+        static LEFT: Cell<usize> = const { Cell::new(usize::MAX) };
+    }
+
+    /// Fails the `k`-th [`super::make_room`] from now on this thread (0: the next).
+    pub(crate) fn fail(k: usize) {
+        LEFT.with(|l| l.set(k));
+    }
+
+    pub(super) fn due() -> bool {
+        LEFT.with(|l| match l.get() {
+            usize::MAX => false,
+            0 => {
+                l.set(usize::MAX);
+                true
+            }
+            k => {
+                l.set(k - 1);
+                false
+            }
+        })
+    }
 }
 
 /// Why a stream could not be inflated.

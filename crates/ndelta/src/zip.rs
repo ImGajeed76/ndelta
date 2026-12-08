@@ -1,6 +1,7 @@
 //! Zip structure for streams: local headers read as new data arrives, and the base's central
 //! directory, so that a changed entry can be expanded against its counterpart in the base.
 //! The container layer reads local headers too; the rest serves streams (std) only.
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 #![cfg_attr(not(feature = "std"), allow(dead_code))]
 
 use crate::prelude::*;

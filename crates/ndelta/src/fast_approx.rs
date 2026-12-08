@@ -19,6 +19,7 @@
 //! target's page predicts it; an absolute pointer changes by what the last pointer into the
 //! same page changed by. Otherwise a field names a recent difference (as in `approx.rs`) or
 //! codes its bytes. These predictions after Zucchini's reference tables, without parsing code.
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 

@@ -13,6 +13,7 @@
 //! builds from the base, and the decoder writes the rows back into the tables after the rest
 //! of the delta is decoded. Only records whose numbers are written in their shortest form are
 //! taken, so that writing them back gives the same bytes.
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 

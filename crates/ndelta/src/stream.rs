@@ -6,6 +6,7 @@
 //! so the encoder reads only that part of the base (and the page cache holds it). The new
 //! data is read window by window; each window becomes an independent segment, so memory stays
 //! at the index plus a few windows. For a base too large for memory, pass a memory map of it.
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 
@@ -375,8 +376,17 @@ const ARCHIVE_MIN: u64 = if cfg!(test) { 1 << 12 } else { 1 << 20 };
 impl<'a> Walker<'a> {
     fn new(base: &'a [u8], total: usize, options: Options) -> Self {
         let on = options.level > 0 && Options::layer(options.switch(crate::SW_CONTAINERS), options.tuned().level >= 2) && cfg!(feature = "containers");
-        let in_order = if on { crate::zip::central_directory(base) } else { None }.unwrap_or_default();
-        let by_name: HashMap<Vec<u8>, crate::zip::Entry> = in_order.iter().map(|e| (e.name.clone(), e.clone())).collect();
+        let mut in_order = if on { crate::zip::central_directory(base) } else { None }.unwrap_or_default();
+        // Indexed by name where the map can be held, else no index (32-bit targets: past 29 M
+        // records its buckets passed what one allocation holds and it panicked; C20 sweep N8).
+        let mut by_name: HashMap<Vec<u8>, crate::zip::Entry> = HashMap::new();
+        if crate::grow::map_room(&mut by_name, in_order.len()).is_err() {
+            in_order = Vec::new();
+        }
+        for e in &in_order {
+            #[allow(clippy::disallowed_methods)] // within the room made
+            by_name.insert(e.name.clone(), e.clone());
+        }
         Self {
             base,
             total,
@@ -1219,7 +1229,7 @@ fn decode_filtered(
     lim.output(size).map_err(invalid)?;
     let (segment, parts, read) = crate::segment_entries(base.len(), &inner[used..], size);
     choice.apply_limited(base, 0, true, lim).map_err(invalid)?;
-    let filtered = crate::Filtered::new(base, |base| choice.apply(base, 0, false), lim);
+    let filtered = crate::Filtered::new(base, |base| choice.apply_held(base, 0, false), lim);
     let lim = filtered.lim(lim.out);
     let written = match read {
         Ok(()) => undo_in_order(&filtered, choice, &parts, (segment, size), (out, lim), sign),
@@ -1946,6 +1956,37 @@ mod tests {
         out.extend_from_slice(&offset.to_le_bytes());
         out.extend_from_slice(&[0, 0]);
         out
+    }
+
+    /// Each growth of a streaming encode against a zip failed in turn, as on a 32-bit target out of
+    /// room ([`crate::grow::faults`]): the delta still decodes back (C21; C20 sweep N8: the index of
+    /// the base's entries by name).
+    #[cfg(feature = "containers")]
+    #[test]
+    fn failed_growths_give_deltas_that_decode_back() {
+        use crate::grow::faults;
+        let entries = |seed: u64| -> Vec<(String, Vec<u8>)> { (0..4u64).map(|k| (format!("e{k}.txt"), text(3000, seed + k))).collect() };
+        let (b, n) = (entries(1), entries(2));
+        let as_files = |e: &[(String, Vec<u8>)]| -> Vec<u8> { zip(&e.iter().map(|(name, data)| (name.as_str(), &data[..], true)).collect::<Vec<_>>()) };
+        let (base, new) = (as_files(&b), as_files(&n));
+        let options = Options::level(3).threads(1);
+        let encode = || {
+            let mut delta = Vec::new();
+            encode_stream(&base, &new[..], new.len() as u64, &mut delta, options).unwrap();
+            delta
+        };
+        faults::fail(usize::MAX);
+        let _ = encode();
+        let (growths, _) = faults::seen();
+        assert!(growths > 0);
+        for k in 0..growths {
+            faults::fail(k);
+            let delta = encode();
+            faults::fail(usize::MAX);
+            let mut back = Vec::new();
+            decode_stream(&base, &delta[..], &mut back, DecodeOptions::default()).unwrap();
+            assert!(back == new, "growth {k}");
+        }
     }
 
     /// Text of numbered lines of pseudo-random words.

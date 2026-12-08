@@ -1,5 +1,6 @@
 //! Stand-ins for the DEX and Java class maps where the `jvm` feature is off: nothing is a
 //! DEX or class file to the encoder, and the decoder refuses deltas that remap them.
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::Error;
 use crate::prelude::*;

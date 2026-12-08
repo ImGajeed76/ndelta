@@ -7,6 +7,7 @@
 //! candidate as one symbol whose frequency is a learned weight of the candidate's cell (the
 //! byte before it equal to the one before the copy or not, its class and that of its first
 //! byte); with no signal the weights stay equal and the code is the direct one.
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 /// Raw bits of a distance coded by weight (the others stay direct).
 pub(crate) const LOW_BITS: u32 = 4;

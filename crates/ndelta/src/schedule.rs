@@ -1,5 +1,6 @@
 //! Decode scheduling: threads for a delta's segments from the model of its decoding work, and
 //! the options a decode runs under on this thread (threads, memory, read-ahead).
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 #[allow(clippy::wildcard_imports)] // a part of the parent module, split by topic
 use super::*;

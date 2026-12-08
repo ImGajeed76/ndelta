@@ -29,6 +29,7 @@
 //! per byte, so unchanged stretches cost neither bits nor decoding time. Usually it needs no
 //! number: the next record starts where the base next holds the bytes around the last
 //! cluster's first change (in a tar, the next header), and one bit says so.
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 

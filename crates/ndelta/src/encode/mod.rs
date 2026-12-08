@@ -3,6 +3,7 @@
 //! (memory reused across encodes), [`parse`] (the parsers), [`shared`] (one encode's shared
 //! state and its segments), [`ops`] (operations after the parse), [`classify`] (what data looks
 //! like), [`price`] (choosing a coding by size and decoding time), [`write`] (the layouts).
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 use crate::codec::{

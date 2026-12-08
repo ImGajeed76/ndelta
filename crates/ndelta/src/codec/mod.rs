@@ -4,6 +4,7 @@
 //! base copy ended, so a copy at the cursor (`Rep(0)`) is the cheapest operation,
 //! jumps back to recently used cursors come next, and fresh base offsets are coded
 //! as a signed distance from the cursor rather than as absolute positions.
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 

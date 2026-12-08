@@ -11,6 +11,8 @@
 //! runs on one thread and has no streaming functions.
 
 #![no_std]
+// Growth the input decides goes through `grow` (C21, `clippy.toml`): the plain forms refused here.
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
 extern crate alloc;
 // Research code and tests print and keep per-thread counts with `std`'s macros.
@@ -75,6 +77,7 @@ mod fast2;
 mod fast_approx;
 mod fast_tables;
 mod filter;
+mod grow;
 mod fse;
 #[cfg(ndelta_research)]
 #[doc(hidden)]
@@ -1212,15 +1215,13 @@ pub(crate) fn room<T>(len: usize) -> Result<Vec<T>, Error> {
 }
 
 /// Room for `count` elements of `T`, reserved exactly, or too large where they are more than a
-/// `Vec` holds: a count a delta or a base declares, before anything else bounds it (on 32-bit
-/// targets 16-byte entries counted by a 128 MiB delta asked for 2 GiB and panicked with
-/// "capacity overflow"; council round 14). Memory the system cannot give aborts, as anywhere.
+/// `Vec` holds or the system gives: a count a delta or a base declares, before anything else
+/// bounds it (on 32-bit targets 16-byte entries counted by a 128 MiB delta asked for 2 GiB and
+/// panicked with "capacity overflow"; council round 14). [`room`] by another name (C21: one
+/// contract, no abort where the memory cannot be had).
 #[inline]
 pub(crate) fn held<T>(count: usize) -> Result<Vec<T>, Error> {
-    if count > isize::MAX.unsigned_abs() / size_of::<T>().max(1) {
-        return Err(Error::TooLarge);
-    }
-    Ok(Vec::with_capacity(count))
+    room(count)
 }
 
 /// `n` times `k` in 64 bits: a length times a share or a margin, as the encoder's decisions
@@ -1332,6 +1333,7 @@ fn walk(base_len: usize, delta: &[u8], mut names: Option<&mut Vec<String>>) -> R
     if check.is_some()
         && let Some(names) = names.as_deref_mut()
     {
+        #[allow(clippy::disallowed_methods)] // one
         names.push("check value".into());
     }
     // What the decoders refuse of layers inside layers is refused, below a history layer too
@@ -1347,6 +1349,7 @@ fn walk(base_len: usize, delta: &[u8], mut names: Option<&mut Vec<String>>) -> R
         back = refs.iter().copied().max().unwrap_or(1);
         if let Some(names) = names.as_deref_mut() {
             let refs: Vec<String> = refs.iter().map(|r| alloc::format!("{r}")).collect();
+            #[allow(clippy::disallowed_methods)] // one
             names.push(alloc::format!("history (versions {} back)", refs.join(", ")));
         } else if !inner.is_empty() {
             match headers_len(None, inner) {
@@ -1378,6 +1381,7 @@ fn walk(base_len: usize, delta: &[u8], mut names: Option<&mut Vec<String>>) -> R
 /// Adds `feature` to `features` unless it is there.
 fn need(features: &mut Vec<&'static str>, feature: &'static str) {
     if !features.contains(&feature) {
+        #[allow(clippy::disallowed_methods)] // each feature once: ten at most
         features.push(feature);
     }
 }
@@ -1392,6 +1396,7 @@ fn layer_chain(base_len: usize, mut d: &[u8], mut names: Option<&mut Vec<String>
     macro_rules! name {
         ($layer:expr) => {
             if let Some(names) = names.as_deref_mut() {
+                #[allow(clippy::disallowed_methods)] // a name a layer: layers nest a few deep at most (`layers::check_delta`)
                 names.push($layer);
             }
         };
@@ -1784,6 +1789,7 @@ impl Encoder {
             Ok(delta) => {
                 if out.capacity() >= delta.len() {
                     out.clear();
+                    #[allow(clippy::disallowed_methods)] // within its room, the delta made
                     out.extend_from_slice(&delta);
                 } else {
                     *out = delta;

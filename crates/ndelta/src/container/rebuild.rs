@@ -1,4 +1,5 @@
 //! Deflate streams rebuilt: zlib's settings, corrections, or a base stream followed.
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 #[allow(clippy::wildcard_imports)] // a part of the parent module, split by topic
 use super::*;
@@ -530,7 +531,10 @@ fn zlib_rebuild(plain: &[u8], recipe: Recipe, (max_out, threads): (usize, usize)
     // Four pieces a thread: pieces deflate at different speeds, and the last to finish
     // decided (a 1.7 GB tar: 10.6 -> 10.2 s with one a thread).
     let piece = plain.len().div_ceil(threads.saturating_mul(crate::tune::get("DEFLATE_PIECES", 4))).max(PARALLEL_DEFLATE / 2);
-    Some(ndelta_deflate::zlib::deflate_parallel(plain, recipe.settings, piece, |n, f| crate::parallel(n, threads, f)))
+    // Where the pieces' joined tokens cannot be held (32-bit targets: from 343 MiB of plain text
+    // on; C20 sweep N9), on one thread: the same bytes, written as they are made.
+    ndelta_deflate::zlib::deflate_parallel_within(plain, recipe.settings, piece, |n, f| crate::parallel(n, threads, f))
+        .or_else(|| ndelta_deflate::zlib::deflate_recipe_bounded(plain, recipe, max_out))
 }
 
 /// A deflate stream rebuilt from its plain text and corrections (guessing from `base`), capped

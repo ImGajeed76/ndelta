@@ -3,6 +3,7 @@
 //! Each harness verifies the real production function (not a copy) for all inputs up to a stated
 //! bound. `kani::assume` is used only for preconditions guaranteed by the callers, with the caller
 //! named in a comment.
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 use crate::{BitReader, Error, SPLICE_REMOVED_K, fast, fse, rans, raw, rc, read_varint, splice_header, write_varint};

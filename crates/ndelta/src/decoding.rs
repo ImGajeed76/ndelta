@@ -1,5 +1,6 @@
 //! Decoding: a delta's layers by their first byte, a core delta's segments over threads, and
 //! splices.
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 #[allow(clippy::wildcard_imports)] // a part of the parent module, split by topic
 use super::*;
@@ -244,12 +245,13 @@ pub(crate) fn decode_one_mut(base: &mut [u8], delta: &[u8], lim: Lim<'_>) -> Res
         if filter::in_place(choice.filter) && inner.first().is_some_and(|&b| is_core(b)) {
             #[cfg(ndelta_knobs)]
             let base_len = base.len();
+            // Where its tables hold (C20 sweep N3): then it is not left part rewritten.
+            choice.holds(base, true)?;
             // The filter's scratch, held while the base is filtered: it is undone (and its scratch
-            // made again) once the inner delta is decoded. Applied as anywhere else, where its
-            // tables hold (C20 sweep N3), the scratch held here.
+            // made again) once the inner delta is decoded.
             let held = lim.hold(choice.scratch(base, lim))?;
-            choice.apply_limited(base, 0, true, Lim::none(usize::MAX))?;
-            let filtered = Filtered::new(base, |base| choice.apply(base, 0, false), held.lim(lim.out));
+            choice.apply_held(base, 0, true);
+            let filtered = Filtered::new(base, |base| choice.apply_held(base, 0, false), held.lim(lim.out));
             let out = decode_one(&filtered, inner, filtered.lim(lim.out));
             drop(filtered);
             drop(held);

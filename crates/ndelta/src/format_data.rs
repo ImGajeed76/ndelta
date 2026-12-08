@@ -3,6 +3,7 @@
 //! formats (research/format-data/README.md). The test holds the bundle and FORMAT.md's SHA-256
 //! lines to the code's tables, so they cannot drift apart; test builds only, nothing of this is
 //! in the decoder.
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 use core::fmt::Write as _;

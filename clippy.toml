@@ -1,0 +1,19 @@
+# Growth whose size the input decides goes through `ndelta::grow` (C21): fallible by type, free on
+# 64-bit targets, `TooLarge` on 32-bit ones. The plain forms are refused in the library crates
+# (`#![deny(clippy::disallowed_methods)]` there); a growth bounded otherwise (a constant, a buffer
+# already held) stays plain with an `#[allow]` saying why, and modules not yet converted allow
+# them as a whole, saying so. Tests, the CLI, research and fuzzing code allow them (workspace
+# lints).
+disallowed-methods = [
+    { path = "alloc::vec::Vec::push", reason = "input-driven growth goes through crate::grow; bounded growth says why in an #[allow]" },
+    { path = "alloc::vec::Vec::extend_from_slice", reason = "input-driven growth goes through crate::grow; bounded growth says why in an #[allow]" },
+    { path = "alloc::vec::Vec::extend_from_within", reason = "input-driven growth goes through crate::grow; bounded growth says why in an #[allow]" },
+    { path = "alloc::vec::Vec::with_capacity", reason = "input-driven room goes through crate::grow::with_room or crate::room; bounded room says why in an #[allow]" },
+    { path = "alloc::vec::Vec::reserve", reason = "input-driven room goes through crate::grow; bounded room says why in an #[allow]" },
+    { path = "alloc::vec::Vec::reserve_exact", reason = "input-driven room goes through crate::room; bounded room says why in an #[allow]" },
+    { path = "alloc::vec::Vec::resize", reason = "input-driven growth goes through crate::grow; bounded growth says why in an #[allow]" },
+    { path = "alloc::vec::Vec::insert", reason = "input-driven growth goes through crate::grow; bounded growth says why in an #[allow]" },
+    { path = "alloc::collections::VecDeque::push_back", reason = "input-driven growth goes through crate::grow; bounded growth says why in an #[allow]" },
+    { path = "alloc::collections::VecDeque::push_front", reason = "input-driven growth goes through crate::grow; bounded growth says why in an #[allow]" },
+    { path = "alloc::vec::from_elem", reason = "vec![x; n] with an input-driven n goes through crate::room or crate::zeroed; a bounded n says why in an #[allow]" },
+]

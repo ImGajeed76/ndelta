@@ -1,5 +1,6 @@
 //! What all windows and segments of one encode share ([`Shared`]): the indexes, the suffix
 //! array, the plan of windows and threads, and coding each segment.
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 #[allow(clippy::wildcard_imports)] // a part of the parent module, split by topic
 use super::*;

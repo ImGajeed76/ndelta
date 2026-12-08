@@ -3,6 +3,7 @@
 //! for every layer that hands an inner decode a base other than the caller's bytes untouched
 //! (made) and every one that passes its own base through (kept). Without the mark, a container
 //! inside a made base expands its streams outside the memory limit.
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::Version;
 use crate::prelude::*;

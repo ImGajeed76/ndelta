@@ -1,4 +1,5 @@
 //! Probability models shared by the encoder and decoder.
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 

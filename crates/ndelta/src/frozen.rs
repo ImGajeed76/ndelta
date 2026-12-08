@@ -8,6 +8,7 @@
 //!
 //! A unit test, not an integration test, so that it can see which values each decode reads
 //! ([`crate::trace`], test builds only).
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 

@@ -1,5 +1,6 @@
 //! Encoding a container delta: both sides scanned, the streams to expand chosen, the header,
 //! maps and skips written.
+#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 #[allow(clippy::wildcard_imports)] // a part of the parent module, split by topic
 use super::*;
