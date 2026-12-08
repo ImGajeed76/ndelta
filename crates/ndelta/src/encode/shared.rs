@@ -1461,6 +1461,8 @@ impl<'a> Shared<'a> {
             big
         }
         .min(count.next_power_of_two().ilog2());
+        // 32-bit targets: no group longer than its tables hold (`crate::stream_held`).
+        let shift = if crate::stream_held(new.len()) { shift } else { shift.min(crate::HELD_SEGMENT_LOG.saturating_sub(segment.ilog2())) };
         let g = 1usize << shift;
         let groups = count.div_ceil(g);
         let (joined, joined_timed): (Vec<_>, Vec<_>) = crate::parallel(groups, threads, |k| {

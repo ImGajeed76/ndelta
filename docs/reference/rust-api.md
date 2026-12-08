@@ -113,7 +113,7 @@ Const builders clamp into each limit's range; `set` refuses values outside it. S
 | `suffix_array_budget(Option<usize>)` (`suffix-array-budget`) | `96 MiB` | any, `None` |
 | `index_bits(u32)` (`index-bits`) | `26` | `16`–`30` (32-bit: `26`) |
 | `stream_window(Option<usize>)` (`stream-window`) | `2 GiB` | `>= 1 MiB`, `None` |
-| `stream_segment_log(u32)` (`stream-segment-log`) | `23` (`8 MiB`) | `16`–`30` (32-bit: `26`) |
+| `stream_segment_log(u32)` (`stream-segment-log`) | `23` (`8 MiB`) | `16`–`30` (32-bit: `25`) |
 | `archive_stream_from(Option<usize>)` (`archive-stream-from`) | `1 GiB` | any, `None` |
 | `one_stream_max(Option<usize>)` (`one-stream-max`) | `32 MiB` | any, `None` |
 | `self_stream_max(Option<usize>)` (`self-stream-max`) | `8 MiB` | any, `None` |

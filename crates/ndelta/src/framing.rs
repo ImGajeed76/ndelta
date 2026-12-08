@@ -234,6 +234,20 @@ pub(crate) const JOIN_MARGIN: usize = 100;
 /// The same for binary data, whose parse is slower and gains from more threads.
 pub(crate) const MIN_BINARY_SEGMENT_LOG: u32 = 20;
 
+/// Whether the encoder codes `len` bytes as one stream where it pays: on 32-bit targets only up
+/// to what its tables hold. They take at most 48 bytes a byte (the fast layout's items,
+/// `fast::write_ops`: five an operation and one a literal, 8 bytes each, and an operation covers
+/// a byte at least), so past `isize::MAX / 48` (44 MB) they could ask for more than a `Vec` holds
+/// ("capacity overflow": 300 MB of text at level 3, C20 sweep N11; the parse's operations at
+/// levels 5-6, N12). Longer data is coded in segments of at most `1 << HELD_SEGMENT_LOG` bytes
+/// and never joined. 64-bit targets hold any stream: nothing changes there.
+pub(crate) const fn stream_held(len: usize) -> bool {
+    usize::BITS > 32 || len <= isize::MAX as usize / 48
+}
+
+/// The largest segment where a stream is not held ([`stream_held`]): 32 MiB on 32-bit targets.
+pub(crate) const HELD_SEGMENT_LOG: u32 = (isize::MAX as usize / 48).ilog2();
+
 pub(crate) fn size_diff(base: &[u8], new: &[u8]) -> u64 {
     size_diff_of(base.len() as u64, new.len() as u64)
 }

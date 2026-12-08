@@ -475,6 +475,8 @@ fn all_units() -> Vec<Unit> {
     units.push(FONTS);
     #[cfg(feature = "containers")]
     units.push(NUL_RUNS);
+    #[cfg(feature = "zstd")]
+    units.push(ZSTD_SIGNATURES);
     units
 }
 
@@ -511,4 +513,38 @@ fn edited_text_encodes_in_linear_memory() {
 #[test]
 fn constant_histories_push_in_linear_memory() {
     linear(&HISTORY);
+}
+
+/// `units` * 4 KiB of zstd frame signatures back to back, and a NUL (data without control bytes
+/// has no containers looked for), at level 3 on two threads: the container scan tried each
+/// ahead on its other threads, its lists holding 170 bytes a signature without a memory limit
+/// (160 MB held 6.8 GB; C19).
+#[cfg(feature = "zstd")]
+const ZSTD_SIGNATURES: Unit = Unit {
+    label: "zstd signatures",
+    make: |units| (Vec::new(), zstd_signatures(units)),
+    encode: |b, n| ndelta::encode_with(b, n, ndelta::Options::level(3).threads(2)),
+};
+
+#[cfg(feature = "zstd")]
+fn zstd_signatures(units: usize) -> Vec<u8> {
+    let mut data = [0x28, 0xb5, 0x2f, 0xfd].repeat(units * 1024);
+    data.push(0);
+    data
+}
+
+/// [`ZSTD_SIGNATURES`] at 1, 4 and 16 MiB: the lists of signatures tried ahead hold at most 4
+/// times the data, and the whole encode 16 bytes a byte (56 MB held for 1 MiB before).
+#[cfg(feature = "zstd")]
+#[test]
+fn signatures_tried_ahead_hold_at_most_4_times_the_data() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for units in [256, 1024, 4096] {
+        let (base, new) = (ZSTD_SIGNATURES.make)(units);
+        let (delta, peak, _) = measured(|| (ZSTD_SIGNATURES.encode)(&base, &new));
+        assert_eq!(ndelta::decode(&base, &delta).unwrap(), new);
+        assert!(peak <= 16 * new.len() + (32 << 20), "{units} units: {peak} bytes held for {} bytes", new.len());
+    }
 }

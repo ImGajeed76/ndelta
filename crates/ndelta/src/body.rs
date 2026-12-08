@@ -157,8 +157,14 @@ pub(crate) fn encode_raw(base: &[u8], new: &[u8], options: Options, whole: bool)
     };
     let (plan, missing) = if textual { shared.work_threads(new, plan) } else { (shared.binary_work_threads(new, plan), 0) };
     let min_log = if textual { MIN_SEGMENT_LOG } else { MIN_BINARY_SEGMENT_LOG };
-    let segment = 1usize << (new.len() / (2 * plan).max(1)).max(1).ilog2().max(min_log);
-    let split = plan > 1 && new.len() >= 2 * segment;
+    let mut segment_log = (new.len() / (2 * plan).max(1)).max(1).ilog2().max(min_log);
+    // 32-bit targets: no stream longer than its tables hold ([`stream_held`]).
+    let held = stream_held(new.len());
+    if !held {
+        segment_log = segment_log.min(HELD_SEGMENT_LOG);
+    }
+    let segment = 1usize << segment_log;
+    let split = !held || plan > 1 && new.len() >= 2 * segment;
     // Text the level would parse as one stream, parsed instead in windows that also copy from
     // the new data before them, as level 1 does where that pays ([`prefixed_text`]), and
     // written as one stream.
@@ -240,8 +246,14 @@ fn code(
     if !textual && shared.small_binary_segments() {
         segment_log = min_log;
     }
+    // 32-bit targets: data longer than one stream's tables hold is coded in segments that hold
+    // theirs, and never joined ([`stream_held`]).
+    let held = stream_held(new.len());
+    if !held {
+        segment_log = segment_log.min(HELD_SEGMENT_LOG);
+    }
     let segment = 1usize << segment_log;
-    let one_stream = new.len() >= 2 * segment && shared.one_stream(new, textual, segment);
+    let one_stream = held && new.len() >= 2 * segment && shared.one_stream(new, textual, segment);
     // Binary data the level would code as one stream is coded so only, not also in the plan's
     // segments to keep the smaller: with 8 logical jobs one thread coded both, and the stream
     // won on most pairs (tuning executables at levels 4-6: 1.51-1.69x the encode instructions
@@ -254,14 +266,14 @@ fn code(
     // its work pays for, each window copying also from the new data before it, as one stream,
     // where each window's parse pays for that (not light edits: 22 MB of JSON at level 3,
     // 3,588 bytes as one stream, 4,220 so).
-    let prefixed = (textual && !one_stream && new.len().div_ceil(segment) <= SEGMENTS_PER_THREAD)
+    let prefixed = (held && textual && !one_stream && new.len().div_ceil(segment) <= SEGMENTS_PER_THREAD)
         .then(|| prefixed_text(new, shared, (plan, threads), missing))
         .flatten();
     if let Some(((body, layout), prefixed_time)) = prefixed {
         coded_header(&mut coded, base, new, layout_code(layout));
         coded.extend_from_slice(&body);
         time = prefixed_time;
-    } else if plan > 1 && new.len() >= 2 * segment && textual && !one_stream {
+    } else if held && plan > 1 && new.len() >= 2 * segment && textual && !one_stream {
         // Text is parsed in windows on all threads, then coded both ways: as independent
         // segments (decoded in parallel) and as one stream, whose model keeps learning across
         // the windows. One stream must be clearly smaller to give up parallel decoding.
@@ -299,9 +311,9 @@ fn code(
             coded = segmented;
             time = windows.times.1;
         }
-    } else if ((plan > 1 && (!one_stream || !textual))
-        || (shared.small_binary_segments() && !textual))
-        && new.len() >= 2 * segment
+    } else if !held
+        || ((plan > 1 && (!one_stream || !textual)) || (shared.small_binary_segments() && !textual))
+            && new.len() >= 2 * segment
     {
         (coded, time) = binary_segments(base, new, shared, (plan, threads), segment_log, one_stream);
     } else {
@@ -442,6 +454,7 @@ fn binary_segments(
     // Research (`NDT_BINWIN=2`): at any segment count, the sizes printed.
     let every = tune::get("BINWIN", 1) == 2;
     if !one_stream
+        && stream_held(new.len())
         && (count <= SEGMENTS_PER_THREAD || every)
         && shared.binary_window_prefix()
         && times(coded.len(), encode::PREFIX_NEW_SHARE) >= new.len() as u64
@@ -482,4 +495,48 @@ fn binary_segments(
         }
     }
     (coded, chosen_time)
+}
+
+#[cfg(test)]
+mod tests {
+    /// `len` bytes of printable text that repeats little: most of it literals.
+    #[cfg(target_pointer_width = "32")]
+    fn unmatched_text(len: usize) -> crate::Vec<u8> {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut text = crate::Vec::with_capacity(len + 8);
+        while text.len() < len {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            text.extend(x.to_le_bytes().map(|b| if b % 64 == 0 { b'\n' } else { b' ' + b % 95 }));
+        }
+        text.truncate(len);
+        text
+    }
+
+    /// The rule's bound: a stream of `isize::MAX / 48` bytes is held, one a byte longer only on
+    /// 64-bit targets, and the segments of data past it are held (C20 sweep N11, N12).
+    #[test]
+    fn streams_are_held_up_to_48_bytes_a_byte() {
+        let most = isize::MAX as usize / 48;
+        assert!(crate::stream_held(most));
+        assert_eq!(crate::stream_held(most + 1), cfg!(target_pointer_width = "64"));
+        assert!(crate::stream_held(1 << crate::HELD_SEGMENT_LOG));
+        assert!(1usize << (crate::HELD_SEGMENT_LOG + 1) > most);
+        #[cfg(target_pointer_width = "32")]
+        assert_eq!(crate::HELD_SEGMENT_LOG, 25);
+    }
+
+    /// 300 MB of text that repeats little, at level 3: its joined stream's items (8 bytes a
+    /// literal) are more than a `Vec` holds on 32-bit targets ("capacity overflow" before; C20
+    /// sweep N11). Run alone (`--ignored`).
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    #[ignore = "300 MB of text, 2.4 GB asked for before the fix: run alone"]
+    fn text_past_what_one_stream_holds_is_coded_in_segments() {
+        let new = unmatched_text(300 << 20);
+        let delta = crate::encode_with(&[0u8; 0][..], &new, crate::Options::level(3).threads(2));
+        assert!(delta.len() < new.len());
+        assert_eq!(crate::decode(&[0u8; 0][..], &delta), Ok(new));
+    }
 }

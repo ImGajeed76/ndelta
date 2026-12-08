@@ -66,5 +66,5 @@ Missing decoder features return `Error::MissingFeature("<name>")` on deltas usin
 
 - **Targets:** 64-bit, 32-bit (`i686`), `wasm32`, bare-metal `no_std` + `alloc` (tested: `x86_64-unknown-none`).
 - **`no_std` and `wasm32`:** Disable `std` (including `wasm32-unknown-unknown`); requires `alloc`, single-threaded, in-memory only.
-- **32-bit limits:** Address-space caps (~1.3 GB level 1, ~0.9 GB level 3, ~0.2 GB level 5); larger inputs return `Error::TooLarge` (no truncation). `index-bits` and `stream-segment-log` cap at `26`, and expanded streams stay at 256 MiB even with `--big-streams` ([Limits](./limits.md)).
+- **32-bit limits:** Address-space caps (~1.3 GB level 1, ~0.9 GB level 3, ~0.2 GB level 5); larger inputs return `Error::TooLarge` (no truncation). `index-bits` caps at `26` and `stream-segment-log` at `25`, and expanded streams stay at 256 MiB even with `--big-streams` ([Limits](./limits.md)).
 - **Reproducibility:** Same inputs, level, and options yield byte-identical deltas across architectures, `std`/`no_std`, and `--threads`/`Options::threads` counts (fixed 8-job segment layout on large inputs).

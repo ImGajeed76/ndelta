@@ -72,10 +72,10 @@ pub(crate) const BASE64_SHARE: usize = 32;
 pub(crate) const SUFFIX_ARRAY_MAX: usize = (1 << 30) - 1;
 /// Ranges that hold allocations or segment arithmetic within the address space: index tables
 /// of `2^bits` positions, streamed segments of `2^log` bytes (32-bit targets: 256 MiB tables,
-/// 64 MiB segments).
+/// 32 MiB segments, the longest stream whose tables a `Vec` holds, `crate::stream_held`).
 const WIDE: bool = usize::BITS > 32;
 const INDEX_BITS_MAX: u64 = if WIDE { 30 } else { 26 };
-const SEGMENT_LOG_MAX: u64 = if WIDE { 30 } else { 26 };
+const SEGMENT_LOG_MAX: u64 = if WIDE { 30 } else { crate::HELD_SEGMENT_LOG as u64 };
 
 const M: u64 = 1 << 20;
 const G: u64 = 1 << 30;
@@ -185,7 +185,7 @@ impl Limits {
     }
 
     /// The stream encoder codes the new data in segments of `2^log` bytes (default 23: 8 MiB;
-    /// 16 to 30, on 32-bit targets to 26), each with its own layout, coded on all threads and
+    /// 16 to 30, on 32-bit targets to 25), each with its own layout, coded on all threads and
     /// decoded the same way; new data shorter than two segments is coded in memory. Larger
     /// segments copy across more data and hold more memory a thread.
     #[must_use]
