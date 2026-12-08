@@ -429,25 +429,36 @@ impl<'a> Dict<'a> {
         let limited = room != usize::MAX;
         let capacity = base.len() / 32 + 64;
         // Without a limit room for a word every 8 bytes, grown by doubling (to 4 times that at
-        // most), unless that passes what a `Vec` holds: then room for all, made once (32-bit
-        // targets, 512 MiB of text and more: doubling panicked with "capacity overflow", council
-        // round 14, Neon M2).
+        // most), unless that passes what a `Vec` holds (32-bit targets, 512 MiB of text and more:
+        // doubling panicked with "capacity overflow", council round 14, Neon M2): then room for
+        // half of all a base may hold (a word of 3 bytes and a byte between), which one doubling
+        // holds, and past what that doubling holds in a `Vec` (1 GiB of text), all, made once,
+        // else too large. Round 14's room for all from 512 MiB on refused texts that the doubling
+        // from a word every 8 bytes held (council round 15, Sol M4).
         let all = base.len() / (MIN_WORD + 1) + 1;
-        let most = if limited || base.len() / 8 > isize::MAX.unsigned_abs() / 32 { all } else { base.len() / 8 };
-        // Past 256 MiB of text (32-bit targets) its tables, charged in all, are kept within what a
-        // `Vec` holds: past 2^26 words the entries' doubling and past 2^27 slots the keys' panicked
-        // (council round 14, Neon M2). Below, the most words a text holds keep each table in it
-        // and the charges in 32 bits.
-        let room = if base.len() > isize::MAX.unsigned_abs() / 8 { room.min(isize::MAX.unsigned_abs()) } else { room };
+        let most = if limited || all >= isize::MAX.unsigned_abs() / 8 {
+            all
+        } else if base.len() / 8 > isize::MAX.unsigned_abs() / 32 {
+            all.div_ceil(2)
+        } else {
+            base.len() / 8
+        };
         // Keys and slots, 12 bytes a slot, and the occurrences.
         let mut taken = (capacity * 2).next_power_of_two().max(64).saturating_mul(12).saturating_add(most.saturating_mul(8));
-        if taken > room {
+        if taken > room || most > isize::MAX.unsigned_abs() / 8 {
             return Err(Error::TooLarge);
         }
         let mut table = Table::with_capacity(capacity);
         // Where each word of the base is and its entry, for rewriting the base without looking
         // its words up again. Code bytes are never word bytes: only the others count as used.
-        let mut occurrences: Vec<(u32, u32)> = crate::held(most)?;
+        let mut occurrences: Vec<(u32, u32)> = Vec::with_capacity(most);
+        // Past 256 MiB of text (32-bit targets) the tables grow within the caller's room and,
+        // beyond what they took first, within what a `Vec` holds: past 2^26 words the entries'
+        // doubling and past 2^27 slots the keys' panicked (council round 14, Neon M2). Round 14
+        // charged all the room against what one `Vec` holds, which refused texts the caller's room
+        // held (council round 15, Sol M4). Below, the most words a text holds keep each table in
+        // it and the charges in 32 bits.
+        let room = if base.len() > isize::MAX.unsigned_abs() / 8 { room.min(taken.saturating_add(isize::MAX.unsigned_abs())) } else { room };
         let mut used = [false; 256];
         let mut over = false;
         scan(
@@ -923,17 +934,19 @@ pub fn research_features(base: &[u8], new: &[u8]) -> Vec<f64> {
 mod tests {
     use super::*;
 
-    /// A text of 512 MiB has its dictionary refused as too large on 32-bit targets: its tables
-    /// and rewritten text pass what a `Vec` holds in all (its occurrences of 2^27 words, doubled,
-    /// asked for 2 GiB and panicked with "capacity overflow"; council round 14, Neon M2). The
-    /// encoder skips the layer then, as past a memory limit. Address space and 0.5 GB: run alone
-    /// (`--ignored`).
+    /// A text of 512 MiB of 2^27 + 1 short words has its dictionary on 32-bit targets: its
+    /// occurrences start at half of all a text may hold and double once within what a `Vec`
+    /// holds (doubled from a word every 8 bytes, they asked for 2 GiB and panicked with
+    /// "capacity overflow", council round 14, Neon M2; round 14 then refused the dictionary,
+    /// council round 15, Sol M4). About 2.3 GB: run alone (`--ignored`).
     #[cfg(target_pointer_width = "32")]
     #[test]
-    #[ignore = "1.6 GB: run alone"]
-    fn texts_past_what_their_tables_can_hold_are_too_large() {
-        let base = b"aaa ".repeat((1 << 27) + 1);
-        assert!(matches!(Dict::within(&base, usize::MAX), Err(Error::TooLarge)));
+    #[ignore = "2.3 GB: run alone"]
+    fn texts_of_512_mib_of_short_words_have_their_dictionary() {
+        let words = (1 << 27) + 1;
+        let base = b"aaa ".repeat(words);
+        let (dict, rewritten) = Dict::within(&base, usize::MAX).expect("held").expect("a dictionary");
+        assert_eq!((dict.two, rewritten.len()), (0, 2 * words));
     }
 
     /// Bytes of words: 1 letters and `_`, 2 digits (a run with a digit is no word: numbers,
@@ -1082,5 +1095,21 @@ mod tests {
         assert!(dict.restore(&[dict.escape], 1).is_err());
         assert!(dict.restore(&[prefix, 255], 10).is_err());
         assert!(dict.restore(b"abc", 4).is_err());
+    }
+
+    /// A text of 768 MiB of long words, fewer than one every 8 bytes, has its dictionary on
+    /// 32-bit targets, as it had before council round 14: its occurrences start at a word every
+    /// 8 bytes and grow at most once within what a `Vec` holds, and the caller's room is the
+    /// tables' (round 14's fix refused it, reserving room for a word every 4 bytes and charging
+    /// all the tables against what one `Vec` holds; council round 15, Sol M4). 3 GB of address
+    /// space, 0.9 GB written: run alone (`--ignored`).
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    #[ignore = "3 GB of address space: run alone"]
+    fn long_words_past_512_mib_have_their_dictionary() {
+        let sentence: Vec<u8> = (0..100u32).flat_map(|k| (0..60u32).map(move |i| b'a' + ((k * 7 + i) % 26) as u8).chain(*b" ")).collect();
+        let base = sentence.repeat((768 << 20) / sentence.len());
+        let made = Dict::within(&base, usize::MAX);
+        assert!(matches!(made, Ok(Some(_))), "{:?}", made.map(|d| d.is_some()));
     }
 }
