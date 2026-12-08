@@ -1434,6 +1434,26 @@ mod tests {
             assert_eq!(crate::decode(&base_zero, &delta).unwrap(), new_zero);
         }
     }
+
+    /// A base of 2^26 + 1 empty IDAT chunks (768 MiB): its chunk index cannot be held on 32-bit
+    /// targets, so no container is coded against it, no stream found either side (the base's
+    /// scan failed, its streams were taken as none while the new data's PNG streams set the
+    /// flag, and the decoder, scanning the base the same way, refused the delta as too large;
+    /// council round 15, Sol S1). 2 GB: run alone (`--ignored`).
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    #[ignore = "2 GB: run alone"]
+    fn bases_whose_png_chunks_cannot_be_held_are_not_scanned_for_images() {
+        let mut base = vec![0u8; 8 + 12 * ((1 << 26) + 1)];
+        base[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        for chunk in base[8..].as_chunks_mut::<12>().0 {
+            chunk[4..8].copy_from_slice(b"IDAT");
+        }
+        let new = png(&text(31, 120_000), 8192);
+        let (found, base_streams, scan) = super::scan_both(&base, &new, super::Scan { png: true, ..Default::default() }, 1);
+        assert!(found.is_empty() && base_streams.is_empty(), "{} streams, PNG flag {}", found.len(), scan.png);
+    }
+
 }
 
 /// Research (`ndelta_knobs`): each rebuilt piece's model inputs as the encoder priced them (printed in

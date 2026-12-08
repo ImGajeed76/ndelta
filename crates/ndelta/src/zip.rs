@@ -121,6 +121,9 @@ pub(crate) fn central_directory(data: &[u8]) -> Option<Vec<Entry>> {
                 }
             }
         }
+        // Grown as the push grows it, where that can be had: else no index (32-bit targets: 2^25
+        // entries, 44 bytes each, doubled past what a `Vec` holds; council round 15, Sol L1).
+        entries.try_reserve(1).ok()?;
         entries.push(Entry { name, header, method: u16_at(rec, 10)?, crc: u32_at(rec, 16)?, compressed, size });
         at = at.checked_add(46 + name_len + extra_len + comment_len)?;
     }
@@ -228,5 +231,30 @@ mod tests {
         buf2.extend_from_slice(&u32::MAX.to_le_bytes());
         buf2.extend_from_slice(&[0, 0]);
         assert_eq!(central_directory(&buf2), None);
+    }
+
+    /// A ZIP64 central directory of 2^25 + 1 records (1.5 GiB): its entries (44 bytes each on
+    /// 32-bit targets, doubled: 2.75 GiB) cannot be held, so the directory gives no index and the
+    /// segmented path goes on (it panicked with "capacity overflow"; council round 15, Sol L1).
+    /// 1.5 GiB written, 2.9 GiB before the fix: run alone (`--ignored`).
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    #[ignore = "2.9 GB: run alone"]
+    fn central_directories_past_what_a_vec_holds_give_no_index() {
+        let count = (1usize << 25) + 1;
+        let dir = 46 * count;
+        let (locator, end) = (dir + 56, dir + 76);
+        let mut data = alloc::vec![0u8; end + 22];
+        for record in data[..dir].as_chunks_mut::<46>().0 {
+            record[..4].copy_from_slice(CENTRAL);
+        }
+        data[dir..dir + 4].copy_from_slice(END64);
+        data[dir + 32..dir + 40].copy_from_slice(&(count as u64).to_le_bytes());
+        data[locator..locator + 4].copy_from_slice(END64_LOCATOR);
+        data[locator + 8..locator + 16].copy_from_slice(&(dir as u64).to_le_bytes());
+        data[end..end + 4].copy_from_slice(END);
+        data[end + 10..end + 12].copy_from_slice(&0xffffu16.to_le_bytes());
+        data[end + 16..end + 20].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(central_directory(&data).is_none());
     }
 }

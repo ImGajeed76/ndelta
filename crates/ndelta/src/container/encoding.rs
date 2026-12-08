@@ -46,7 +46,11 @@ impl<'a> BaseStreams<'a> {
 /// The streams of `new` and of `base`, and the scan the layer names: what `wanted` allows and
 /// either side holds (a scan without a kind finds the same streams of the other kinds).
 pub(super) fn scan_both(base: &[u8], new: &[u8], wanted: Scan, threads: usize) -> (Vec<Stream>, Vec<Stream>, Scan) {
-    let base_streams = streams(base, wanted, threads, None, &[]);
+    // A base whose scan fails (32-bit targets: its PNG chunks' index past what a `Vec` holds)
+    // has no streams either side: no container against it, which the decoder, scanning it the
+    // same way, would refuse (its streams were taken as none, the new data's set the PNG flag;
+    // council round 15, Sol S1).
+    let Ok(base_streams) = streams_within(base, wanted, threads, None, &[], usize::MAX) else { return (Vec::new(), Vec::new(), wanted) };
     let known = BaseStreams::new(base, &base_streams);
     let found = streams(new, wanted, threads, Some(&|data, limit| known.plain(data, limit)), &[]);
     let all = || found.iter().chain(&base_streams);
