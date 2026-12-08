@@ -456,6 +456,10 @@ pub(crate) fn maps(base: &[u8], new: &[u8]) -> Option<Maps> {
         return None;
     }
     let (tb, tn) = (Tables::read(base)?, Tables::read(new)?);
+    // Within what `Vec`s hold, and the remap's bound ([`walks_within`]): else no maps.
+    if !walks_within(base, &tb, &tn) {
+        return None;
+    }
     let (kb, kn) = (Keys::read(base, &tb)?, Keys::read(new, &tn)?);
     let strings = index(kn.strings.iter().copied());
     let smap: Vec<Option<u32>> = kb.strings.iter().map(|s| strings.get(s).copied()).collect();
@@ -765,7 +769,8 @@ pub(crate) fn remap(base: &[u8], maps: &Maps) -> Vec<u8> {
     remap_within(base, maps, usize::MAX).unwrap_or_default()
 }
 
-/// [`remap`], `None` where the class data give more than `most` code offsets and places.
+/// [`remap`], `None` where the class data give more than `most` code offsets and places: the
+/// walks stop there.
 fn remap_within(base: &[u8], maps: &Maps, most: usize) -> Option<Vec<u8>> {
     let mut out = base.to_vec();
     let Some(t) = Tables::read(base) else {
@@ -835,9 +840,10 @@ fn remap_within(base: &[u8], maps: &Maps, most: usize) -> Option<Vec<u8>> {
                 }
             }
         });
-    }
-    if over {
-        return None;
+        // Past `most`: stopped (council round 15: the walks went on).
+        if over {
+            return None;
+        }
     }
     sort_dedup(&mut lists);
     for list in lists.into_iter().filter_map(|l| usize::try_from(l).ok()).filter(|&l| l != 0) {
@@ -861,6 +867,36 @@ fn remap_within(base: &[u8], maps: &Maps, most: usize) -> Option<Vec<u8>> {
     }
     Values { base, maps, out: &mut out }.walk();
     Some(out)
+}
+
+/// Whether the ID tables of `base` and `new` (`t`, `tn`) are each within an eighth of what a
+/// `Vec` holds, so that their keys (at most 12 bytes for 8 of a table, collected by doubling),
+/// maps and runs are held (32-bit targets: 2^26 + 1 protos, 16 bytes each, doubled to 2 GiB and
+/// panicked; council round 15, Opus L1, Neon L3); and whether [`remap`] walks the class data of
+/// `base` in fewer steps than `base` has bytes: the fields and methods each class's data
+/// declares, each walk counted (it walks at most those), so that the code offsets it keeps, a
+/// method each at most, are held too. Class data that overlap (a real DEX's do not: a class data
+/// item a class, each entry two bytes at least) are walked from each class's offset: a few-MB
+/// crafted DEX asked the encoder's remap for about 100 GB of offsets and took time quadratic in
+/// it, whether it stored offsets or not (32-bit targets: "capacity overflow"; council round 15,
+/// Opus M1, Sol M3). Counts not written as minimal varints are refused as well. Its encoders map
+/// no such DEX.
+#[allow(clippy::needless_range_loop)] // two tables by space
+fn walks_within(base: &[u8], t: &Tables, tn: &Tables) -> bool {
+    for k in 0..SPACES {
+        if t.counts[k].max(tn.counts[k]) > isize::MAX.unsigned_abs() / 8 / ENTRY[k] {
+            return false;
+        }
+    }
+    let mut steps = 0u64;
+    for i in 0..t.classes {
+        let Some(mut at) = u32_at(base, t.classes_off + 32 * i + 24).filter(|&d| d != 0).map(|d| d as usize) else { continue };
+        for _ in 0..4 {
+            let Ok(n) = next_varint(base, &mut at) else { return false };
+            steps += n;
+        }
+    }
+    steps <= base.len().min(isize::MAX.unsigned_abs() / 24) as u64
 }
 
 /// Rewrites the `N`-byte index at `off` in `out`, as `base` holds it, by `map` where the new
@@ -1140,6 +1176,29 @@ fn payload_units(data: &[u8], p: usize) -> Option<usize> {
     })
 }
 
+/// A DEX of its header, `classes` class definitions whose class data start a byte apart in a
+/// run of 0x7f bytes, each declaring 127 of every list: every walk finds 254 code offsets.
+#[cfg(test)]
+pub(crate) fn overlapping_class_data(classes: usize) -> Vec<u8> {
+    let data_at = 0x80 + 32 * classes;
+    let mut d = vec![0x7fu8; data_at + classes + 4096];
+    d[..data_at].fill(0);
+    d[..8].copy_from_slice(b"dex\n035\0");
+    d[0x60..0x64].copy_from_slice(&u32::try_from(classes).unwrap_or(0).to_le_bytes());
+    d[0x64..0x68].copy_from_slice(&0x80u32.to_le_bytes());
+    for i in 0..classes {
+        let at = u32::try_from(data_at + i).unwrap_or(0);
+        d[0x80 + 32 * i + 24..0x80 + 32 * i + 28].copy_from_slice(&at.to_le_bytes());
+    }
+    d
+}
+
+/// Maps that rename nothing (no tables, no offsets).
+#[cfg(test)]
+pub(crate) fn no_maps() -> Maps {
+    Maps(Default::default(), Offsets::default())
+}
+
 #[cfg(test)]
 mod tests {
     /// A DEX base whose 1 GiB string table gives maps and keys past what a `Vec` holds (8 bytes
@@ -1346,5 +1405,66 @@ mod tests {
         let maps = Maps(ids, Offsets(vec![(0, 0x1234)], Cell::new(0)));
         let out = remap(&d, &maps);
         assert_eq!(&out[..16], &d[..16], "header bytes must not be clobbered by wrapping offsets");
+    }
+
+    /// A DEX declaring 2^26 + 1 protos (805 MB of its table, zero bytes): their keys (16 bytes
+    /// each on 32-bit targets, doubled: 2 GiB) cannot be held, so it has no maps (it panicked
+    /// with "capacity overflow"; council round 15, Opus L1, Neon L3). Address space for the file,
+    /// 1 GiB written before the fix: run alone (`--ignored`).
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    #[ignore = "0.8 GB of address space, 1 GiB written before the fix: run alone"]
+    fn id_tables_past_what_a_vec_holds_have_no_maps() {
+        let count = (1usize << 26) + 1;
+        let mut base = vec![0u8; 0x70 + 12 * count];
+        base[..8].copy_from_slice(b"dex\n035\0");
+        base[0x48..0x4c].copy_from_slice(&u32::try_from(count).expect("a count").to_le_bytes());
+        base[0x4c..0x50].copy_from_slice(&0x70u32.to_le_bytes());
+        let mut new = vec![0u8; 0x70];
+        new[..8].copy_from_slice(b"dex\n035\0");
+        assert!(maps(&base, &new).is_none());
+    }
+
+    /// 2^20 + 2^14 class definitions a byte apart into a run of 0x7f bytes (34 MB), each walk
+    /// finding 254 code offsets: past 2^28 offsets the encoder's remap declines on 32-bit
+    /// targets (4 bytes an offset, doubled: 2 GiB, it panicked with "capacity overflow"), and
+    /// on 64-bit within a bound proportional to the file (council round 15, Opus M1, Sol M3).
+    /// 1 GiB written before the fix: run alone (`--ignored`).
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    #[ignore = "34 MB, 1 GiB written before the fix: run alone"]
+    fn remap_of_overlapping_class_data_past_what_a_vec_holds_declines() {
+        let d = overlapping_class_data((1 << 20) + (1 << 14));
+        let mut new = d.clone();
+        *new.last_mut().expect("bytes") ^= 1;
+        if let Some(maps) = maps(&d, &new) {
+            remap(&d, &maps);
+            panic!("mapped");
+        }
+    }
+
+    /// DEX files whose class data the remap walks past its bound have no maps, whether the walks
+    /// find code offsets or not (walks of fields only find none and took time quadratic in the
+    /// file; council round 15, Opus M1, Sol M3); the decoder's walks stop at their offsets' bound,
+    /// as before.
+    #[test]
+    fn class_data_walked_past_the_remaps_bound_have_no_maps() {
+        let d = overlapping_class_data(64);
+        let t = Tables::read(&d).expect("tables");
+        assert!(!walks_within(&d, &t, &t) && remap_within(&d, &no_maps(), usize::MAX).is_some());
+        let mut new = d.clone();
+        *new.last_mut().expect("bytes") ^= 1;
+        assert!(maps(&d, &new).is_none());
+        // Fields only: counts of 16,383 fields (2 bytes each), in a run shorter than their list.
+        let mut d = overlapping_class_data(4096);
+        for (k, b) in d[0x80 + 32 * 4096..].iter_mut().enumerate() {
+            *b = if k % 2 == 0 { 0xff } else { 0x7f };
+        }
+        let t = Tables::read(&d).expect("tables");
+        assert!(!walks_within(&d, &t, &t) && remap_within(&d, &no_maps(), 0).is_some());
+        // Disjoint class data, as a real DEX's: within it.
+        let d = overlapping_class_data(1);
+        let t = Tables::read(&d).expect("tables");
+        assert!(walks_within(&d, &t, &t));
     }
 }
