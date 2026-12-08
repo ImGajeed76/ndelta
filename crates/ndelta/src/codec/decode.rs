@@ -851,6 +851,9 @@ impl Spare {
     /// An empty buffer for a version of `len` bytes, in the memory of one given back if there
     /// is one: the smallest that holds it, else the largest, grown with an eighth more room so
     /// that the next versions, a little longer, still fit (room never written costs no memory).
+    /// Where that cannot be had, exactly the room (32-bit targets: past half of what a `Vec`
+    /// holds the eighth more failed, the room stayed short, and the copies into it doubled it
+    /// past what a `Vec` holds; council round 15, Neon L2); else the decode reports it.
     pub(crate) fn version(&mut self, len: usize) -> Vec<u8> {
         let need = len.saturating_add(SLACK);
         let fit = |b: &Vec<u8>| match b.capacity() {
@@ -860,9 +863,8 @@ impl Spare {
         let best = (0..self.versions.len()).min_by_key(|&i| fit(&self.versions[i]));
         let mut buf = best.map(|i| self.versions.swap_remove(i)).unwrap_or_default();
         buf.clear();
-        if buf.capacity() < need {
-            // Too much for memory is left for the decode to report.
-            let _ = buf.try_reserve(need.saturating_add(len / 8));
+        if buf.capacity() < need && buf.try_reserve(need.saturating_add(len / 8)).is_err() {
+            let _ = buf.try_reserve_exact(need);
         }
         buf
     }
@@ -1319,5 +1321,28 @@ mod prepare_tests {
         buf.prepare(usize::MAX);
         buf.prepare(0);
         assert_eq!(buf.written(), Ok(10));
+    }
+
+    /// A version buffer that cannot have its room with an eighth more has exactly its room, where
+    /// that can be had, else it is left to the decode (council round 15, Neon L2).
+    #[test]
+    fn version_buffers_have_their_room_or_are_too_large() {
+        let mut spare = Spare::default();
+        spare.give_version(Vec::with_capacity(64));
+        assert_eq!(spare.version(isize::MAX.unsigned_abs() - 4).capacity(), 64);
+        assert!(spare.version(100).capacity() >= 100 + SLACK);
+    }
+
+    /// On 32-bit targets a buffer of 1,100 MiB given back, asked for 1,200 MiB: an eighth more
+    /// cannot be held (doubled from 1,100 MiB), exactly what is needed can. Address space only
+    /// (2.3 GB): run alone (`--ignored`).
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    #[ignore = "2.3 GB of address space: run alone"]
+    fn version_buffers_past_half_a_vec_have_exactly_their_room() {
+        let mut spare = Spare::default();
+        spare.give_version(Vec::with_capacity(1100 << 20));
+        let buf = spare.version(1200 << 20);
+        assert!(buf.capacity() >= (1200 << 20) + SLACK, "{} bytes of room", buf.capacity());
     }
 }

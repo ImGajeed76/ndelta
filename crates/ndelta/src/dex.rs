@@ -635,9 +635,13 @@ fn read_maps_with(data: &[u8], t: &Tables) -> Result<Maps, Error> {
             return Err(Error::Corrupt);
         }
     }
-    let mut runs = Vec::new();
+    // Room for the runs the bytes left can hold, two at least a run, made once (32-bit targets:
+    // 2^27 runs in 256 MiB, 8 bytes each, doubled past what a `Vec` holds; council round 15).
+    let count = next(&mut pos)?;
+    #[allow(clippy::cast_possible_truncation)] // at most the bytes left
+    let mut runs = crate::held(count.min((data.len() - pos) as u64 / 2) as usize)?;
     let (mut start, mut shift) = (0u32, 0u32);
-    for _ in 0..next(&mut pos)? {
+    for _ in 0..count {
         let gap = u32::try_from(next(&mut pos)?).map_err(|_| Error::Corrupt)?;
         let z = u32::try_from(next(&mut pos)?).map_err(|_| Error::Corrupt)?;
         start = start.checked_add(gap).ok_or(Error::Corrupt)?;

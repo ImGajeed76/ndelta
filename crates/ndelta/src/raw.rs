@@ -291,8 +291,11 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], lim: crate::Lim<'_>) -> Result<V
     let new_len = crate::len_after(base.len(), read(delta, &mut pos)?)?;
     lim.output(new_len)?;
     let threads = crate::decode_cores().min(new_len / PARALLEL_SPLIT);
-    // With a memory limit on one thread: the threads' split holds every operation first.
-    if threads > 1 && !lim.limited() {
+    // With a memory limit on one thread: the threads' split holds every operation first; and
+    // where they cannot be held, a byte each at least, 16 bytes each as they double (32-bit
+    // targets: a valid 128 MiB delta's panicked with "capacity overflow"; council round 15, Neon
+    // M3).
+    if threads > 1 && !lim.limited() && delta.len() - pos <= isize::MAX.unsigned_abs() / (2 * size_of::<(usize, usize, From)>()) {
         return decode_parallel(base, delta, pos, new_len, threads);
     }
     crate::codec::decode_plain(Vec::new(), new_len, |out| {

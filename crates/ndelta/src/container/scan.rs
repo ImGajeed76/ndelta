@@ -573,7 +573,9 @@ pub(super) fn skip_list(base: &[u8], scan: Scan, streams: &[Stream], skip: &[boo
 /// proportion to the list.
 pub(super) fn read_skips(delta: &[u8], pos: &mut usize, base: &[u8], scan: Scan) -> Result<Vec<core::ops::Range<usize>>, Error> {
     let (flips, runs) = skip_flips(delta, pos)?;
-    let mut ranges = Vec::new();
+    // A range for every two flips, and the last one's: room made once (32-bit targets: 2^27
+    // ranges, 8 bytes each, doubled past what a `Vec` holds; council round 15, Sol M1).
+    let mut ranges = crate::held(flips.len() / 2 + 1)?;
     let mut candidates = Candidates::new(base, scan);
     let (mut f, mut j, mut start) = (0, 0, None);
     while f < flips.len() {
@@ -618,8 +620,10 @@ pub(super) fn skip_flips(delta: &[u8], pos: &mut usize) -> Result<(Vec<usize>, b
     if head & 1 == 1 && count == 0 {
         return Err(Error::Corrupt);
     }
-    // The candidate indexes where the mark changes, from kept at the first.
-    let mut flips: Vec<usize> = Vec::with_capacity(count.saturating_mul(2).saturating_add(1).min(4096));
+    // The candidate indexes where the mark changes, from kept at the first: at most two an entry
+    // and one more, room made once (32-bit targets: 2^27 entries in 128 MiB doubled the flips
+    // past what a `Vec` holds and panicked, before any limit; council round 15, Neon M1).
+    let mut flips: Vec<usize> = crate::held(2 * count + 1)?;
     if head & 1 == 0 {
         // Kept candidates: skipped from the first, kept at each listed one (a flip at an index
         // flipped at already cancels it).

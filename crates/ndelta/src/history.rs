@@ -258,7 +258,10 @@ fn decode_unchecked(parts: &[&[u8]], delta: &[u8], lim: crate::Lim<'_>, out: &mu
     let len = parts.iter().try_fold(0usize, |a, p| a.checked_add(p.len())).filter(|&n| n <= isize::MAX.unsigned_abs()).ok_or(Error::TooLarge)?;
     // The versions joined.
     let hold = lim.hold(len)?;
-    let mut joined = if hold.limited() { crate::room(len)? } else { spare.version(len) };
+    // Exactly where the version's room cannot be had (32-bit targets: joins past half of what a
+    // `Vec` holds doubled past it; council round 15, Neon L2).
+    let mut joined = if hold.limited() { Vec::new() } else { spare.version(len) };
+    joined.try_reserve_exact(len).map_err(|_| Error::TooLarge)?;
     for part in parts {
         joined.extend_from_slice(part);
     }

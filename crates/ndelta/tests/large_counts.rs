@@ -213,3 +213,140 @@ mod past_a_vec {
         assert_eq!(decoded(&delta, None).0, Err(ndelta::Error::Truncated));
     }
 }
+
+/// A container delta (skip flag, nothing to rebuild, one manifest entry) whose skip list (form
+/// 0, a byte each) keeps `count` candidates one apart: two flips an entry.
+#[cfg(feature = "containers")]
+fn skip_list(count: usize) -> Vec<u8> {
+    let mut delta = head(&[0x40], &[256, 0, 1, 0]);
+    delta.extend_from_slice(&[1, 0, 0]);
+    varint(&mut delta, (count as u64) << 1);
+    delta.resize(delta.len() + count, 1);
+    delta
+}
+
+/// A segmented core delta of `count` archive entries of 5 bytes, each one byte of an empty
+/// segmented entry (the layer check walks them all).
+fn archive_entries(count: usize) -> Vec<u8> {
+    repeated(&[0x0a, 0x10], &[0x00, 0x06, 0x01, 0x02, 0x00], count)
+}
+
+/// A valid level-0 delta against `[0, 0]` of `2 * pairs + 2` zero bytes in `pairs + 2`
+/// operations of at most 2 bytes: a copy at the cursor, `pairs - 1` copies of 2 bytes back at
+/// the base's start, and one of a byte that goes on to the end.
+fn level0_copies(pairs: usize) -> Vec<u8> {
+    let mut delta = head(&[0x50], &[(2 * pairs as u64) << 1]);
+    delta.push(0x05);
+    let ops = delta.len();
+    delta.resize(ops + 2 * (pairs - 1), 0);
+    for op in delta[ops..].as_chunks_mut::<2>().0 {
+        op.copy_from_slice(&[0x06, 0x03]);
+    }
+    delta.extend_from_slice(&[0x02, 0x03]);
+    delta
+}
+
+/// A DEX of its header alone (no tables, no classes).
+#[cfg(feature = "jvm")]
+fn empty_dex() -> Vec<u8> {
+    let mut dex = vec![0u8; 0x70];
+    dex[..8].copy_from_slice(b"dex\n035\0");
+    dex
+}
+
+/// A filter-10 delta against [`empty_dex`]: empty ID maps and `count` offset runs of two zero
+/// varints (the runs' count from the delta), then a level-0 delta.
+#[cfg(feature = "jvm")]
+fn dex_runs(count: usize) -> Vec<u8> {
+    let mut maps = vec![0u8; 5];
+    varint(&mut maps, count as u64);
+    maps.resize(maps.len() + 2 * count, 0);
+    let mut delta = head(&[0x20], &[10, maps.len() as u64]);
+    delta.extend_from_slice(&maps);
+    delta.extend_from_slice(&[0x50, 0]);
+    delta
+}
+
+/// The headers of a delta's layers are read within what a `Vec` holds, the delta's skip list,
+/// archive entries, level-0 operations and DEX offset runs (council round 15): the same results
+/// on every target as their full-size forms on 32-bit targets (`round15`).
+#[test]
+fn round15_headers_read_as_their_full_size_forms() {
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tight = ndelta::DecodeOptions::default().max_output(0).max_memory(Some(1024));
+    #[cfg(feature = "containers")]
+    {
+        let delta = skip_list(1000);
+        assert_eq!(ndelta::decoded_len(0, &delta), Ok(0));
+        assert!(ndelta::inspect(0, &delta).is_ok());
+        assert_eq!(ndelta::decode_with(b"", &delta, tight), Err(ndelta::Error::Corrupt));
+    }
+    let delta = archive_entries(1000);
+    assert_eq!(ndelta::decoded_len(0, &delta), Ok(0));
+    assert!(ndelta::inspect(0, &delta).is_ok());
+    let mut wrapped = vec![0x20, 0x0e, 0x00];
+    wrapped.extend_from_slice(&delta);
+    assert_eq!(ndelta::decode_with(b"", &wrapped, tight), Err(ndelta::Error::Corrupt));
+    let delta = level0_copies(1000);
+    let options = ndelta::DecodeOptions::default().threads(2);
+    assert_eq!(ndelta::decode_with(&[0, 0], &delta, options), Ok(vec![0; 2002]));
+    #[cfg(feature = "jvm")]
+    assert_eq!(ndelta::decode_with(&empty_dex(), &dex_runs(1000), options), Err(ndelta::Error::Corrupt));
+}
+
+/// On 32-bit targets: the headers of [`round15_headers_read_as_their_full_size_forms`] at the
+/// sizes that grew their tables past what a `Vec` holds and panicked with "capacity overflow"
+/// (council round 15), before any limit was checked.
+#[cfg(target_pointer_width = "32")]
+mod round15 {
+    use super::*;
+
+    /// 2^27 skip-list entries in 128 MiB, two flips each (4 bytes a flip, doubled: 2 GiB):
+    /// read within the room made for them, in the header walk and in the decode under limits
+    /// (Sol M1, Neon M1).
+    #[cfg(feature = "containers")]
+    #[test]
+    fn skip_lists() {
+        let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let delta = skip_list(1 << 27);
+        assert_eq!(ndelta::decoded_len(0, &delta), Ok(0));
+        assert!(ndelta::inspect(0, &delta).is_ok());
+        let tight = ndelta::DecodeOptions::default().max_output(0).max_memory(Some(1024));
+        assert_eq!(ndelta::decode_with(b"", &delta, tight), Err(ndelta::Error::Corrupt));
+    }
+
+    /// 2^27 + 1 archive entries of 5 bytes (640 MiB; 8 bytes an entry, doubled: 2 GiB): the
+    /// layer check walks them without a list, also under limits inside filter 14 (Neon M2).
+    #[test]
+    fn archive_entries() {
+        let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut delta = vec![0x20, 0x0e, 0x00];
+        delta.extend_from_slice(&super::archive_entries((1 << 27) + 1));
+        let tight = ndelta::DecodeOptions::default().max_output(0).max_memory(Some(1024));
+        assert_eq!(ndelta::decode_with(b"", &delta, tight), Err(ndelta::Error::Corrupt));
+        let delta = &delta[3..];
+        assert_eq!(ndelta::decoded_len(0, delta), Ok(0));
+        assert!(ndelta::inspect(0, delta).is_ok());
+    }
+
+    /// A valid level-0 delta of 128 MiB in 2^26 + 1 operations (16 bytes each, doubled: 2
+    /// GiB), decoded on two threads: on one where its operations cannot be held (Neon M3).
+    #[test]
+    fn level0_operations() {
+        let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let delta = level0_copies(1 << 26);
+        let options = ndelta::DecodeOptions::default().threads(2);
+        let out = ndelta::decode_with(&[0, 0], &delta, options).unwrap();
+        assert!(out.len() == (1 << 27) + 2 && out.iter().all(|&b| b == 0));
+    }
+
+    /// 2^27 + 1 DEX offset runs of 2 bytes (8 bytes each, doubled: 2 GiB) in 256 MiB: room for
+    /// what the bytes left can hold (Sol M2, Neon L1).
+    #[cfg(feature = "jvm")]
+    #[test]
+    fn dex_offset_runs() {
+        let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let options = ndelta::DecodeOptions::default().threads(1);
+        assert_eq!(ndelta::decode_with(&empty_dex(), &dex_runs((1 << 27) + 1), options), Err(ndelta::Error::Corrupt));
+    }
+}

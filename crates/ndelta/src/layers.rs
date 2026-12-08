@@ -3,7 +3,6 @@
 //! the same splits its decoder uses, in a loop: a delta that breaks the grammar is corrupt before
 //! anything recurses, so hostile nesting cannot exhaust the stack.
 
-use crate::prelude::*;
 use crate::{Error, filter, read_varint};
 
 /// A layer kind that may stand once on the way from a delta to its innermost core delta.
@@ -53,10 +52,14 @@ pub(crate) fn check_delta(delta: &[u8], past_history: bool) -> Result<(), Error>
 /// number), before its header is read; where a layer's header does not read (a value kept for
 /// later versions, a feature this build leaves out, bytes cut short) or its inner delta is
 /// missing, the walk stops at it, and that layer's decoder, reading it with the same function,
-/// refuses it in its own order.
+/// refuses it in its own order. Each layer opens one inner delta, walked next; archive entries,
+/// which cannot hold archive entries, are each checked as they are read ([`archive_entries`]):
+/// the walk holds a layer at a time (every refusal is the same error, so the order is free).
+/// Collected first, 2^27 archive entries of 5 bytes and the stack of them doubled past what a
+/// `Vec` holds on 32-bit targets (10 GiB on 64-bit) before any limit (council round 15, Neon M2).
 fn check_from(delta: &[u8], open: u8) -> Result<(), Error> {
-    let mut stack = vec![(delta, open)];
-    while let Some((delta, open)) = stack.pop() {
+    let mut next = Some((delta, open));
+    while let Some((delta, open)) = next.take() {
         let Some(&first) = delta.first() else { continue };
         // The layer's inner delta and the kind it opens, `None` where its header does not read.
         let below: Option<(&[u8], Option<Kind>)> = match first {
@@ -77,9 +80,7 @@ fn check_from(delta: &[u8], open: u8) -> Result<(), Error> {
                             // archive entries are walked with this layer open (its first byte is
                             // the decoder's to check, after the inner delta).
                             Ok((rows, inner)) => {
-                                for entry in archive_entries(rows) {
-                                    stack.push(open_as(open | Kind::CallSites as u8, Kind::Archive, entry)?);
-                                }
+                                archive_entries(rows, open | Kind::CallSites as u8)?;
                                 Some((inner, Some(Kind::CallSites)))
                             }
                             Err(_) => None,
@@ -126,17 +127,15 @@ fn check_from(delta: &[u8], open: u8) -> Result<(), Error> {
                 Err(_) => None,
             },
             _ => {
-                for entry in archive_entries(delta) {
-                    stack.push(open_as(open, Kind::Archive, entry)?);
-                }
+                archive_entries(delta, open)?;
                 None
             }
         };
-        match below {
-            Some((inner, Some(kind))) => stack.push(open_as(open, kind, inner)?),
-            Some((inner, None)) => stack.push((inner, open)),
-            None => {}
-        }
+        next = match below {
+            Some((inner, Some(kind))) => Some(open_as(open, kind, inner)?),
+            Some((inner, None)) => Some((inner, open)),
+            None => None,
+        };
     }
     Ok(())
 }
@@ -159,14 +158,15 @@ fn core_only(inner: &[u8]) -> Result<&[u8], Error> {
     if inner.is_empty() { Ok(inner) } else { crate::core_inner(inner) }
 }
 
-/// The deltas of the archive entries of `delta` if it is a segmented core delta (after each
-/// entry's base slice length), read as [`crate::segment_parts`] reads the entries, to the end of
-/// the data (a valid delta's entries end there); none where the entries do not parse.
-fn archive_entries(delta: &[u8]) -> Vec<&[u8]> {
-    let mut entries = Vec::new();
-    let Ok(body) = crate::versioned(delta) else { return entries };
+/// Checks the deltas of the archive entries of `delta` if it is a segmented core delta (after
+/// each entry's base slice length), with `open` and an archive open, as [`check_from`] checks
+/// an inner delta; read as [`crate::segment_parts`] reads the entries, to the end of the data
+/// (a valid delta's entries end there), none where the entries do not parse. An entry's own
+/// archive entries are refused as read (an archive open already), so this recurses once.
+fn archive_entries(delta: &[u8], open: u8) -> Result<(), Error> {
+    let Ok(body) = crate::versioned(delta) else { return Ok(()) };
     if body.first().is_none_or(|&b| b & 3 != 0b10) {
-        return entries;
+        return Ok(());
     }
     let mut pos = 0;
     let next = |pos: &mut usize| -> Option<u64> {
@@ -174,9 +174,9 @@ fn archive_entries(delta: &[u8]) -> Vec<&[u8]> {
         *pos += used;
         Some(value)
     };
-    let Some(head) = next(&mut pos) else { return entries };
+    let Some(head) = next(&mut pos) else { return Ok(()) };
     if crate::parse_header(head).0 != crate::LAYOUT_SEGMENTED || next(&mut pos).is_none() {
-        return entries;
+        return Ok(());
     }
     while pos < body.len() {
         let (Some(_cursor), Some(word)) = (next(&mut pos), next(&mut pos)) else { break };
@@ -190,10 +190,11 @@ fn archive_entries(delta: &[u8]) -> Vec<&[u8]> {
         let Some(entry) = body.get(pos..pos.saturating_add(len)) else { break };
         pos += len;
         if archive && let Ok((_, used)) = read_varint(entry) {
-            entries.push(&entry[used..]);
+            let (entry, open) = open_as(open, Kind::Archive, &entry[used..])?;
+            check_from(entry, open)?;
         }
     }
-    entries
+    Ok(())
 }
 
 #[cfg(kani)]
