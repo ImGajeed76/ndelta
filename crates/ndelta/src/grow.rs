@@ -90,21 +90,14 @@ impl<T> Grow<T> for Vec<T> {
     }
 }
 
-/// Room in `map` for `more` entries, as [`Grow::room_for`]: on 64-bit targets as `reserve`.
-#[cfg(feature = "std")]
+/// Room in `map` for `more` entries where that can fail (32-bit targets; there `stream`'s
+/// index of a zip by name is made so, and on 64-bit targets by `collect`).
+#[cfg(all(feature = "std", any(not(target_pointer_width = "64"), test)))]
 #[inline(always)]
-#[allow(clippy::unnecessary_wraps)] // fallible on 32-bit targets
 pub(crate) fn map_room<K: Eq + core::hash::Hash, V, S: core::hash::BuildHasher>(map: &mut std::collections::HashMap<K, V, S>, more: usize) -> Result<(), Full> {
     #[cfg(all(test, feature = "std"))]
     faults::check()?;
-    #[cfg(any(not(target_pointer_width = "64"), test))]
-    return map.try_reserve(more).map_err(|_| Full);
-    #[cfg(all(target_pointer_width = "64", not(test)))]
-    {
-        #[allow(clippy::disallowed_methods)]
-        map.reserve(more);
-        Ok(())
-    }
+    map.try_reserve(more).map_err(|_| Full)
 }
 
 /// Room for `count` elements, a count of things the input holds (a declared one goes through

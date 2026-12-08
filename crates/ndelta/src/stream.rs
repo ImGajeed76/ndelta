@@ -376,17 +376,24 @@ const ARCHIVE_MIN: u64 = if cfg!(test) { 1 << 12 } else { 1 << 20 };
 impl<'a> Walker<'a> {
     fn new(base: &'a [u8], total: usize, options: Options) -> Self {
         let on = options.level > 0 && Options::layer(options.switch(crate::SW_CONTAINERS), options.tuned().level >= 2) && cfg!(feature = "containers");
+        #[allow(unused_mut)] // 64-bit targets
         let mut in_order = if on { crate::zip::central_directory(base) } else { None }.unwrap_or_default();
         // Indexed by name where the map can be held, else no index (32-bit targets: past 29 M
         // records its buckets passed what one allocation holds and it panicked; C20 sweep N8).
-        let mut by_name: HashMap<Vec<u8>, crate::zip::Entry> = HashMap::new();
-        if crate::grow::map_room(&mut by_name, in_order.len()).is_err() {
-            in_order = Vec::new();
-        }
-        for e in &in_order {
-            #[allow(clippy::disallowed_methods)] // within the room made
-            by_name.insert(e.name.clone(), e.clone());
-        }
+        #[cfg(any(not(target_pointer_width = "64"), test))]
+        let by_name = {
+            let mut by_name: HashMap<Vec<u8>, crate::zip::Entry> = HashMap::new();
+            if crate::grow::map_room(&mut by_name, in_order.len()).is_err() {
+                in_order = Vec::new();
+            }
+            for e in &in_order {
+                #[allow(clippy::disallowed_methods)] // within the room made
+                by_name.insert(e.name.clone(), e.clone());
+            }
+            by_name
+        };
+        #[cfg(all(target_pointer_width = "64", not(test)))]
+        let by_name: HashMap<Vec<u8>, crate::zip::Entry> = in_order.iter().map(|e| (e.name.clone(), e.clone())).collect();
         Self {
             base,
             total,

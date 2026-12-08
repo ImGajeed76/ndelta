@@ -1186,7 +1186,11 @@ fn guesses_in(stream: &Stream, p: Params, cap: usize, base: Option<(&Base<'_>, u
                     }
                 }
                 if out.len() == out.capacity() {
-                    crate::make_room(&mut out, 1)?;
+                    #[cfg(test)]
+                    if crate::faults::due() {
+                        return None;
+                    }
+                    out.try_reserve(1).ok()?;
                 }
                 out.push(w);
                 if out.len() > cap {
