@@ -3,6 +3,8 @@
 use libfuzzer_sys::fuzz_target;
 use ndelta::Version;
 
+mod oracle;
+
 // The input is three versions and a fourth: encoded after the three (given whole), it must
 // decode after them given whole and as deltas; the input as a delta after them must not panic.
 fuzz_target!(|data: &[u8]| {
@@ -20,6 +22,10 @@ fuzz_target!(|data: &[u8]| {
     let d2 = ndelta::encode_with(&whole[..2], v[2], options).expect("whole");
     let mixed = [Version::Data(v[0]), Version::Delta(&d1), Version::Delta(&d2)];
     assert_eq!(ndelta::decode(&mixed, &delta).expect("own deltas must decode"), v[3]);
-    let _ = ndelta::decode_with(&whole, data, ndelta::DecodeOptions::default().max_output(1 << 24));
+    // No memory limit, the output at most 16 MiB: memory linear in the versions and the delta, no
+    // allocation past what a 32-bit `Vec` holds (C21).
+    let sizes = (v[..3].iter().map(|v| v.len()).sum(), data.len(), 1 << 24);
+    let free = ndelta::DecodeOptions::default().max_output(1 << 24).threads(2);
+    let _ = oracle::unlimited("history", 2, sizes, || ndelta::decode_with(&whole, data, free));
     let _ = ndelta::decode_with(&[Version::Data(v[0]), Version::Delta(data)], &delta, ndelta::DecodeOptions::default().max_output(1 << 24));
 });

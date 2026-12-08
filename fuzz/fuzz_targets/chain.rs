@@ -3,6 +3,8 @@
 use libfuzzer_sys::fuzz_target;
 use ndelta::{Chain, DecodeOptions, Decoder, Options, Version};
 
+mod oracle;
+
 // The input is three versions. Pushed through a `Chain`, their deltas must read back through
 // another and through a reused `Decoder`. The input as a hostile delta, and as a hostile
 // history's delta, must not panic in `Chain::read`, `Chain::after`, `Decoder::decode_into` or
@@ -16,7 +18,9 @@ fuzz_target!(|data: &[u8]| {
     let options = Options::level(split % 4).threads(1);
     let limit = DecodeOptions::default().max_output(1 << 24);
     let mut writer = Chain::new(options);
-    let deltas: Vec<Vec<u8>> = v.iter().map(|version| writer.push(version)).collect();
+    // The chain's encoder holds memory linear in the versions (C21: history cuts held 16 bytes a
+    // byte of some data).
+    let deltas: Vec<Vec<u8>> = oracle::encoding("chain", 1, (rest.len(), rest.len()), || v.iter().map(|version| writer.push(version)).collect());
     let mut reader = Chain::new(options);
     for (delta, version) in deltas.iter().zip(v) {
         assert_eq!(reader.read(delta, limit).expect("own chain delta must read"), version);
@@ -36,7 +40,9 @@ fuzz_target!(|data: &[u8]| {
         let _ = after.push(v[2]);
     }
     let _ = reader.read(rest, limit);
-    // A hostile delta after one version: in memory and streamed alike.
+    // A hostile delta after one version: in memory and streamed alike, and without a memory
+    // limit within memory linear in them (C21).
+    let _ = oracle::unlimited("chain", 2, (v[0].len(), rest.len(), 1 << 24), || ndelta::decode_with(v[0], rest, limit.threads(2)));
     let mut streamed = Vec::new();
     match ndelta::decode_with(v[0], rest, limit) {
         Ok(whole) => {

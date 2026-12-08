@@ -692,6 +692,21 @@ fuzz_target!(|data: &[u8]| {
         Err(ndelta::Error::TooLarge) => {}
         Err(_) => assert!(ndelta::decode_stream(&base, data, std::io::sink(), opts).is_err()),
     }
+    // Without a memory limit (the CLI's default) on two threads, the output at most 16 MiB, and
+    // where the delta declares at most that, with no limit at all: memory linear in the inputs, no
+    // allocation past what a 32-bit `Vec` holds, the same result (C21: hostile deltas were fuzzed
+    // only under memory limits).
+    let free = |base: &[u8]| {
+        let sizes = (base.len(), data.len(), 1 << 24);
+        let capped = ndelta::DecodeOptions::default().max_output(1 << 24).threads(2);
+        let r = oracle::unlimited("decode, no memory limit", 2, sizes, || ndelta::decode_with(base, data, capped));
+        if ndelta::decoded_len(base.len(), data).is_ok_and(|len| len <= 1 << 24) {
+            let open = oracle::unlimited("decode, no limit", 2, sizes, || ndelta::decode_with(base, data, ndelta::DecodeOptions::default().threads(2)));
+            assert!(r.is_err() || open == r, "no limit and an output limit differ");
+        }
+    };
+    free(&base);
+    free(b"");
     let tight = ndelta::DecodeOptions::default()
         .max_output(1 << 20)
         .max_memory(Some(256 << 10))
@@ -715,6 +730,7 @@ fuzz_target!(|data: &[u8]| {
     let _ = ndelta::decode_with(b"", data, opts);
     let _ = ndelta::decode_with(gzip_base(), data, opts);
     bounded(gzip_base());
+    free(gzip_base());
     let _ = ndelta::decode_with(png_base(), data, opts);
     bounded(png_base());
     bounded(xz_base());
@@ -732,14 +748,18 @@ fuzz_target!(|data: &[u8]| {
     check_in_place(macho_unwind_base(), data);
     check_in_place(pe_unwind_base(), data);
     let _ = ndelta::decode_with(dex_base(), data, opts);
+    free(dex_base());
     let _ = ndelta::decode_with(zip_dex_base(), data, opts);
+    free(zip_dex_base());
     // A zip of eight deflated entries and a stored one full of gzip signatures whose names end
     // only after it: skip lists (container scan flag 256) name its candidates (seeds `skips-*`,
     // made against it).
     let _ = ndelta::decode_with(include_bytes!("../bases/skips.zip"), data, opts);
+    free(include_bytes!("../bases/skips.zip"));
     let _ = ndelta::decode_with(prose_base(), data, opts);
     // A TrueType font (the font layer's v2 glyph maps: seeds fuzz/corpus/decode/font-v2-*).
     let font = include_bytes!("../../crates/ndelta/tests/data/golden/font-v2-base.ttf");
     let _ = ndelta::decode_with(font, data, opts);
     bounded(font);
+    free(font);
 });

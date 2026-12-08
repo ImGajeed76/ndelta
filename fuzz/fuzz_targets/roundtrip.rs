@@ -3,6 +3,8 @@
 use libfuzzer_sys::fuzz_target;
 use std::sync::OnceLock;
 
+mod oracle;
+
 /// The one level to fuzz, if `FUZZ_LEVEL` names one (every level is slow: a run per level
 /// executes far more inputs).
 fn only_level() -> Option<u8> {
@@ -21,8 +23,10 @@ fuzz_target!(|data: &[u8]| {
     let at = usize::from(split) * rest.len() / 256;
     let (base, new) = rest.split_at(at);
     let levels = only_level().map_or(0..=ndelta::Options::MAX_LEVEL, |l| l..=l);
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
     for level in levels {
-        let delta = ndelta::encode_with(base, new, ndelta::Options::level(level));
+        // Memory linear in the two versions, no allocation past what a 32-bit `Vec` holds (C21).
+        let delta = oracle::encoding("roundtrip", threads, (base.len(), new.len()), || ndelta::encode_with(base, new, ndelta::Options::level(level)));
         let back = ndelta::decode(base, &delta).expect("own delta must decode");
         assert_eq!(back, new, "level {level}");
     }
