@@ -428,20 +428,18 @@ impl<'a> Anchors<'a> {
                 continue;
             };
             if kind == 0 {
-                // The new class data walked, and the base's methods paired.
-                if !self.spend(class_steps(new, no).saturating_add(class_steps(base, bo))) {
-                    break;
-                }
+                // The new class data walked, and the base's methods paired (their steps spent as
+                // their counts are read).
                 keyed.clear();
                 let mut full = false;
-                class_methods(new, no, |m, code, _, _| full |= keyed.grown((u64::from(m), code)).is_err());
+                class_methods(new, no, &mut self.left, |m, code, _, _| full |= keyed.grown((u64::from(m), code)).is_err());
                 keyed.sort_unstable();
                 if cached_bo != Some(bo) {
                     base_methods.clear();
-                    class_methods(base, bo, |m, code, _, _| full |= base_methods.grown((m, code)).is_err());
+                    class_methods(base, bo, &mut self.left, |m, code, _, _| full |= base_methods.grown((m, code)).is_err());
                     cached_bo = Some(bo);
                 }
-                if full {
+                if full || self.left.is_none() {
                     self.left = None;
                     break;
                 }
@@ -602,18 +600,6 @@ pub(crate) fn maps(base: &[u8], new: &[u8]) -> Option<Maps> {
     anchors.finish(&maps);
     maps.1 = Offsets::from_anchors(anchors.found);
     anchors.left.map(|_| maps)
-}
-
-/// The fields and methods the `class_data_item` at `at` in `data` declares, the most steps a
-/// walk of it takes; all of them where its counts are not minimal varints (or past `data`).
-#[inline(never)]
-fn class_steps(data: &[u8], mut at: usize) -> u64 {
-    let mut steps = 0u64;
-    for _ in 0..4 {
-        let Ok(n) = next_varint(data, &mut at) else { return u64::MAX };
-        steps = steps.saturating_add(n);
-    }
-    steps
 }
 
 /// Appends the maps: per table a varint count of runs, then per run a varint length and a
@@ -845,7 +831,7 @@ fn remap_within(base: &[u8], maps: &Maps, most: usize) -> Option<Vec<u8>> {
 }
 
 /// [`remap_within`], `None` also where the walks would take more than `steps` steps: the fields
-/// and methods each distinct class data item declares ([`class_steps`]), the entries of each
+/// and methods each distinct class data item declares (as [`class_methods`] reads them), the entries of each
 /// distinct type list and the code units of each distinct code item, counted before each is
 /// walked. In a real DEX these are apart, two bytes a step at least: at most one a byte. Offsets
 /// that overlap (a crafted DEX) were each walked from their own: a few-MB base with a filter-10
@@ -911,8 +897,8 @@ fn remap_steps(base: &[u8], maps: &Maps, most: usize, mut steps: u64) -> Option<
     sort_dedup(&mut class_data);
     let mut over = false;
     for data in class_data.into_iter().filter_map(|d| usize::try_from(d).ok()) {
-        steps = steps.checked_sub(class_steps(base, data))?;
-        class_methods(base, data, |_, code, pos, _| {
+        let mut left = Some(steps);
+        class_methods(base, data, &mut left, |_, code, pos, _| {
             if code != 0 && codes.len() + ulebs.len() >= most {
                 over = true;
             } else if code != 0 {
@@ -922,7 +908,8 @@ fn remap_steps(base: &[u8], maps: &Maps, most: usize, mut steps: u64) -> Option<
                 }
             }
         });
-        // Past `most`: stopped (council round 15: the walks went on).
+        // Past `most`: stopped (council round 15: the walks went on); past `steps`, not walked.
+        steps = left?;
         if over {
             return None;
         }
@@ -1158,13 +1145,17 @@ impl Values<'_> {
 }
 
 /// Calls `f` with the method index, the code offset and where the code offset's ULEB128 starts
-/// and ends, for each method of the class data at `off`.
-fn class_methods(data: &[u8], off: usize, mut f: impl FnMut(u32, u32, usize, usize)) -> Option<()> {
+/// and ends, for each method of the class data at `off`, its fields and methods (the steps of the
+/// walk at most) taken from `left` first: none walked where they are more (`left` then `None`;
+/// council round 16, Neon H1: walks were bounded on neither side).
+fn class_methods(data: &[u8], off: usize, left: &mut Option<u64>, mut f: impl FnMut(u32, u32, usize, usize)) -> Option<()> {
     let mut i = off;
     let mut counts = [0u32; 4];
     for c in &mut counts {
         (*c, i) = uleb(data, i)?;
     }
+    *left = left.and_then(|l| l.checked_sub(counts.iter().map(|&c| u64::from(c)).sum()));
+    left.as_ref()?;
     // Static and instance fields (index step, flags), then direct and virtual methods (index
     // step, flags, code offset).
     for (list, n) in counts.into_iter().enumerate() {
@@ -1615,17 +1606,21 @@ mod tests {
         }
     }
 
-    /// Class data counts near 2^64 are past the remap's bound: their sum does not wrap (four of
-    /// 2^62 summed to 0 without overflow checks, and panicked with them; C21, Sol A).
+    /// Class data counts near 2^64 do not wrap the remap's bound: counts of `u32::MAX` (the most a
+    /// count is read as, as `class_methods` reads it) sum in 64 bits past it, and counts past
+    /// 32 bits are not read at all, so nothing is walked (four of 2^62 summed to 0 without overflow
+    /// checks, and panicked with them; C21, Sol A; C23: the counts as the walk reads them).
     #[test]
-    fn class_data_counts_near_2_64_are_past_the_remaps_bound() {
-        let (mut d, class_off) = small_dex(40, 1);
-        let data = d.len();
-        put(&mut d, class_off + 24, data);
-        for _ in 0..4 {
-            write_varint(&mut d, 1 << 62);
+    fn class_data_counts_near_2_64_do_not_wrap_the_remaps_bound() {
+        for (count, refused) in [(u64::from(u32::MAX), true), (1 << 62, false)] {
+            let (mut d, class_off) = small_dex(40, 1);
+            let data = d.len();
+            put(&mut d, class_off + 24, data);
+            for _ in 0..4 {
+                write_varint(&mut d, count);
+            }
+            assert_eq!(remapped(&d, &no_maps()).is_empty(), refused, "{count}");
         }
-        assert_eq!(remapped(&d, &no_maps()), []);
     }
 
     /// A DEX whose remap walks overlap, `n` of them each about `long` steps, in one of three
