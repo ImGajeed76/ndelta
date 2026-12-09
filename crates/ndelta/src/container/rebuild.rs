@@ -297,7 +297,7 @@ fn direct_recipe(deflate: &[u8], plain: &[u8], threads: usize) -> Option<Recipe>
         if agree == 0 || deflate.get(..agree) != probe.get(..agree) {
             continue;
         }
-        if zlib_rebuild(plain, Recipe { settings, chunks: None }, (usize::MAX, threads)).as_deref() == Some(deflate) {
+        if zlib_rebuild_any(plain, Recipe { settings, chunks: None }, (usize::MAX, threads)).as_deref() == Some(deflate) {
             return Some(Recipe { settings, chunks: None });
         }
     }
@@ -522,8 +522,14 @@ fn zlib_following(plain: &[u8], these: &[u8], (base_plain, tokens): (alloc::borr
 
 /// The stream zlib writes for `plain` as `recipe` says, on `threads` threads: the pieces of a
 /// stream written in pieces, or a large one cut into pieces ([`ndelta_deflate::zlib::deflate_parallel`]);
-/// on one thread `None` once past `max_out` bytes.
+/// `None` past `max_out` bytes, on any number of threads (on several the stream came back whatever
+/// its length, and the decode's result depended on the threads; council round 16, Neon H3).
 fn zlib_rebuild(plain: &[u8], recipe: Recipe, (max_out, threads): (usize, usize)) -> Option<Vec<u8>> {
+    zlib_rebuild_any(plain, recipe, (max_out, threads)).filter(|s| s.len() <= max_out)
+}
+
+/// [`zlib_rebuild`], on several threads whatever its length.
+fn zlib_rebuild_any(plain: &[u8], recipe: Recipe, (max_out, threads): (usize, usize)) -> Option<Vec<u8>> {
     #[cfg(ndelta_knobs)]
     count_deflate("zl", recipe.settings.level, plain.len());
     #[cfg(ndelta_knobs)]
@@ -591,5 +597,35 @@ mod tests {
         these[..2].copy_from_slice(&ndelta_deflate::zlib::Settings::default().to_bytes());
         these[2..7].copy_from_slice(&[0x80, 0x80, 0x80, 0x80, 0x02]);
         assert!(zlib_following(&[], &these, (alloc::borrow::Cow::Borrowed(&[]), Vec::new()), (usize::MAX, 1)).is_none());
+    }
+}
+
+#[cfg(test)]
+mod threads_tests {
+    use super::*;
+
+    /// A zlib stream is rebuilt within `max_out` bytes on any number of threads, as on one: past
+    /// it none, the same bytes within it (council round 16, Neon H3: on several threads the
+    /// stream came back past it, written in pieces or cut into them).
+    #[test]
+    fn zlib_rebuilds_hold_to_max_out_on_any_threads() {
+        use ndelta_deflate::zlib::{Chunks, Settings};
+        let mut x = 0x9e37_79b9u32;
+        let plain: Vec<u8> = (0..(3usize << 20))
+            .map(|k| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                if k % 3 == 0 { b'a' } else { x.to_le_bytes()[3] }
+            })
+            .collect();
+        for chunks in [None, Some(Chunks { size: 64 << 10, dictionary: true })] {
+            let recipe = Recipe { settings: Settings::default(), chunks };
+            let whole = zlib_rebuild(&plain, recipe, (usize::MAX, 1)).expect("a stream");
+            for threads in [1, 2, 4] {
+                assert_eq!(zlib_rebuild(&plain, recipe, (whole.len(), threads)).as_deref(), Some(&whole[..]), "{chunks:?}, {threads} threads");
+                assert_eq!(zlib_rebuild(&plain, recipe, (whole.len() - 1, threads)), None, "{chunks:?}, {threads} threads");
+            }
+        }
     }
 }
