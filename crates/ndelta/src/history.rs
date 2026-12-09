@@ -1066,7 +1066,7 @@ impl Chain {
     pub fn push(&mut self, new: &[u8]) -> Vec<u8> {
         let window: Vec<&[u8]> = self.versions.iter().map(|v| &v[..]).collect();
         if self.prints.is_none() {
-            self.prints = Window::of_held(&window).ok();
+            self.prints = Window::of_held(&window).ok().filter(|w| !w.over);
         }
         let mut changed = None;
         let held = self.prints.as_ref();
@@ -1104,8 +1104,12 @@ impl Chain {
             Ok,
         );
         // Cuts or counts that cannot be held (32-bit targets): the counts are made again next time.
+        // Counts past one slot a byte of the versions are not kept either (64-bit targets too).
         let stepped = match (cuts, self.prints.as_mut()) {
-            (Ok((added, removed)), Some(prints)) => prints.step_held(&removed, &added).is_ok(),
+            (Ok((added, removed)), Some(prints)) => {
+                prints.most = window.iter().map(|v| v.len()).sum::<usize>().saturating_add(new.len()).max(64);
+                prints.step_held(&removed, &added).is_ok() && !prints.over
+            }
             _ => false,
         };
         if !stepped {
@@ -1205,6 +1209,12 @@ struct Window {
     slots: Vec<Entry>,
     shift: u32,
     used: usize,
+    /// The most slots: one a byte of the versions counted (32 bytes a byte). Data with a cut at
+    /// every byte and distinct fingerprints took 4 to 8 slots a byte (130 bytes a byte held, 1 GB
+    /// for two versions of 4 MiB; C22); real data has about one fingerprint in 16 bytes.
+    most: usize,
+    /// Whether a rebuild would have passed `most`: the counts are not whole, and not used.
+    over: bool,
 }
 
 /// A fingerprint in [`Window`]: its cuts in the latest version, the stamp from which it has
@@ -1227,7 +1237,8 @@ impl Window {
     /// table cannot be held (32-bit targets: 2^24 distinct fingerprints, 268 MB of text, asked for
     /// 2 GiB and panicked; C22).
     fn of_held(window: &[&[u8]]) -> Result<Self, Full> {
-        let mut prints = Self { now: 0, slots: Vec::new(), shift: 64 - 6, used: 0 };
+        let most = window.iter().map(|v| v.len()).sum::<usize>().max(64);
+        let mut prints = Self { now: 0, slots: Vec::new(), shift: 64 - 6, used: 0, most, over: false };
         prints.slots.room_for(64)?;
         #[allow(clippy::disallowed_methods)] // within the room just made
         prints.slots.resize(64, Entry::default());
@@ -1242,10 +1253,13 @@ impl Window {
         Ok(prints)
     }
 
-    /// [`Window::of_held`] where it is held (the tests).
+    /// [`Window::of_held`] where it is held, of any size (the tests).
     #[cfg(test)]
     fn of(window: &[&[u8]]) -> Self {
-        Self::of_held(window).expect("held")
+        let mut prints = Self::of_held(window).expect("held");
+        assert!(!prints.over, "counts of real data within a slot a byte");
+        prints.most = usize::MAX;
+        prints
     }
 
     /// [`Window::step_held`] where it is held (the tests).
@@ -1279,6 +1293,9 @@ impl Window {
     /// The next version: of the latest's cuts, `removed` gone and `added` come; [`Full`] where the
     /// table cannot be held (it is then not whole: dropped).
     fn step_held(&mut self, removed: &[Cut], added: &[Cut]) -> Result<(), Full> {
+        if self.over {
+            return Ok(());
+        }
         let now = self.now + 1;
         self.now = now;
         for &(_, f) in removed {
@@ -1296,7 +1313,10 @@ impl Window {
             let mut at = self.slot(f);
             if self.slots[at].since == 0 {
                 if (self.used + 1) * 2 > self.slots.len() {
-                    self.rebuild()?;
+                    if !self.rebuild()? {
+                        self.over = true;
+                        return Ok(());
+                    }
                     at = self.slot(f);
                 }
                 self.slots[at] = Entry { print: f, ..Entry::default() };
@@ -1312,11 +1332,14 @@ impl Window {
     }
 
     /// The table again without the fingerprints no kept version holds, with room for as many
-    /// again as it keeps.
-    fn rebuild(&mut self) -> Result<(), Full> {
+    /// again as it keeps; `false` (nothing changed) where that passes `most`.
+    fn rebuild(&mut self) -> Result<bool, Full> {
         let now = self.now;
         let kept: Vec<Entry> = crate::grow::collected(self.slots.iter().filter(|e| e.since != 0 && (e.count > 0 || now - e.died < Past::BITS && e.past != 0)).copied())?;
         let size = (kept.len() * 4).next_power_of_two().max(64);
+        if size > self.most {
+            return Ok(false);
+        }
         let mut slots = crate::grow::with_room(size)?;
         #[allow(clippy::disallowed_methods)] // within the room just made
         slots.resize(size, Entry::default());
@@ -1327,7 +1350,7 @@ impl Window {
             let at = self.slot(e.print);
             self.slots[at] = e;
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -2023,6 +2046,32 @@ mod tests {
             }
         }
         assert_eq!(push_all(), clean);
+    }
+
+    /// A `Chain`'s counts of crafted data (a cut at every byte, distinct fingerprints) would take
+    /// 4 to 8 slots of 32 bytes a byte: past one slot a byte they are dropped and no picks are made
+    /// from them, and the deltas read back; real text's counts are kept (C22: 1 GB held for two
+    /// versions of 4 MiB).
+    #[test]
+    fn counts_past_a_slot_a_byte_are_dropped() {
+        let options = Options::level(1).threads(1);
+        let crafted = cut_every_byte(1 << 16);
+        let versions = [text(1, 2_000), crafted.clone(), [&crafted[..30_000], &text(2, 500)[..]].concat(), text(1, 2_100)];
+        let mut chain = Chain::new(options);
+        let mut reader = Chain::new(options);
+        for (k, v) in versions.iter().enumerate() {
+            let delta = chain.push(v);
+            assert_eq!(reader.read(&delta, crate::DecodeOptions::default()).as_deref(), Ok(&v[..]), "version {k}");
+            assert_eq!(chain.prints.is_some(), k == 0, "version {k}");
+            if let Some(prints) = &chain.prints {
+                assert!(prints.slots.len() <= prints.most, "version {k}");
+            }
+        }
+        let mut chain = Chain::new(options);
+        for k in 0..4 {
+            std::hint::black_box(chain.push(&text(k, 2_000)));
+            assert!(chain.prints.as_ref().is_some_and(|p| !p.over && p.slots.len() <= p.most), "text {k}");
+        }
     }
 
     /// One push of 17 MB of crafted data, a cut at every byte with distinct fingerprints, to a
