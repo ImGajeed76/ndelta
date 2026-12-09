@@ -87,7 +87,10 @@ fn sfnt(d: &[u8]) -> Option<Sfnt> {
         _ => return None,
     };
     let entry = if long_loca { 4 } else { 2 };
-    let glyphs = (loca.1 / entry).checked_sub(1)?;
+    // At most 65,535 glyphs (a 16-bit count, as the rebuild takes): a `loca` declaring more (a
+    // 1 GiB one, 2^28 glyphs) passed, and their tables past what a `Vec` holds on 32-bit targets
+    // panicked (council round 16, Neon H2).
+    let glyphs = (loca.1 / entry).checked_sub(1).filter(|&g| u16::try_from(g).is_ok())?;
     Some(Sfnt { glyf, loca, long_loca, glyphs })
 }
 
@@ -513,25 +516,26 @@ fn streams(d: &[u8], s: &Sfnt, min_run: usize, glyphs: usize, threads: usize) ->
 /// The glyphs of `d` as streams, with simple glyphs written again with runs from `min_run`:
 /// in pieces of `STREAM_PIECE` glyphs on all threads, joined stream by stream (each glyph's
 /// part depends on it alone; a 15.7 MB CJK font's base took 14% of its level 4 decoding). None
-/// past `most` bytes of triplets (a byte a point at least), found as they are written, pieces
-/// started past it stopping at once: a degenerate font's points made its streams 600 times its
-/// size (C18 open item 2). The other streams take at most a few bytes a byte of the glyphs.
-#[allow(clippy::disallowed_methods)] // encoder: the transform's streams, stopped past `transformed_limit` (C21)
+/// past `most` bytes of triplets (a byte a point at least) on all threads together, counted as
+/// they are written, pieces started past it stopping at once: a degenerate font's points made its
+/// streams 600 times its size (C18 open item 2), and each thread took `most` of its own (council
+/// round 16, Neon H2: whether a font transformed depended on the threads). The other streams take
+/// at most a few bytes a byte of the glyphs (within what a `Vec` holds: [`font_held`]).
+#[allow(clippy::disallowed_methods)] // the streams of a font within `font_held` (32-bit targets), one length a glyph (at most 65,535: `sfnt`)
 fn streams_within(d: &[u8], s: &Sfnt, min_run: usize, glyphs: usize, threads: usize, most: usize) -> Option<(Streams, Vec<usize>)> {
     let piece = crate::tune::get("GLYPHPIECE", STREAM_PIECE);
     let pieces = glyphs.div_ceil(piece);
+    let written = (core::sync::atomic::AtomicUsize::new(0), most);
     if pieces < 2 || threads < 2 {
         let mut st = Streams::default();
-        return streams_of(d, s, min_run, 0..glyphs, &mut st, most).map(|lengths| (st, lengths));
+        return streams_of(d, s, min_run, 0..glyphs, &mut st, &written).map(|lengths| (st, lengths));
     }
-    let written = core::sync::atomic::AtomicUsize::new(0);
     let parts = crate::parallel(pieces, threads, |k| {
-        if written.load(core::sync::atomic::Ordering::Relaxed) > most {
+        if written.0.load(core::sync::atomic::Ordering::Relaxed) > most {
             return None;
         }
         let mut st = Streams::default();
-        let lengths = streams_of(d, s, min_run, k * piece..((k + 1) * piece).min(glyphs), &mut st, most)?;
-        written.fetch_add(st.triplets.len(), core::sync::atomic::Ordering::Relaxed);
+        let lengths = streams_of(d, s, min_run, k * piece..((k + 1) * piece).min(glyphs), &mut st, &written)?;
         Some((st, lengths))
     });
     let mut parts = parts.into_iter();
@@ -551,10 +555,11 @@ fn streams_within(d: &[u8], s: &Sfnt, min_run: usize, glyphs: usize, threads: us
 /// 6.3 ms; a 26 MB CJK font 99 and 103 ms; 64 no faster).
 const STREAM_PIECE: usize = 128;
 
-/// [`streams_within`] of the glyphs `range`, appended to `st`; their lengths. None once its
-/// triplets pass `most` bytes.
-#[allow(clippy::disallowed_methods)] // encoder: the transform's streams, stopped past `transformed_limit` (C21)
-fn streams_of(d: &[u8], s: &Sfnt, min_run: usize, range: core::ops::Range<usize>, st: &mut Streams, most: usize) -> Option<Vec<usize>> {
+/// [`streams_within`] of the glyphs `range`, appended to `st`; their lengths. None once the
+/// triplets `written` counts (with these) pass its most, or where they cannot be held (32-bit
+/// targets: doubled past 1 GiB they panicked; council round 16, Neon H2).
+#[allow(clippy::disallowed_methods)] // the transform's streams, stopped past `transformed_limit` (C21; on all threads together, C23), of a font within `font_held` (32-bit targets)
+fn streams_of(d: &[u8], s: &Sfnt, min_run: usize, range: core::ops::Range<usize>, st: &mut Streams, (written, most): &(core::sync::atomic::AtomicUsize, usize)) -> Option<Vec<usize>> {
     let entry = if s.long_loca { 4 } else { 2 };
     let offset = |k: usize| -> Option<usize> {
         let at = s.loca.0 + entry * k;
@@ -599,6 +604,9 @@ fn streams_of(d: &[u8], s: &Sfnt, min_run: usize, range: core::ops::Range<usize>
                             *flag = f | if o.on[k] { 0 } else { 128 };
                         }
                         st.triplets.truncate(t0 + at);
+                        if written.fetch_add(at, core::sync::atomic::Ordering::Relaxed).saturating_add(at) > *most {
+                            return None;
+                        }
                         let mut computed = [0u8; 8];
                         for (k, v) in b.iter().enumerate() {
                             computed[2 * k..2 * k + 2].copy_from_slice(&(*v as i16).to_be_bytes());
@@ -641,9 +649,6 @@ fn streams_of(d: &[u8], s: &Sfnt, min_run: usize, range: core::ops::Range<usize>
             st.pad_lengths.push(u8::try_from(pad).ok()?);
             st.pads.extend_from_slice(&g[end..]);
         }
-        if st.triplets.len() > most {
-            return None;
-        }
     }
     Some(lengths)
 }
@@ -677,7 +682,7 @@ fn transform_unchecked(d: &[u8]) -> Option<Vec<u8>> {
 /// by probing the first glyphs); none where the triplets pass `most` bytes.
 #[allow(clippy::disallowed_methods)] // the loca table and output exactly their room (`form_room`)
 fn transform_with(d: &[u8], min_run: Option<usize>, threads: usize, most: usize) -> Option<Vec<u8>> {
-    if d.len() < MIN_FONT {
+    if d.len() < MIN_FONT || !font_held(d.len()) {
         return None;
     }
     let s = sfnt(d)?;
@@ -1292,7 +1297,13 @@ fn glyph_of<'a>(d: &'a [u8], s: &Sfnt, i: usize) -> Option<&'a [u8]> {
 /// `glyf` and `loca`, and those glyphs' streams only.
 #[allow(clippy::disallowed_methods)] // encoder: the transform's streams, stopped past `transformed_limit` (C21); the output exactly its room (`form_room`)
 fn transform_subset(d: &[u8], s: &Sfnt, min_run: usize, keep: &[bool]) -> Option<Vec<u8>> {
+    if !font_held(d.len()) {
+        return None;
+    }
     let mut st = Streams::default();
+    // Within the encoder's cap, as the whole font's transform (the decoder's too: council round 16,
+    // Neon H2).
+    let written = (core::sync::atomic::AtomicUsize::new(0), transformed_limit(d.len()));
     let (mut kept, mut k) = (0, 0);
     while k < s.glyphs {
         if !keep[k] {
@@ -1303,7 +1314,7 @@ fn transform_subset(d: &[u8], s: &Sfnt, min_run: usize, keep: &[bool]) -> Option
         while k < s.glyphs && keep[k] {
             k += 1;
         }
-        streams_of(d, s, min_run, from..k, &mut st, usize::MAX)?;
+        streams_of(d, s, min_run, from..k, &mut st, &written)?;
         kept += k - from;
     }
     let mut out = form_room(d, s, &st);
@@ -1552,6 +1563,10 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], lim: crate::Lim<'_>, spare: &mut
     // space is too large after the header, so a reserved base value reads alike on every target).
     let (len, base_run, inner) = header(delta, (lim.out != usize::MAX).then_some(lim.out))?;
     lim.output(len)?;
+    // A base this target does not transform ([`font_held`]): too large here.
+    if base_run != 0 && !font_held(base.len()) {
+        return Err(Error::TooLarge);
+    }
     // The transformed base, and the transformed new font (charged as it is decoded). With a
     // memory limit the glyphs are rebuilt on one thread, each piece's not held apart first.
     let hold = lim.hold(if base_run == 0 || !lim.limited() { 0 } else { transform_memory(base) })?;
@@ -1568,7 +1583,10 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], lim: crate::Lim<'_>, spare: &mut
         let base = if base_run == 0 {
             base
         } else {
-            t_base = transform_with(base, Some(base_run), threads, usize::MAX).ok_or(Error::Corrupt)?;
+            // Within the encoder's cap, with a memory limit or without: a base transforming past it
+            // has no transformed form (a degenerate font's took 600 times its bytes; council round
+            // 16, Neon H2).
+            t_base = transform_with(base, Some(base_run), threads, transformed_limit(base.len())).ok_or(Error::Corrupt)?;
             &t_base[..]
         };
         crate::layers::check_inner(crate::layers::Kind::Font, inner)?;
@@ -1600,6 +1618,15 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], lim: crate::Lim<'_>, spare: &mut
         );
     }
     font
+}
+
+/// Whether a font of `len` bytes transforms on this target: on 32-bit ones up to `isize::MAX / 8`
+/// (256 MiB) only, where its streams (the triplets within [`transformed_limit`], the others a few
+/// bytes a byte of the glyphs), as they grow by doubling, and its transformed form are within what
+/// a `Vec` holds (the triplets of a 550 MiB font doubled past 1 GiB and panicked; council round
+/// 16, Neon H2). 64-bit targets transform any.
+const fn font_held(len: usize) -> bool {
+    usize::BITS > 32 || len <= isize::MAX as usize / 8
 }
 
 /// The most a font of `len` bytes may take transformed: a little more than the font for real
@@ -2346,6 +2373,58 @@ mod tests {
         d[0x304..0x308].copy_from_slice(&0x50u32.to_be_bytes());
         let s = Sfnt { glyf: (0x400, 0x100), loca: (0x300, 8), long_loca: true, glyphs: 1 };
         assert_eq!(glyph_of(&d, &s, 0), None);
+    }
+
+    /// A degenerate glyph: `n` points that do not move (a byte of flags per 256), canonical at
+    /// repeat threshold 3.
+    fn still_glyph(n: usize) -> Vec<u8> {
+        let o = Outline { contours: vec![n], instructions: (0, 0), on: vec![true; n], dx: vec![0; n], dy: vec![0; n], overlap: false, flags: (0, 0), end: 0, bounds: [0; 4], computed: Vec::new() };
+        let mut g = Vec::new();
+        g.extend_from_slice(&1i16.to_be_bytes());
+        g.extend_from_slice(&[0; 8]);
+        g.extend_from_slice(&((n - 1) as u16).to_be_bytes());
+        g.extend_from_slice(&0u16.to_be_bytes());
+        encode_points(&o, 3, &mut g, &mut Vec::new());
+        g
+    }
+
+    /// A `loca` declaring more than 65,535 glyphs is not a font's (a 1 GiB one declared 2^28,
+    /// whose tables passed what a `Vec` holds on 32-bit targets; council round 16, Neon H2).
+    #[test]
+    fn more_than_65535_glyphs_are_not_a_font() {
+        let f = font(&vec![Vec::new(); 65_535], true);
+        assert_eq!(sfnt(&f).map(|s| s.glyphs), Some(65_535));
+        let f = font(&vec![Vec::new(); 65_536], true);
+        assert!(sfnt(&f).is_none());
+    }
+
+    /// The transform's cap holds for the triplets of all threads together: a font transforms on
+    /// any number of threads exactly where it does on one (each thread took the whole cap, so a
+    /// font past it transformed on several; council round 16, Neon H2).
+    #[test]
+    fn transforms_past_the_cap_are_refused_on_any_number_of_threads() {
+        let f = font(&(0..1000).map(|k| still_glyph(200 + k % 7)).collect::<Vec<_>>(), true);
+        let s = sfnt(&f).expect("a font");
+        let total = streams(&f, &s, 3, s.glyphs, 1).expect("streams").0.triplets.len();
+        for most in [total - 1, total] {
+            for threads in [1, 2, 4] {
+                assert_eq!(streams_within(&f, &s, 3, s.glyphs, threads, most).is_some(), most >= total, "{most} of {total}, {threads} threads");
+            }
+        }
+    }
+
+    /// On 32-bit targets fonts past `isize::MAX / 8` bytes do not transform, and a delta against
+    /// such a base transformed is too large: their streams stay within what a `Vec` holds (the
+    /// triplets of 550 MiB doubled past 1 GiB and panicked; council round 16, Neon H2). Address
+    /// space only (zero pages).
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn fonts_past_what_their_streams_hold_are_too_large() {
+        let base = vec![0u8; isize::MAX as usize / 8 + 1];
+        let mut delta = vec![FONT_BYTE, 10, 3];
+        delta.extend(crate::encode_one(&[], b"x", crate::Options::level(0)));
+        assert_eq!(crate::decode(&base, &delta), Err(Error::TooLarge));
+        assert!(transform_with(&base, Some(3), 1, usize::MAX).is_none());
     }
 }
 
