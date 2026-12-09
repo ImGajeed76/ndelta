@@ -6,7 +6,6 @@
 //! with the distance in suffix order, so a search compares bytes only at the neighbours it
 //! offers and stops at the first too short (no array of common prefix lengths: building one
 //! took about as long as sorting, and 2 bytes per position).
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::encode::prefetch;
 use crate::prelude::*;
@@ -97,6 +96,7 @@ struct Anchors {
 
 impl Anchors {
     #[allow(clippy::cast_possible_truncation)]
+    #[allow(clippy::disallowed_methods)] // encoder: at most 4096 slots to start
     fn new(base: &[u8]) -> Self {
         // Insert distinct anchors directly into the table, growing on demand up to a cap of
         // `base.len() / 16` distinct entries (4x the expected 1/64 density). Repeating patterns
@@ -160,6 +160,7 @@ impl Anchors {
         true
     }
 
+    #[allow(clippy::disallowed_methods)] // encoder: slots doubled at half load, entries at most a 16th of the base (under the suffix array's 1 GiB): at most 2^27 of 12 bytes
     fn grow(&mut self) {
         self.bits += 1;
         let old = core::mem::replace(&mut self.slots, vec![(0, u32::MAX); 1 << self.bits]);
@@ -202,6 +203,7 @@ impl Anchors {
 /// (start, end, base position of the start): the parse searches only near changes, and what
 /// such a stretch holds its base twin holds too. None unless they leave out at least half of
 /// `new`: where much changed, the array holds all of it.
+#[allow(clippy::disallowed_methods)] // encoder: one an unchanged run of `2 * EDGE` bytes at least
 pub(crate) fn unchanged(base: &[u8], new: &[u8], (prefix, suffix): (usize, usize), max_input: usize) -> Vec<(usize, usize, usize)> {
     let mut found = Vec::new();
     if prefix > 0 {
@@ -321,6 +323,7 @@ impl SaIndex {
     /// what a `Vec` of 4 bytes a byte holds: on 32-bit targets 512 MiB panicked with "capacity
     /// overflow", council round 14, Sol L2).
     #[allow(clippy::cast_possible_truncation)]
+    #[allow(clippy::disallowed_methods)] // encoder: the suffix array's text, base and new within `isize::MAX / 4` (checked above), and one range a part left
     pub(crate) fn build(base: &[u8], new: &[u8], left: &[(usize, usize, usize)], max_input: usize) -> Option<Self> {
         if base.len() + new.len() > max_input.min(crate::limits::SUFFIX_ARRAY_MAX).min(isize::MAX.unsigned_abs() / 4) {
             return None;
@@ -459,6 +462,7 @@ impl SaIndex {
     /// Target positions before `target_floor` (relative to the new data) are not offered;
     /// `new` is the new data from there on, `base` the whole base.
     #[allow(clippy::too_many_arguments, clippy::many_single_char_names)]
+    #[allow(clippy::disallowed_methods)] // encoder: the matches of one position, at most a few a side
     pub(crate) fn matches(
         &self,
         (base, new): (&[u8], &[u8]),
@@ -550,6 +554,7 @@ impl SaIndex {
     }
 
     /// [`SaIndex::matches`] where the array holds all of the new data.
+    #[allow(clippy::disallowed_methods)] // encoder: the matches of one position, at most `per_side` a side
     fn matches_all(&self, i: usize, target_floor: usize, min_len: usize, (per_side, steps): (usize, usize), out: &mut Vec<(usize, usize)>) {
         let here = self.base_len + i;
         let floor = self.base_len + target_floor;

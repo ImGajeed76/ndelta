@@ -1,6 +1,5 @@
 //! Test builds only: the format values decodes read on this thread, for the frozen corpus's
 //! coverage (`frozen.rs`): every value the decoder accepts must come up in a stored delta.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;

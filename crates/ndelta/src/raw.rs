@@ -21,7 +21,6 @@
 //! that copy goes on to the end: almost every delta ends with a copy of the common suffix,
 //! whose length took two or three bytes. (One-byte base copies are written as literals
 //! elsewhere, so that a delta cut after one is refused.)
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 
@@ -47,6 +46,7 @@ const TARGET: u64 = 3;
 /// cursor it starts from. Their base copies need not be exact: differing bytes become literals.
 /// More than one window is written segmented ([`SEGMENTED_BYTE`]), to be decoded in parallel.
 /// The first `prefix` and last `suffix` bytes of `new` are known to equal the base's.
+#[allow(clippy::disallowed_methods)] // encoder: the segments' bytes, fewer than the new data held
 pub(crate) fn encode(
     base: &[u8],
     new: &[u8],
@@ -86,6 +86,7 @@ pub(crate) fn encode(
 
 /// Research (exec round 64): `parts` as [`encode`] takes them, written as one stream
 /// ([`RAW_BYTE`]): the windows' operations one after the other, base copies against one cursor.
+#[allow(clippy::disallowed_methods)] // encoder: the operations' bytes, fewer than the new data held
 pub(crate) fn encode_one(base: &[u8], new: &[u8], parts: &[(usize, Ops)], edges: (usize, usize)) -> Vec<u8> {
     let mut w = Writer { out: Vec::new(), cursor: 0, literals: 0..0, single: true };
     let mut i = 0;
@@ -219,6 +220,7 @@ impl Writer {
         if !self.literals.is_empty() {
             let run = self.literals.clone();
             self.op(LITERALS, run.len());
+            #[allow(clippy::disallowed_methods)] // encoder: the literals of the new data held
             self.out.extend_from_slice(&new[run]);
             self.literals = 0..0;
         }
@@ -413,6 +415,7 @@ pub(crate) fn decode_segmented(base: &[u8], delta: &[u8], lim: crate::Lim<'_>) -
         total = total.checked_add(len).ok_or(Error::Corrupt)?;
         bodies = bodies.checked_add(body).ok_or(Error::Corrupt)?;
         empty |= len == 0;
+        #[allow(clippy::disallowed_methods)] // within its room: one a 2 bytes of the delta (`held` above)
         table.push((len, body));
     }
     if empty || total != new_len || pos.checked_add(bodies) != Some(delta.len()) {
@@ -423,6 +426,7 @@ pub(crate) fn decode_segmented(base: &[u8], delta: &[u8], lim: crate::Lim<'_>) -
     let mut rest: &mut [u8] = &mut out;
     for &(len, body) in &table {
         let (part, tail) = core::mem::take(&mut rest).split_at_mut(len);
+        #[allow(clippy::disallowed_methods)] // within its room: `count`
         parts.push((part, &delta[pos..pos + body]));
         pos += body;
         rest = tail;
@@ -521,6 +525,7 @@ fn decode_parallel(
     let mut out = crate::zeroed(new_len)?;
     let ops = operations(base, delta, pos, new_len)?;
     let per = new_len.div_ceil(threads);
+    #[allow(clippy::disallowed_methods)] // one a thread
     let mut jobs = Vec::with_capacity(threads);
     let mut rest: &mut [u8] = &mut out;
     let (mut done, mut first) = (0, 0);
@@ -530,6 +535,7 @@ fn decode_parallel(
         let stop = ops.get(last).map_or(new_len, |o| o.0);
         let (part, tail) = core::mem::take(&mut rest).split_at_mut(stop - done);
         let (mine, start) = (&ops[first..last], done);
+        #[allow(clippy::disallowed_methods)] // within its room: one a thread
         jobs.push(move || {
             for &(at, len, from) in mine {
                 let dst = &mut part[at - start..at - start + len];
@@ -583,6 +589,7 @@ fn operations(
                     Some(&(_, 1, From::Back(dist))) if pos == delta.len() => From::Back(dist),
                     _ => return Err(error),
                 };
+                #[allow(clippy::disallowed_methods)] // one an operation of a delta byte at least: `decode` checks the delta against what they take first, `pieces` against `MIN_PIECE`
                 ops.push((at, rest, from));
                 refuse = ANY;
                 break;
@@ -629,6 +636,7 @@ fn operations(
                 From::Back(dist)
             }
         };
+        #[allow(clippy::disallowed_methods)] // one an operation of a delta byte at least: `decode` checks the delta against what they take first, `pieces` against `MIN_PIECE`
         ops.push((at, len, from));
         at += len;
     }
@@ -671,11 +679,14 @@ pub(crate) fn pieces<'a>(
         return Ok(None);
     }
     // Each piece with where it starts in the new data.
+    #[allow(clippy::disallowed_methods)] // one an operation, at most 2^26 (`pieces` refuses more)
     let mut pieces: Vec<(usize, &[u8])> = Vec::with_capacity(ops.len());
     let mut at = 0;
     for (_, len, from) in ops {
         match from {
+            #[allow(clippy::disallowed_methods)] // within its room: one an operation
             From::Delta(p) => pieces.push((at, &delta[p..p + len])),
+            #[allow(clippy::disallowed_methods)] // within its room: one an operation
             From::Base(p) => pieces.push((at, &base[p..p + len])),
             From::Back(dist) => {
                 let (mut src, mut left) = (at - dist, len);
@@ -690,6 +701,7 @@ pub(crate) fn pieces<'a>(
                         let (start, bytes) = pieces[k];
                         let skip = from_at - start;
                         let take = need.min(bytes.len() - skip);
+                        #[allow(clippy::disallowed_methods)] // at most `max_pieces` (under 2^26: returns past it)
                         pieces.push((written + (chunk - need), &bytes[skip..skip + take]));
                         if pieces.len() > max_pieces {
                             return Ok(None);

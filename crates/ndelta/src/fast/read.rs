@@ -1,11 +1,11 @@
 //! Reading the fast layout: its tables, then the operations decoded straight into the output.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 #[allow(clippy::wildcard_imports)] // a part of the parent module, split by topic
 use super::*;
 
 /// Reads which tables the delta brings for itself, and those tables; and whether it has
 /// dictionary words.
+#[allow(clippy::disallowed_methods)] // constant tables: `CONTEXTS` a group
 fn read_tables(r: &mut crate::fse::Reader<'_>) -> Result<(Fitted, bool), Error> {
     let mut fitted = Fitted::default();
     if r.bits_cold(1) == 0 {
@@ -64,6 +64,7 @@ pub(crate) fn read_number(r: &mut crate::fse::Reader<'_>) -> Result<usize, Error
 }
 
 #[allow(clippy::cast_possible_truncation)]
+#[allow(clippy::disallowed_methods)] // at most `alphabet` entries (checked above)
 pub(super) fn read_table(r: &mut crate::fse::Reader<'_>, alphabet: usize) -> Result<Table, Error> {
     let entries = read_number(r)?;
     if entries == 0 || entries > alphabet {
@@ -844,6 +845,7 @@ pub(crate) fn decode_output(
 pub(crate) fn put_gamma(items: &mut Vec<Item>, value: u64) {
     let n = value.ilog2();
     if n > 0 {
+        #[allow(clippy::disallowed_methods)] // encoder: items of one stream (`crate::stream_held`)
         items.push(Item::bits(0, n));
     }
     push_bits(items, value, n + 1);
@@ -913,6 +915,7 @@ pub(crate) fn read_compact_table(r: &mut crate::fse::Reader<'_>, alphabet: usize
 
 /// [`read_compact_table`] after its entry count `entries`.
 #[allow(clippy::cast_possible_truncation)]
+#[allow(clippy::disallowed_methods)] // at most `alphabet` entries (checked above)
 pub(crate) fn read_compact_entries(r: &mut crate::fse::Reader<'_>, alphabet: usize, entries: usize) -> Result<Table, Error> {
     if entries > alphabet {
         return Err(Error::Corrupt);
@@ -1089,6 +1092,7 @@ struct ApproxHeader {
 }
 
 /// Reads [`ApproxHeader`].
+#[allow(clippy::disallowed_methods)] // constant tables, and one a decision context: at most 256 hot bytes read
 fn read_approx_header(r: &mut crate::fse::Reader<'_>) -> Result<ApproxHeader, Error> {
     let repeats = read_gamma(r)?;
     let gaps = repeats == GAPS_MARK;
@@ -1203,6 +1207,7 @@ fn read_approx<'a>(
         coded,
         coded_at: 0,
         left: count,
+        #[allow(clippy::disallowed_methods)] // at most `rans::BLOCK`
         literals: Vec::with_capacity(count.min(crate::rans::BLOCK)),
         next_literal: 0,
         stored: None,

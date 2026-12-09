@@ -1,6 +1,5 @@
 //! Memory reused across encodes: dropped index tables kept per thread, and the models and
 //! vectors a [`Kept`] lends to an encode ([`lending`]).
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 #[allow(clippy::wildcard_imports)] // a part of the parent module, split by topic
 use super::*;
@@ -208,6 +207,7 @@ pub(super) fn give(model: &mut Model) {
 pub(super) fn give_lit(lit: LitCoder) {
     let left = with_lent(|lent| match lent {
         Some(pool) if pool.models.len() < KEPT_MODELS => {
+            #[allow(clippy::disallowed_methods)] // at most `KEPT_MODELS`
             pool.models.push(lit);
             None
         }
@@ -231,6 +231,7 @@ pub(super) fn give_approx(approx: Option<crate::approx::Approx>) {
     if let Some(approx) = approx {
         let left = with_lent(|lent| match lent {
             Some(pool) if pool.approx.len() < KEPT_APPROX => {
+                #[allow(clippy::disallowed_methods)] // at most `KEPT_APPROX`
                 pool.approx.push(approx);
                 None
             }
@@ -264,10 +265,12 @@ pub(crate) fn vec_for<T: Pooled>(n: usize) -> Vec<T> {
         let fits = (0..kept.len()).filter(|&k| kept[k].capacity() >= n).min_by_key(|&k| kept[k].capacity());
         fits.map(|k| kept.swap_remove(k))
     };
+    #[allow(clippy::disallowed_methods)] // an encoder table sized by its caller: a stream's at most, held (`crate::stream_held`)
     with_pool(take).flatten().unwrap_or_else(|| Vec::with_capacity(n))
 }
 
 /// `vec![x; n]`, in the memory of a lent vector if one is lent ([`vec_for`]).
+#[allow(clippy::disallowed_methods)] // an encoder table sized by its caller: a stream's at most, held (`crate::stream_held`)
 pub(crate) fn filled<T: Pooled + Clone>(n: usize, x: T) -> Vec<T> {
     if lent() {
         let mut v = vec_for(n);
@@ -288,6 +291,7 @@ pub(crate) fn give_vec<T: Pooled>(mut v: Vec<T>) {
         v.clear();
         let kept = T::kept(pool);
         if kept.len() < KEPT_VECS {
+            #[allow(clippy::disallowed_methods)] // at most `KEPT_VECS`
             kept.push(v);
             return None;
         }

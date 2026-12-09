@@ -4,7 +4,6 @@
 //! reference names a word by its rank and one of [`FORMS`] forms: an optional space before,
 //! the word as it is, with its first letter in upper case or all in upper case, and an
 //! optional space after.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 
 /// Each word as a length byte and its bytes (4 to 24), in rank order: for building the tables

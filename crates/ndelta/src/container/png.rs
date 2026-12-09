@@ -1,9 +1,9 @@
 //! PNG images: the IDAT chunks that hold one zlib stream between them, and the chunk sizes the
 //! decoder frames the rebuilt stream with again.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 #[allow(clippy::wildcard_imports)] // a part of the parent module, split by topic
 use super::*;
+use crate::grow::Grow;
 
 fn u32_be(data: &[u8], i: usize) -> Option<usize> {
     #[cfg(any(all(test, feature = "std"), ndelta_research))]
@@ -24,11 +24,14 @@ pub(super) fn idat_chunks(data: &[u8], i: usize) -> Option<(usize, Vec<usize>, V
         let len = u32_be(data, at)?;
         let end = (at + 8).checked_add(len)?;
         data.get(at + 8..end)?;
+        #[allow(clippy::disallowed_methods)] // one a chunk of 12 bytes at least
         spans.push((at + 8, len));
         at = end.checked_add(4).filter(|&e| e <= data.len())?;
     }
+    #[allow(clippy::disallowed_methods)] // the chunks' bytes, of the data held
     let mut joined = Vec::with_capacity(spans.iter().map(|s| s.1).sum());
     for &(from, len) in &spans {
+        #[allow(clippy::disallowed_methods)] // within its room: the chunks' bytes
         joined.extend_from_slice(&data[from..from + len]);
     }
     Some((at, spans.into_iter().map(|s| s.1).collect(), joined))
@@ -77,11 +80,8 @@ impl Idat {
             if let Some(len) = u32_be(data, at - 4)
                 && let Some(end) = (at + 8).checked_add(len).filter(|&end| end <= data.len())
             {
-                // A push doubles: within what a `Vec` holds (per chunk found).
-                if chunks.len() == chunks.capacity() && chunks.len() > isize::MAX.unsigned_abs() / (2 * size_of::<Chunk>()) {
-                    return None;
-                }
-                chunks.push(Chunk { at, len, total: len, end, next: NO_CHUNK });
+                // One a chunk found: past what a `Vec` holds (32-bit targets) none.
+                chunks.grown(Chunk { at, len, total: len, end, next: NO_CHUNK }).ok()?;
             }
         }
         // From the last: the chunk after each, later in the data, is done.
@@ -148,6 +148,7 @@ impl Joined {
             if kept == NO_CHUNK {
                 self.bytes = Vec::new();
             }
+            #[allow(clippy::disallowed_methods)] // a chain's chunks, bytes of the data held
             let mut bytes = Vec::with_capacity(chunks[k].total);
             let mut m = k;
             while m != NO_CHUNK {
@@ -158,10 +159,12 @@ impl Joined {
                 }
                 // A chain going on with the one kept: its bytes from there.
                 if kept == m {
+                    #[allow(clippy::disallowed_methods)] // within its room: a chain's chunks
                     bytes.extend_from_slice(&self.bytes[self.bytes.len() - chunks[m].total..]);
                     break;
                 }
                 let c = &chunks[m];
+                #[allow(clippy::disallowed_methods)] // within its room: a chain's chunks
                 bytes.extend_from_slice(&data[c.at + 4..][..c.len]);
                 m = c.next;
             }
@@ -262,6 +265,7 @@ impl IdatSizes {
 
 /// The IDAT chunks of `sizes` that frame `zlib`, the joined zlib stream, if the sizes add up
 /// to its length.
+#[allow(clippy::disallowed_methods)] // within the room reserved exactly below: the chunks' framing and `zlib`
 pub(super) fn idat_frame(zlib: &[u8], sizes: &IdatSizes) -> Option<Vec<u8>> {
     if sizes.total()? != zlib.len() {
         return None;
@@ -313,11 +317,7 @@ pub(super) fn read_idat_sizes(data: &[u8], pos: &mut usize, max_count: usize) ->
     // targets: 2^28 sizes in 256 MiB doubled to 2 GiB and panicked; council round 14 sweep).
     let mut sizes = Vec::new();
     for _ in 0..count {
-        let size = read_usize(data, pos)?;
-        if sizes.len() == sizes.capacity() && sizes.len() > isize::MAX.unsigned_abs() / (2 * size_of::<usize>()) {
-            return Err(Error::TooLarge);
-        }
-        sizes.push(size);
+        sizes.grown(read_usize(data, pos)?)?;
     }
     Ok(IdatSizes::Listed(sizes))
 }
@@ -331,6 +331,29 @@ mod tests {
         let mut data = b"\0\0\0\0IDAT".repeat(n);
         data.extend_from_slice(&[0; 4]);
         data
+    }
+
+    /// Every growth of the chunk index and of listed sizes failed in turn, as on 32-bit targets
+    /// out of room: no index (the scan's `TooLarge`), the sizes too large; never other chunks or
+    /// sizes (C22: by type, the predicates before each push deleted).
+    #[cfg(feature = "std")]
+    #[test]
+    fn failed_growths_give_no_index_or_too_large_sizes() {
+        use crate::grow::faults;
+        let data = empty_chunks(40);
+        let whole = Idat::new(&data).map(|i| i.chunks.len());
+        assert_eq!(whole, Some(40));
+        let sizes = [7usize, 3, 9, 1, 12, 5];
+        let mut listed = Vec::new();
+        write_idat_sizes(&mut listed, &sizes);
+        for k in 0..8 {
+            faults::fail(k);
+            assert_eq!(Idat::new(&data).map(|i| i.chunks.len()), None, "growth {k}");
+            faults::fail(k);
+            let read = read_idat_sizes(&listed, &mut 0, 100).map(|s| s.iter().collect::<Vec<_>>());
+            faults::fail(usize::MAX);
+            assert_eq!(read, if k < sizes.len() { Err(Error::TooLarge) } else { Ok(sizes.to_vec()) }, "growth {k}");
+        }
     }
 
     /// Listed sizes past what a `Vec` holds are too large (32-bit targets: 2^28 + 1 one-byte

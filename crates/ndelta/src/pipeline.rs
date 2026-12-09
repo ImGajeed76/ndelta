@@ -1,7 +1,6 @@
 //! The encoder around the core delta: which layers wrap it (containers, fonts, base64, filters,
 //! code signatures, call sites, a zstd frame after the base), each priced against the plain
 //! delta, and the chain of levels a level tries.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 #[allow(clippy::wildcard_imports)] // a part of the parent module, split by topic
 use super::*;
@@ -251,6 +250,7 @@ fn call_sites(base: &[u8], new: &[u8], options: Options) -> Option<callsite::Pla
 /// twice the encode of the programs that have the tables (level 3: +0.42% on 1 of 40 ELF pairs,
 /// duckdb x64; level 4: 1 of 41, +0.5%, exec round 74; level 5: 1 of 47, +0.53%, exec round 75;
 /// level 6: 2 of 85, worst +0.75%, helix Mach-O ARM64, consolidation E1).
+#[allow(clippy::disallowed_methods)] // encoder: a layer's header (a few bytes, or tables smaller than the data held) and the inner delta held
 fn with_call_sites((base_rows, side, _): callsite::Plan, (inner, inner_time): Timed, options: Options) -> Timed {
     // Above the default level at least level 5: the rows are a few percent of the delta and of
     // its decoding time (40 Rust/C++ pairs at level 3: -0.5% median for +0.1% decode
@@ -451,6 +451,7 @@ impl Signed {
     /// at (SHA-256 without the SHA instructions), takes more of the time: at level 4 two x86-64
     /// slices then lost their filter over the cap (ruff, uv: +27%) where with SHA-NI they decode
     /// 1.03x as slowly as without it. Off until that rate is settled.
+    #[allow(clippy::disallowed_methods)] // encoder: a layer's header (a few bytes, or tables smaller than the data held) and the inner delta held
     fn encode(self, new: &mut [u8], options: Options, encode: impl FnOnce(&mut [u8]) -> Timed) -> Option<Vec<u8>> {
         let price = Self::price(options.tuned().level, options.switch(SW_CODESIGN))?;
         let kept = codesign::zero(new, &self.tables);
@@ -496,6 +497,7 @@ enum Unfiltered {
 /// `lens`) if smaller than `delta` (with the charge on its decoding time where priced,
 /// [`slowdown_charge`]) or if that is empty, else `delta`; where both decoding times are
 /// modelled (no container delta), as [`takes_layer`] weighs them.
+#[allow(clippy::disallowed_methods)] // encoder: a layer's header (a few bytes, or tables smaller than the data held) and the inner delta held
 fn with_filtered(((delta, delta_time), priced): (Timed, Option<(u64, usize)>), choice: filter::Choice, (inner, inner_time): Timed, (base_len, new_len, options): (usize, usize, Options)) -> Timed {
     let charge = priced.map_or(0, |(time, price)| slowdown_charge(delta.len(), time, decode_time(delta_work(&inner, base_len, new_len)), price));
     #[cfg(ndelta_knobs)]
@@ -569,6 +571,7 @@ fn filter_choice(base: &[u8], new: &[u8], options: Options) -> Option<filter::Ch
 }
 
 /// Everything of [`encode_with`] but the coding of filtered inputs.
+#[allow(clippy::disallowed_methods)] // encoder: a layer's header (a few bytes, or tables smaller than the data held) and the inner delta held
 fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
     if options.tuned().level == 0 {
         return Unfiltered::Done((encode_raw(base, new, options, false), None));
@@ -731,6 +734,7 @@ fn plain_delta(base: &[u8], new: &[u8], options: Options) -> Timed {
 /// same decoding speed or better (Playfair Italic VF 0→4, 1.9 MB: 864,625 bytes decoded in
 /// 10 ms against 774,000 in 4 ms; a 15.7 MB CJK font 0→4: 5.10 MB against 4.59 MB).
 #[cfg(feature = "zstd")]
+#[allow(clippy::disallowed_methods)] // encoder: the zstd frame held and a byte
 fn zstd_after(base: &[u8], new: &[u8], options: Options, delta: &[u8]) -> Option<Vec<u8>> {
     let _phase = phases::enter("zstd_after", 0);
     if !options.zstd
@@ -914,6 +918,7 @@ pub(crate) const fn level4_options(options: Options) -> Options {
 /// wins, the lower level on ties: it decodes at least as fast; level 6's mixed models took 5x level
 /// 3's fast layout's cycles for the same 40 bytes of a 54 KB source file), and whether level 4's
 /// own delta is weighed with them ([`level4_inside`]).
+#[allow(clippy::disallowed_methods)] // at most 6 options a level chain
 fn chain_of(new: &[u8], options: Options, level: u8) -> (Vec<Options>, bool) {
     let mut chain = vec![options];
     // Level 2 codes binaries in level 1's layout, which decodes as fast from level 1's own
@@ -964,6 +969,7 @@ fn chain_of(new: &[u8], options: Options, level: u8) -> (Vec<Options>, bool) {
 
 /// [`encode_at_least_as_small_timed`] with the suffix array and the parses of a level that
 /// codes this one too (`lent`).
+#[allow(clippy::disallowed_methods)] // one entry a level of the chain: at most 7
 fn encode_chain(base: &[u8], new: &[u8], options: Options, lent: Option<(&encode::SaCell, &encode::ParseMemo)>) -> (Vec<u8>, Option<u64>) {
     let level = options.level.min(Options::MAX_LEVEL);
     // Level 5 codes data that looks random throughout (compressed packages kept compressed) as
@@ -1076,6 +1082,7 @@ fn encode_chain(base: &[u8], new: &[u8], options: Options, lent: Option<(&encode
 
 /// `bodies` (each the default level's where `default` says so) with the codings their encoders
 /// set aside (`set_aside`), each right after its body; those are never the default level's.
+#[allow(clippy::disallowed_methods)] // one a body of the level chain: a few
 fn with_set_aside(bodies: Vec<Timed>, mut set_aside: Vec<Vec<Timed>>, default: &[bool]) -> (Vec<Timed>, Vec<bool>) {
     let mut all = Vec::with_capacity(bodies.len() + set_aside.len());
     let mut flags = Vec::with_capacity(all.capacity());

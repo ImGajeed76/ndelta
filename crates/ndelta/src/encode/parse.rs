@@ -1,6 +1,5 @@
 //! The parsers: the greedy and optimal searches of one window for copies and literals
 //! ([`Parser`]), with the tuning constants they read.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 #[allow(clippy::wildcard_imports)] // a part of the parent module, split by topic
 use super::*;
@@ -171,6 +170,7 @@ impl Runs {
     /// Notes the match of `len` bytes at base position `p` and new position `i`, extended back
     /// by `back`.
     #[inline]
+    #[allow(clippy::disallowed_methods)] // `RUNS`, a constant
     fn put(&mut self, block: usize, p: usize, i: usize, back: usize, len: usize) {
         if self.slots.is_empty() {
             self.slots = vec![(usize::MAX, 0, 0, 0); RUNS];
@@ -417,6 +417,7 @@ const NEAR_SPAN_MIN: usize = 1 << 12;
 impl Near {
     /// An empty index for a parser over `changed` new bytes, with the shared index holding
     /// every `far`th position and this one every `dense`th of the others.
+    #[allow(clippy::disallowed_methods)] // a bit a block of the base
     pub(super) fn new(base: &[u8], dense: usize, far: usize, changed: usize, tags: bool) -> Self {
         let span = (base.len() / dense)
             .min(1 << NEAR_SPAN_LOG)
@@ -477,6 +478,7 @@ impl Parser<'_> {
         )
     }
 
+    #[allow(clippy::disallowed_methods)] // encoder: the candidates of one position, a few
     fn push_cand(cands: &mut Vec<Cand>, src: Src, len: usize, back: usize) {
         if let Some(c) = cands.iter_mut().find(|c| c.src == src && c.back == back) {
             c.len = c.len.max(len);
@@ -501,6 +503,7 @@ impl Parser<'_> {
 
     /// Candidates the state names without a search: the repeats, the diagonal and the last
     /// four target distances.
+    #[allow(clippy::disallowed_methods)] // encoder: the candidates of one position, a few
     fn repeat_candidates(&self, st: &State, i: usize, rest: &[u8], cands: &mut Vec<Cand>) {
         for k in 0..REPS {
             let p = st.reps[k];
@@ -749,6 +752,7 @@ impl Parser<'_> {
     /// then encodes it. Returns the position reached.
     #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
     #[inline(never)]
+    #[allow(clippy::disallowed_methods)] // encoder: the parse's state of one block, at most `WINDOW` positions, and operations of one stream (`crate::stream_held`)
     fn optimal_block(&mut self, start: usize) -> usize {
         let n = self.new.len();
         self.block_start = start;
@@ -887,6 +891,7 @@ impl Parser<'_> {
 
     /// Ends the block that began at `start` with an approximate copy of `len` bytes along
     /// the diagonal of node `j`. Returns the position reached.
+    #[allow(clippy::disallowed_methods)] // encoder: the parse's operations, at most one a byte of one stream (`crate::stream_held`)
     fn take_approximate(&mut self, start: usize, j: usize, len: usize) -> usize {
         self.path_to(j);
         let st = self.states[j];
@@ -899,6 +904,7 @@ impl Parser<'_> {
 
     /// Ends the block that began at `start` with the copy `c` found at node `at`, extended
     /// as far as it matches. Returns the position reached.
+    #[allow(clippy::disallowed_methods)] // encoder: the parse's operations, at most one a byte of one stream (`crate::stream_held`)
     fn take(&mut self, start: usize, at: usize, c: Cand) -> usize {
         self.path_to(at - c.back);
         let st = self.states[at - c.back];
@@ -1067,6 +1073,7 @@ impl Parser<'_> {
     /// its length less its own entry and the break in the literal run (4-6 bytes for a far offset):
     /// under 10 bytes, and a random-looking block holds one only by structure that a longer match
     /// at a sample would show. Each block is judged once, when the parse first reaches it.
+    #[allow(clippy::disallowed_methods)] // a bit a block of the new data: under a bit a byte
     fn dead_end(&mut self, i: usize) -> Option<usize> {
         let (step, size) = (self.dead.0, self.dead.1);
         if step == 0 {
@@ -1130,6 +1137,7 @@ impl Parser<'_> {
     }
 
     /// Notes one literal in the operation record, merging runs.
+    #[allow(clippy::disallowed_methods)] // encoder: the parse's operations, at most one a byte of one stream (`crate::stream_held`)
     fn record_literal(&mut self) {
         match self.ops.last_mut() {
             Some((None, run)) => *run += 1,
@@ -1161,6 +1169,7 @@ impl Parser<'_> {
     ///
     /// The state is updated where it is stored and read from there: copying it right after
     /// the update made the copy wait for the update's narrow stores.
+    #[allow(clippy::disallowed_methods)] // encoder: the parse's state of one block, at most `WINDOW` positions
     fn push_state(&mut self, j: usize) {
         if j == 0 {
             self.states.push(self.st);
@@ -1177,6 +1186,7 @@ impl Parser<'_> {
     }
 
     #[allow(clippy::cast_possible_truncation)]
+    #[allow(clippy::disallowed_methods)] // encoder: the parse's state of one block, at most `WINDOW` positions
     fn relax_literal(&mut self, j: usize, i: usize) {
         if self.costs.len() < j + 2 {
             self.costs.push(INF);
@@ -1240,6 +1250,7 @@ impl Parser<'_> {
     /// tables: without the candidate that continues the copy ([`Parser::continuation`]), which
     /// stays in place in `cands`.
     #[inline(never)]
+    #[allow(clippy::disallowed_methods)] // encoder: the candidates of one position, a few
     fn relax_after_copy(&mut self, cands: &mut Vec<Cand>, j: usize, limit: usize) -> usize {
         let Some(k) = self.continuation(j, cands, limit) else {
             return self.relax_copies(cands, j, limit);
@@ -1253,6 +1264,7 @@ impl Parser<'_> {
     /// Offers every useful length of the copy candidates `cands`, found at node `j`, to the
     /// nodes they reach. Returns the furthest node reached.
     #[allow(clippy::cast_possible_truncation)]
+    #[allow(clippy::disallowed_methods)] // encoder: the parse's state of one block, at most `WINDOW` positions
     fn relax_copies(&mut self, cands: &[Cand], j: usize, limit: usize) -> usize {
         let mut furthest = 0;
         let mut model = self.coder.as_deref_mut().map(|c| &mut c.model);
@@ -1357,6 +1369,7 @@ impl Parser<'_> {
     /// Offers the dictionary words that start at node `j` (new position `i`), in each of
     /// their forms. Returns the furthest node reached.
     #[allow(clippy::cast_possible_truncation)]
+    #[allow(clippy::disallowed_methods)] // encoder: the parse's state of one block, at most `WINDOW` positions
     fn relax_words(&mut self, j: usize, i: usize, limit: usize) -> usize {
         if !self.dict {
             return 0;
@@ -1400,6 +1413,7 @@ impl Parser<'_> {
         furthest
     }
 
+    #[allow(clippy::disallowed_methods)] // encoder: the parse's operations, at most one a byte of one stream (`crate::stream_held`)
     fn path_to(&mut self, end: usize) {
         self.path.clear();
         let mut j = end;
@@ -1412,6 +1426,7 @@ impl Parser<'_> {
     }
 
     #[inline(never)]
+    #[allow(clippy::disallowed_methods)] // encoder: the parse's operations, at most one a byte of one stream (`crate::stream_held`)
     fn emit_path(&mut self, start: usize) {
         let mut i = start;
         for k in 0..self.path.len() {
@@ -1704,6 +1719,7 @@ impl Parser<'_> {
 
     /// One pass, taking the best-looking match at each position: the fast levels. Each
     /// position is looked up in the target index before it is added to it.
+    #[allow(clippy::disallowed_methods)] // encoder: the parse's operations, at most one a byte of one stream (`crate::stream_held`)
     fn greedy(&mut self) {
         let n = self.new.len();
         // The least score of a copy worth taking. Raw prices are whole bytes: a copy is taken
@@ -1907,6 +1923,7 @@ impl Parser<'_> {
 
     /// Takes the copy `found` at `i` after the literals from `pending` on; returns where the
     /// parse goes on.
+    #[allow(clippy::disallowed_methods)] // encoder: the parse's operations, at most one a byte of one stream (`crate::stream_held`)
     fn scan_take(
         &mut self,
         pending: usize,
@@ -1972,6 +1989,7 @@ impl Parser<'_> {
     /// but the diagonal resumes within a few bytes (a changed field), the byte is a literal.
     /// Otherwise one look into each index finds the best-scoring match, taken unless the next
     /// positions offer a clearly better one. Unmatched stretches are crossed in growing steps.
+    #[allow(clippy::disallowed_methods)] // encoder: the parse's operations, at most one a byte of one stream (`crate::stream_held`)
     fn scan(&mut self) {
         let new = self.new;
         let n = new.len();

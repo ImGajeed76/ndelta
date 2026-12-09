@@ -29,7 +29,6 @@
 //! per byte, so unchanged stretches cost neither bits nor decoding time. Usually it needs no
 //! number: the next record starts where the base next holds the bytes around the last
 //! cluster's first change (in a tar, the next header), and one bit says so.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 
@@ -216,6 +215,7 @@ const fn flag_contexts(clusters: bool) -> usize {
 }
 
 /// `vec![x; n]` in the memory of `v` if it has any.
+#[allow(clippy::disallowed_methods)] // its callers' tables: constants, or a page of the base's code each (under 0.005 bytes a base byte)
 fn refilled<T: Clone>(mut v: Vec<T>, n: usize, x: T) -> Vec<T> {
     if v.capacity() == 0 {
         return vec![x; n];
@@ -239,6 +239,7 @@ fn cleared(mut diff: Vec<[FineProb; 256]>) -> Vec<[FineProb; 256]> {
 }
 
 impl Approx {
+    #[allow(clippy::disallowed_methods)] // constant tables
     pub(crate) fn new(ahead: bool, clusters: bool) -> Self {
         let tables = Tables {
             changed: vec![0; flag_contexts(clusters)],
@@ -2555,6 +2556,7 @@ struct KeyIndex {
 const RING: usize = 2 * RECORD_SEARCH;
 
 /// A boxed array of [`NONE`], built on the heap.
+#[allow(clippy::disallowed_methods)] // `N`, a constant
 fn unset<const N: usize>() -> Box<[u32; N]> {
     vec![NONE; N].into_boxed_slice().try_into().unwrap_or_else(|_| unreachable!())
 }

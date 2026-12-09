@@ -5,7 +5,6 @@
 //! the same bitstream. The encoder runs backwards over the symbols and writes bits forwards;
 //! the decoder reads the bits backwards, from a marker bit at the end, so it sees symbols
 //! in their original order. The final state costs only `LOG` bits.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 
@@ -210,10 +209,12 @@ impl Table {
     #[allow(clippy::cast_possible_truncation)]
     fn encoder(freq: &[u16], spread: &[u16]) -> Self {
         // Where each symbol's transitions start, then the next one to fill.
+        #[allow(clippy::disallowed_methods)] // one a symbol of the alphabet
         let mut fill = vec![0u32; freq.len() + 1];
         for (s, &f) in freq.iter().enumerate() {
             fill[s + 1] = fill[s] + u32::from(f);
         }
+        #[allow(clippy::disallowed_methods)] // `SIZE`, a constant
         let mut next = vec![0u16; SIZE];
         for (u, &s) in spread.iter().enumerate() {
             let s = usize::from(s);
@@ -594,6 +595,7 @@ fn entry_from<P: Pairs + ?Sized>(
 /// frequency)` in ascending symbol order, none zero, summing to `SIZE`.
 pub(crate) fn decoding_states(pairs: impl Iterator<Item = (u16, u16)>) -> Box<[u32; SIZE]> {
     let mut states = spare_states().unwrap_or_else(|| {
+        #[allow(clippy::disallowed_methods)] // `SIZE`, a constant
         let fresh: Box<[u32]> = vec![0; SIZE].into_boxed_slice();
         fresh.try_into().unwrap_or_else(|_| Box::new([0; SIZE]))
     });
@@ -634,6 +636,7 @@ impl Drop for Built {
             let _ = STATES.try_with(|s| {
                 let mut spare = s.borrow_mut();
                 if spare.len() < SPARE_STATES {
+                    #[allow(clippy::disallowed_methods)] // at most `SPARE_STATES`
                     spare.push(states);
                 }
             });
@@ -675,6 +678,7 @@ impl BitWriter {
         self.count += count;
         if self.count >= 32 {
             #[allow(clippy::cast_possible_truncation)]
+            #[allow(clippy::disallowed_methods)] // encoder: the coded bits, fewer bytes than the symbols coded
             self.out.extend_from_slice(&(self.acc as u32).to_le_bytes());
             self.acc >>= 32;
             self.count -= 32;
@@ -691,6 +695,7 @@ impl BitWriter {
         }
     }
 
+    #[allow(clippy::disallowed_methods)] // encoder: the coded bits, held, copied
     pub(crate) fn finish(mut self, out: &mut Vec<u8>) {
         self.put(1, 1);
         let bytes = self.count.div_ceil(8) as usize;

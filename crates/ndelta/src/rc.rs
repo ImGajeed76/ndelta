@@ -2,7 +2,6 @@
 //!
 //! Carry-propagating encoder in the style of LZMA. The encoder trims its tail so that a
 //! stream costs only the bytes it needs; the decoder treats bytes past the end as zero.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 
@@ -391,6 +390,7 @@ impl Encoder {
             let carry = (self.low >> 32) as u8;
             let mut byte = self.cache;
             loop {
+                #[allow(clippy::disallowed_methods)] // encoder: the coded bytes, fewer than the symbols coded (out of memory only where those fit)
                 self.out.push(byte.wrapping_add(carry));
                 byte = 0xFF;
                 self.cache_size -= 1;

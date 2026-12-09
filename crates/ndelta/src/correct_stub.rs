@@ -1,7 +1,6 @@
 //! Stand-in for `ndelta_deflate::correct` where the `corrections` feature is off: deflate
 //! streams that zlib did not write stay compressed, and the decoder refuses deltas that rebuild
 //! such streams (the container layer checks first and names the feature).
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 

@@ -1,7 +1,6 @@
 //! Zip structure for streams: local headers read as new data arrives, and the base's central
 //! directory, so that a changed entry can be expanded against its counterpart in the base.
 //! The container layer reads local headers too; the rest serves streams (std) only.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 #![cfg_attr(not(feature = "std"), allow(dead_code))]
 
 use crate::prelude::*;
@@ -100,6 +99,7 @@ pub(crate) fn central_directory(data: &[u8]) -> Option<Vec<Entry>> {
     }
     let mut at = usize::try_from(offset).ok()?;
     let cap = usize::try_from(count).unwrap_or(usize::MAX).min(data.len() / 46).min(1 << 20);
+    #[allow(clippy::disallowed_methods)] // at most 2^20 (past that grown fallibly below)
     let mut entries = Vec::with_capacity(cap);
     for _ in 0..count {
         let rec = data.get(at..)?;
@@ -125,6 +125,7 @@ pub(crate) fn central_directory(data: &[u8]) -> Option<Vec<Entry>> {
         // Grown as the push grows it, where that can be had: else no index (32-bit targets: 2^25
         // entries, 44 bytes each, doubled past what a `Vec` holds; council round 15, Sol L1).
         entries.try_reserve(1).ok()?;
+        #[allow(clippy::disallowed_methods)] // room made just above
         entries.push(Entry { name, header, method: u16_at(rec, 10)?, crc: u32_at(rec, 16)?, compressed, size });
         at = at.checked_add(46 + name_len + extra_len + comment_len)?;
     }

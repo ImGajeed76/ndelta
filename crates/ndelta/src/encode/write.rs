@@ -1,11 +1,11 @@
 //! Writing operations in the inline, separated and approximate layouts.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 #[allow(clippy::wildcard_imports)] // a part of the parent module, split by topic
 use super::*;
 
 /// The start of an inline coding with `capacity` bytes reserved: nothing for the plain
 /// models, else the separated layout's header of mode [`LiteralMode::Inline`] naming them.
+#[allow(clippy::disallowed_methods)] // encoder: the coding's room, its callers' estimate of its size
 pub(super) fn inline_header(models: InlineModels, capacity: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(capacity);
     if !models.plain() {
@@ -298,6 +298,7 @@ fn mismatches(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)]) -> (usize, 
 /// (`quick`) also leaves out the look-ahead and forward-extended variants on archives, and
 /// the look-ahead one on text segments of `QUICK_AHEAD_MAX` bytes or more.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::disallowed_methods)] // a few variants, and lists of operations of one stream (`crate::stream_held`)
 pub(super) fn later_variants(
     base: &[u8],
     new: &[u8],
@@ -457,6 +458,7 @@ pub(crate) fn without_few_words(ops: &[(Option<Src>, usize)]) -> Option<Ops> {
 }
 
 /// `ops` with their dictionary words as literals, if they have any.
+#[allow(clippy::disallowed_methods)] // encoder: operations of one stream, at most one a byte (`crate::stream_held`)
 pub(crate) fn without_words(ops: &[(Option<Src>, usize)]) -> Option<Ops> {
     if !has_words(ops) {
         return None;
@@ -618,6 +620,7 @@ pub(super) const SEPARATE_MIN_LITERALS: usize = 1024;
 /// The literals are stored either as they are or, when that looks cheaper, as differences
 /// from the base bytes on the diagonal of the last copy (bsdiff's trick: recompiled code
 /// changes many addresses by the same amount).
+#[allow(clippy::disallowed_methods)] // encoder: the literals of one stream, held
 pub(super) fn encode_separated(
     base: &[u8],
     new: &[u8],
@@ -673,6 +676,7 @@ pub(super) fn encode_separated(
 /// Codes `ops` whose base copies may differ from the base, with approximate copies; `None`
 /// as soon as the output would exceed `limit` bytes.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::disallowed_methods)] // encoder: the literals of one stream, held
 pub(super) fn encode_approximate(
     base: &[u8],
     new: &[u8],
@@ -751,6 +755,7 @@ pub(super) struct Approximate {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::disallowed_methods)] // encoder: the literals of one stream, held, and a header
 fn write_separated(
     base: &[u8],
     new: &[u8],

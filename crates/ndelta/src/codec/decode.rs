@@ -1,6 +1,5 @@
 //! Decoding the operation model's layouts: the output and its room, copies from the base and
 //! from the output, the inline and separated layouts.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 #[allow(clippy::wildcard_imports)] // a part of the parent module, split by topic
 use super::*;
@@ -162,6 +161,7 @@ pub(crate) trait Sink: core::ops::DerefMut<Target = [u8]> {
     fn extend_from_slice(&mut self, bytes: &[u8]);
 }
 
+#[allow(clippy::disallowed_methods)] // the encoder's word forms and tests: a word's bytes at most
 impl Sink for Vec<u8> {
     fn push(&mut self, byte: u8) {
         Vec::push(self, byte);
@@ -393,6 +393,7 @@ impl Output {
 
     /// The output in order: pieces of `buf` and the base bytes of the holes.
     #[cfg(feature = "std")]
+    #[allow(clippy::disallowed_methods)] // within its room: two a hole and one
     pub(crate) fn pieces<'a>(&'a self, base: &'a [u8]) -> Vec<&'a [u8]> {
         let mut pieces = Vec::with_capacity(2 * self.holes.len() + 1);
         let mut done = 0;
@@ -473,6 +474,7 @@ impl<'a> Out<'a> {
     #[inline(never)]
     fn hole(&mut self, source: &[u8], offset: usize) {
         let left_out = source.len() - HOLE_TAIL;
+        #[allow(clippy::disallowed_methods)] // one a base copy of `HOLE_MIN` bytes at least of the output
         self.holes.push(Hole { at: self.buf.len(), skipped: self.skipped, from: offset, len: left_out });
         self.skipped += left_out;
         self.buf.extend_from_slice(&source[left_out..]);
@@ -872,6 +874,7 @@ impl Spare {
 
     /// Gives back the buffer of a version no longer needed.
     pub(crate) fn give_version(&mut self, buf: Vec<u8>) {
+        #[allow(clippy::disallowed_methods)] // one a version held, given back
         self.versions.push(buf);
     }
 

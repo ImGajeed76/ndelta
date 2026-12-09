@@ -1,6 +1,5 @@
 //! Choosing among codings by size and decoding time: approximate copies tried, the decode work
 //! model ([`Work`]), prices and the caps on slowdown.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 #[allow(clippy::wildcard_imports)] // a part of the parent module, split by topic
 use super::*;
@@ -667,6 +666,7 @@ pub(super) fn timed((coding, work, passed): Chosen) -> Coded {
 /// delta's (a segment 1.9% smaller for a 6.5x slowdown of its own was 1.18x for the delta).
 /// Returns the segments' modelled decoding time (beyond the delta's start and the decoding
 /// around it), if all have one.
+#[allow(clippy::disallowed_methods)] // one entry a segment coded (each of 1 MiB at least)
 pub(super) fn price_segments(codings: &mut [(Vec<u8>, Layout)], timed: Vec<Option<Timed>>, (price, cap, outer): (usize, u16, u64), base_len: usize) -> Option<u64> {
     if timed.iter().all(|t| t.as_ref().is_none_or(|t| t.without.is_none())) || crate::tune::get("SEGPRICE", 1) == 0 {
         return timed.iter().map(|t| t.as_ref().map(|t| t.time)).sum();

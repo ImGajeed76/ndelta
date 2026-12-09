@@ -18,7 +18,6 @@
 //! DEX files among the streams (the code of an `.apk`): each expanded new one is paired with a
 //! base one, whose plain text in the expanded base is rewritten into the new one's numbering
 //! ([`crate::dex`]); the maps go in front, in the filter layer (filter 5).
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 

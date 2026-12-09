@@ -1,6 +1,5 @@
 //! Threads, locks and values built on first use. With `std` they are the standard library's;
 //! without it there is one thread, and the lock and the lazy value are built on atomics.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use alloc::vec::Vec;
 
@@ -618,6 +617,7 @@ mod watch {
         let key = key(budget)?;
         let id = NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let ctx = current();
+        #[allow(clippy::disallowed_methods)] // one a budget open on this thread: they nest a few deep
         ctx.open.lock().unwrap_or_else(PoisonError::into_inner).push((id, key));
         Some(Opened { id, ctx })
     }
@@ -768,6 +768,7 @@ fn run_indexed(count: usize, threads: usize, job: &(dyn Fn(usize) + Sync)) {
         let mut started = Vec::new();
         for _ in 1..threads.min(count) {
             let Ok(thread) = std::thread::Builder::new().spawn_scoped(scope, work) else { break };
+            #[allow(clippy::disallowed_methods)] // one a thread started: at most the threads asked for
             started.push(thread);
         }
         let working = workers.enter();
@@ -820,6 +821,7 @@ fn run_each(count: usize, job: &(dyn Fn(usize) + Sync)) {
                 here = k;
                 break;
             };
+            #[allow(clippy::disallowed_methods)] // one a thread started: at most the threads asked for
             started.push(thread);
         }
         let working = others.enter();

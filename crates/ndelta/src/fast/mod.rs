@@ -6,7 +6,6 @@
 //! frequencies are fixed, learned from real file histories (`fast_tables.rs`), so decoding
 //! needs no model setup and one table lookup per symbol. Symbols a table has never seen
 //! are sent as an escape followed by raw bits.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 
@@ -128,6 +127,7 @@ pub(crate) struct Table {
 }
 
 /// Frequencies of a trained table over `alphabet` symbols plus the escape.
+#[allow(clippy::disallowed_methods)] // a trained table's alphabet: at most 256 symbols and a set's words
 #[allow(clippy::cast_possible_truncation)]
 fn trained_freq(trained: Packed<'_>, alphabet: usize) -> Vec<u16> {
     let mut freq = vec![0u16; alphabet + 1];
@@ -565,6 +565,7 @@ pub(crate) fn push_bits(items: &mut Vec<Item>, value: u64, count: u32) {
     if count > Item::MAX_BITS {
         push_long(items, value, count);
     } else {
+        #[allow(clippy::disallowed_methods)] // encoder: items of one stream (`crate::stream_held`)
         items.push(Item::bits(value, count));
     }
 }
@@ -572,7 +573,9 @@ pub(crate) fn push_bits(items: &mut Vec<Item>, value: u64, count: u32) {
 #[cold]
 #[inline(never)]
 fn push_long(items: &mut Vec<Item>, value: u64, count: u32) {
+    #[allow(clippy::disallowed_methods)] // encoder: items of one stream (`crate::stream_held`)
     items.push(Item::bits(value >> 32, count - 32));
+    #[allow(clippy::disallowed_methods)] // encoder: items of one stream (`crate::stream_held`)
     items.push(Item::bits(value & 0xffff_ffff, 32));
 }
 
@@ -685,6 +688,7 @@ static WORD_TOPS: [[(u16, u16); LITERAL_CONTEXTS]; SETS.len()] = {
 /// each byte: whole tables would be 33-67 KB of the decoder, and finding the sum and the
 /// largest at run time cost more than a small delta decodes with the table.
 #[allow(clippy::cast_possible_truncation)]
+#[allow(clippy::disallowed_methods)] // a trained table's symbols and words: at most 256 and a set's words
 fn word_table(set: usize, ctx: usize) -> Packed<'static> {
     let (trained, words) = (set_tables(set).literals[ctx].trained, &crate::fast_words::WORDS[set][ctx]);
     let (big, top) = WORD_TOPS[set][ctx];

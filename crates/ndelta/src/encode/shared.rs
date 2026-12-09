@@ -1,6 +1,5 @@
 //! What all windows and segments of one encode share ([`Shared`]): the indexes, the suffix
 //! array, the plan of windows and threads, and coding each segment.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 #[allow(clippy::wildcard_imports)] // a part of the parent module, split by topic
 use super::*;
@@ -913,6 +912,7 @@ impl<'a> Shared<'a> {
             && self.keep_alternatives
             && crate::tune::get("KEEPWITHOUT", 1) == 1
         {
+            #[allow(clippy::disallowed_methods)] // a few alternatives a body
             self.alternatives.lock().push(without.clone());
         }
         (coding, timed.map(|t| t.time))
@@ -1152,6 +1152,7 @@ impl<'a> Shared<'a> {
         if crate::sync::env("NDTRAIN") {
             let mut probs = Vec::new();
             if let Some(c) = parser.coder.as_deref_mut() {
+                #[allow(clippy::disallowed_methods)] // research builds only: one a probability of a model
                 c.model.visit(&mut |p| probs.push(*p));
             }
             stats::record_probs(&probs);
@@ -1492,6 +1493,7 @@ impl<'a> Shared<'a> {
             };
         }
         // Large deltas: each group of segments coded as one stream where that is smaller.
+        #[allow(clippy::disallowed_methods)] // one a segment
         let (mut parts, mut parts_timed) = (Vec::with_capacity(count), Vec::with_capacity(count));
         let mut segments = segments.into_iter().zip(timed);
         for (k, ((body, layout), group_timed)) in joined.into_iter().zip(joined_timed).enumerate() {
@@ -1499,11 +1501,15 @@ impl<'a> Shared<'a> {
             let alone: Vec<_> = segments.by_ref().take(range.len()).collect();
             let apart: usize = alone.iter().map(|s| s.0.0.len() + JOINED_ENTRY).sum();
             if range.len() > 1 && body.len() + JOINED_ENTRY < apart {
+                #[allow(clippy::disallowed_methods)] // within the room for `count`: one a segment
                 parts.push((body, layout, cursors[range.start], range.len()));
+                #[allow(clippy::disallowed_methods)] // within the room for `count`: one a segment
                 parts_timed.push(group_timed);
             } else {
                 for (((body, layout), t), &cursor) in alone.into_iter().zip(&cursors[range]) {
+                    #[allow(clippy::disallowed_methods)] // within the room for `count`: one a segment
                     parts.push((body, layout, cursor, 1));
+                    #[allow(clippy::disallowed_methods)] // within the room for `count`: one a segment
                     parts_timed.push(t);
                 }
             }
@@ -1676,6 +1682,7 @@ impl<'a> Shared<'a> {
             && cursor == 0
             && new.len() == self.new_len
         {
+            #[allow(clippy::disallowed_methods)] // a few alternatives a body
             self.alternatives.lock().push(((coding, layout), timed.time));
         }
     }

@@ -1,6 +1,5 @@
 //! What a level does: [`Config`] and the settings [`crate::Options`] tune in it, the samples of
 //! the data that pick a stream layout, and the limits on memory (suffix array, index tables).
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 #[allow(clippy::wildcard_imports)] // a part of the parent module, split by topic
 use super::*;
@@ -492,6 +491,7 @@ pub(super) fn repeats_before(new: &[u8], samples: &[usize], len: usize) -> usize
     let mask = (1usize << bits) - 1;
     // Per slot: the key's high 32 bits, and the sample number times `REPEAT_STRIDE` plus the
     // distance, plus one (0: empty); linear probing.
+    #[allow(clippy::disallowed_methods)] // a slot or a flag a sample (at most `UNMATCHED_SAMPLES`)
     let mut table = vec![(0u32, 0u32); 1 << bits];
     for (n, &i) in samples.iter().enumerate() {
         // A key once a sample: in a run of one repeated pattern all distances have the same.
@@ -509,10 +509,12 @@ pub(super) fn repeats_before(new: &[u8], samples: &[usize], len: usize) -> usize
             table[at] = ((k >> 32) as u32, (n * REPEAT_STRIDE + j + 1) as u32);
         }
     }
+    #[allow(clippy::disallowed_methods)] // a slot or a flag a sample (at most `UNMATCHED_SAMPLES`)
     let mut found = vec![false; samples.len()];
     // Compares that failed per slot: a key common in the data (indentation, a table rule)
     // would otherwise be compared at each of its occurrences (8 MB of Markdown: 73 M
     // instructions, the encode's own 65 M).
+    #[allow(clippy::disallowed_methods)] // a slot or a flag a sample (at most `UNMATCHED_SAMPLES`)
     let mut failed = vec![0u8; 1 << bits];
     let mut count = 0;
     let mut budget = (last / REPEAT_STRIDE + 1) * REPEAT_VISITS;
@@ -559,6 +561,7 @@ pub(super) fn self_share(new: &[u8], segment: usize) -> usize {
     let slot = |k: u64| (k.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - bits)) as usize;
     let mask = (1usize << bits) - 1;
     // Positions plus one (0: empty), with linear probing.
+    #[allow(clippy::disallowed_methods)] // encoder: 4 bytes a slot, one for 4 bytes of data at most (rounded up), of data coded as one stream (`crate::stream_held`)
     let mut table = vec![0u32; 1 << bits];
     let mut p = 0;
     while p + 8 <= new.len() {

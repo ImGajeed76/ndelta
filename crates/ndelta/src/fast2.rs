@@ -3,7 +3,6 @@
 //! contexts by the byte before the run, and the first literal after a copy in the context of
 //! the byte that follows the copy's source (where a row copied from the row before differs,
 //! its byte there predicts the new one). A 4.2 MB CSV: 259 → 187 KB (simulated), decoded as fast.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 
@@ -205,6 +204,7 @@ fn literal_context(k: usize, before: u8, matched: Option<u8>) -> usize {
 }
 
 #[allow(clippy::cast_possible_truncation)]
+#[allow(clippy::disallowed_methods)] // encoder: the items of one stream, at most 48 bytes a byte (`crate::stream_held`)
 fn symbol(items: &mut Vec<Item>, group: usize, ctx: usize, symbol: usize) {
     items.push(Item::symbol(group as u8, ctx as u16, symbol as u16));
 }
@@ -224,6 +224,7 @@ fn length(items: &mut Vec<Item>, group: usize, ctx: usize, value: u64) {
 
 /// The items of `ops` from `start` up to operation `end` (`ops.len()`, or one after a copy) in
 /// decoding order, and whether they have dictionary words.
+#[allow(clippy::disallowed_methods)] // encoder: the items of one stream, at most 48 bytes a byte (`crate::stream_held`)
 fn write_ops(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)], start: &Start, end: usize, room: Vec<Item>) -> (Vec<Item>, bool) {
     let Start { mut k, mut i, mut st, last, .. } = *start;
     // Literals have an item each: room for them at once rather than grown into.
@@ -304,6 +305,7 @@ fn description_bits(freq: &[u16]) -> u64 {
     crate::fast::compact_bits(freq) << 16
 }
 
+#[allow(clippy::disallowed_methods)] // encoder: tables of at most 2^16 symbols, a few a group
 fn encoding(freq: &[u16]) -> Table {
     let mut with_escape = freq.to_vec();
     with_escape.push(0);
@@ -362,6 +364,7 @@ impl Fit {
 /// flag and an entry count of 258 (more than its alphabet without them has) and is then that
 /// of its tables over the words' larger alphabet; the ranks' group follows the others. Also
 /// the items' size by those frequencies, raw bits included (in 1/65536 bits).
+#[allow(clippy::disallowed_methods)] // encoder: tables of at most 2^16 symbols, a few a group, and a header of a few items a table
 fn fit(items: &[Vec<Item>], header: &mut Vec<Item>, (cluster, words): (bool, bool), threads: usize) -> (Vec<Fit>, u64) {
     let alphabets: Vec<usize> = (0..groups(words)).map(|g| alphabet(g, words)).collect();
     let chunks = crate::parallel(items.len(), threads, |k| count(&items[k], &alphabets, words));
@@ -430,6 +433,7 @@ type Counted = (Vec<Vec<Vec<u32>>>, Vec<Vec<u32>>, u64);
 /// Each context's symbols of `items` per symbol where it has any (most of the literal contexts
 /// have none, and clearing and passing over their counts took most of the fitting) and in all,
 /// and their raw bits.
+#[allow(clippy::disallowed_methods)] // encoder: tables of at most 2^16 symbols, a few a group
 fn count(items: &[Item], alphabets: &[usize], words: bool) -> Counted {
     let mut counts: Vec<Vec<Vec<u32>>> = (0..groups(words)).map(|g| vec![Vec::new(); CONTEXTS[g]]).collect();
     let mut sums: Vec<Vec<u32>> = (0..groups(words)).map(|g| vec![0; CONTEXTS[g]]).collect();
@@ -454,6 +458,7 @@ fn count(items: &[Item], alphabets: &[usize], words: bool) -> Counted {
 /// The shared table and the contexts' own ones, as [`fit`] describes, for contexts with
 /// `sums` symbols each (the others' counts may be left empty) over `alphabet` symbols.
 #[allow(clippy::cast_possible_truncation)]
+#[allow(clippy::disallowed_methods)] // encoder: tables of at most 2^16 symbols, a few a group
 fn fit_plain(rows: &[Vec<u32>], sums: &[u32], alphabet: usize) -> Fit {
     let merged = |own: &[Option<Vec<u16>>]| {
         let mut sum = vec![0u32; alphabet];
@@ -508,6 +513,7 @@ fn fit_plain(rows: &[Vec<u32>], sums: &[u32], alphabet: usize) -> Fit {
 /// clusters' tables and per context its table (0: none, else 1 + index) moved to front and
 /// gamma coded.
 #[allow(clippy::cast_possible_truncation)]
+#[allow(clippy::disallowed_methods)] // encoder: tables of at most 2^16 symbols, a few a group
 fn fit_clustered(rows: &[Vec<u32>], sums: &[u32], alphabet: usize) -> Option<Fit> {
     let used: Vec<usize> = (0..rows.len()).filter(|&c| sums[c] > 0).collect();
     if used.len() < 3 {
@@ -578,6 +584,7 @@ fn fit_clustered(rows: &[Vec<u32>], sums: &[u32], alphabet: usize) -> Option<Fit
 type Cluster = (Vec<u32>, Vec<usize>);
 
 /// `clusters` merged greedily: the pair whose merge saves most ([`estimate`]) until none saves.
+#[allow(clippy::disallowed_methods)] // encoder: tables of at most 2^16 symbols, a few a group
 fn merge(mut clusters: Vec<Cluster>, alphabet: usize) -> Vec<Cluster> {
     let n = clusters.len();
     let mut cost: Vec<f64> = clusters.iter().map(|(c, _)| estimate(c)).collect();
@@ -629,6 +636,7 @@ fn merge(mut clusters: Vec<Cluster>, alphabet: usize) -> Vec<Cluster> {
 }
 
 /// The counts of the contexts `members` of `rows`, summed.
+#[allow(clippy::disallowed_methods)] // encoder: tables of at most 2^16 symbols, a few a group
 fn summed(rows: &[Vec<u32>], members: &[usize], alphabet: usize) -> Vec<u32> {
     let mut sum = vec![0u32; alphabet];
     for &c in members {
@@ -732,6 +740,7 @@ pub(crate) fn encode_estimated(
 /// [`encode_below`], with the symbol groups in streams of their own or not (`None`: by size),
 /// and without a limit if `limit` is `None`; on up to `threads` threads. Also the estimate.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::disallowed_methods)] // encoder: the items of one stream, at most 48 bytes a byte (`crate::stream_held`)
 fn encode_in(
     base: &[u8],
     new: &[u8],
@@ -795,6 +804,7 @@ fn encode_in(
 }
 
 /// The tables' decoding work of `items` coded in `len` bytes with `tables`.
+#[allow(clippy::disallowed_methods)] // encoder: tables of at most 2^16 symbols, a few a group
 fn table_work(items: &[Vec<Item>], tables: &Tables, len: usize) -> crate::fast::TableWork {
     let mut counts: Vec<Vec<u64>> = tables.iter().map(|g| vec![0; g.of.len()]).collect();
     for item in items.iter().flat_map(|c| c.iter()) {
@@ -824,6 +834,7 @@ fn table_work(items: &[Vec<Item>], tables: &Tables, len: usize) -> crate::fast::
 
 /// Codes the header and `items` (in chunks) with the sources, lengths and literals in streams
 /// of their own, each on a thread of its own (of up to `threads`).
+#[allow(clippy::disallowed_methods)] // encoder: the items of one stream, at most 48 bytes a byte (`crate::stream_held`), and the coded bytes, fewer
 fn code_streams(items: &[Vec<Item>], tables: &Tables, mut header: Vec<Item>, out: &mut Vec<u8>, threads: usize) {
     // Sources, lengths and literals in streams of their own (each symbol's raw bits with
     // it), in front of the main one (header, runs) that gives their sizes: the decoder's
@@ -841,6 +852,7 @@ fn code_streams(items: &[Vec<Item>], tables: &Tables, mut header: Vec<Item>, out
 
 /// The groups' streams of [`code_streams`] (the runs' as its encoder, to which the header is
 /// added): each chunk's items sorted out by group, each group coded on a thread of its own.
+#[allow(clippy::disallowed_methods)] // encoder: the items of one stream, at most 48 bytes a byte (`crate::stream_held`)
 fn coded_in_parts(items: &[Vec<Item>], tables: &Tables, threads: usize) -> Vec<(Option<crate::fse::Encoder>, Vec<u8>)> {
     let parts: Vec<[Vec<Item>; GROUPS]> = crate::parallel(items.len(), threads, |k| {
         let mut parts: [Vec<Item>; GROUPS] = core::array::from_fn(|_| Vec::new());
@@ -979,6 +991,7 @@ mod dump {
     #[allow(clippy::cast_possible_truncation)]
     pub(super) fn push(group: usize, ctx: usize, symbol: usize) {
         if on() {
+            #[allow(clippy::disallowed_methods)] // research builds only: a record a piece, op or symbol traced
             RECORDS.with(|r| r.borrow_mut().push((group as u32) << 28 | (ctx as u32) << 16 | symbol as u32));
         }
     }
@@ -995,6 +1008,7 @@ mod dump {
 type States<'t> = Vec<Vec<crate::fast::Slot<'t>>>;
 
 /// The groups' tables, and whether the delta has dictionary words.
+#[allow(clippy::disallowed_methods)] // tables read from a header: at most 2^16 entries
 fn read_tables(r: &mut crate::fse::Reader<'_>) -> Result<(Tables, bool), Error> {
     let mut groups = Vec::with_capacity(WORD_GROUPS);
     let mut words = false;
@@ -1036,6 +1050,7 @@ const fn groups_of(words: bool) -> usize {
 }
 
 /// A clustered group's tables and context map ([`fit_clustered`]).
+#[allow(clippy::disallowed_methods)] // tables read from a header: at most 2^16 entries
 fn read_clusters(r: &mut crate::fse::Reader<'_>, g: usize, words: bool, group: &mut Group) -> Result<(), Error> {
     let count = crate::fast::read_gamma(r)?;
     if count > CONTEXTS[g] {

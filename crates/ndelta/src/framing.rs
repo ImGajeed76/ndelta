@@ -1,6 +1,5 @@
 //! The delta's framing (FORMAT.md): versions and first bytes, varints, the core header and its
 //! layouts, splices, and the entries of a segmented body.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 #[allow(clippy::wildcard_imports)] // a part of the parent module, split by topic
 use super::*;
@@ -36,6 +35,7 @@ pub(crate) fn versioned(delta: &[u8]) -> Result<&[u8], Error> {
     Ok(delta)
 }
 
+#[allow(clippy::disallowed_methods)] // ten bytes a value at most (its callers' counts are theirs to bound)
 pub(crate) fn write_varint(out: &mut Vec<u8>, mut value: u64) {
     while value >= 0x80 {
         #[allow(clippy::cast_possible_truncation)]
@@ -82,6 +82,7 @@ struct Bits {
 }
 
 impl Bits {
+    #[allow(clippy::disallowed_methods)] // a splice's header: a few bytes
     fn put(&mut self, value: u64, count: u32) {
         for k in 0..count {
             if self.used.is_multiple_of(8) {
@@ -284,6 +285,7 @@ pub(crate) const fn parse_header(head: u64) -> (u64, u64) {
 pub(crate) fn splice(base: &[u8], new: &[u8], prefix: usize, suffix: usize) -> Vec<u8> {
     let removed = base.len() - prefix - suffix;
     let inserted = &new[prefix..new.len() - suffix];
+    #[allow(clippy::disallowed_methods)] // encoder: the inserted bytes, held, and a header
     let mut bits = Bits { out: Vec::with_capacity(inserted.len() + 16), used: 0 };
     bits.put(1, 1);
     if removed > 0 && !inserted.is_empty() {
@@ -310,6 +312,7 @@ pub(crate) fn splice(base: &[u8], new: &[u8], prefix: usize, suffix: usize) -> V
         bits.exp_golomb(inserted.len() as u64, SPLICE_REMOVED_K);
     }
     let mut out = bits.out;
+    #[allow(clippy::disallowed_methods)] // the inserted bytes: within the room made above
     out.extend_from_slice(inserted);
     out
 }
@@ -545,6 +548,7 @@ fn read_segments<'a>(base_len: usize, data: &'a [u8], new_len: usize, (segment, 
     *segment = usize::try_from(1u64 << log).unwrap_or(usize::MAX);
     let count = new_len.div_ceil(*segment);
     let max_body = max_body(log);
+    #[allow(clippy::disallowed_methods)] // one a 2^16 bytes declared and a delta byte at most: 65,536 on 32-bit targets
     parts.reserve(count.min(data.len()));
     let mut covered = 0;
     while covered < count {
@@ -576,6 +580,7 @@ fn read_segments<'a>(base_len: usize, data: &'a [u8], new_len: usize, (segment, 
             .get(pos..pos.saturating_add(len))
             .ok_or(Error::Truncated)?;
         pos += len;
+        #[allow(clippy::disallowed_methods)] // within the room reserved above (pushes stop at `count`)
         parts.push((cursor, layout, body, units));
         covered += units;
     }

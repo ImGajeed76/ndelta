@@ -3,7 +3,6 @@
 //! sample like order 2) and a word model, combined by a logistic mixer and refined by an
 //! adaptive probability map, as in lpaq1 (M. Mahoney). Probabilities are of a zero bit, `PROB_BITS` wide, as in `rc`; all
 //! arithmetic is in integers, so that encoder and decoder agree.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 
@@ -228,6 +227,7 @@ impl Cm {
         Self::with_storage(len, true)
     }
 
+    #[allow(clippy::disallowed_methods)] // hash tables of at most 2^`O3_BITS` and 2^`WORD_BITS` cells, and constant ones
     fn with_storage(len: usize, packed: bool) -> Self {
         let bits = table_bits(len);
         // Reserve the full logical bound, without touching it. Slots append zeros only when
@@ -289,6 +289,7 @@ impl Cm {
         if crate::model::caching_samples() && KEEP.get() && cm.o3_slots.is_empty() {
             let left = SPARE.with_borrow_mut(|spare| {
                 if spare.len() < SPARE_MAX {
+                    #[allow(clippy::disallowed_methods)] // at most `SPARE_MAX`
                     spare.push(*cm);
                     None
                 } else {
@@ -310,6 +311,7 @@ impl Cm {
     /// The state [`Cm::new`] (or, `packed`, [`Cm::decoding`]) makes, for tables of `bits`, in
     /// `tables` (order 3, words, weights, APM), which hold zeros at their sizes (packed: empty
     /// trees).
+    #[allow(clippy::disallowed_methods)] // hash tables of at most 2^`O3_BITS` and 2^`WORD_BITS` cells, and constant ones
     fn in_tables(bits: u32, packed: bool, (o3, words, mut weights, apm): (Vec<Prob>, Vec<Prob>, Vec<i32>, Vec<u16>)) -> Self {
         for set in weights.chunks_mut(INPUTS) {
             set[..3].fill(WEIGHT_START);
@@ -497,6 +499,7 @@ fn packed_at(probs: &mut Vec<Prob>, slots: &mut [u32], at: usize) -> usize {
     let slot = &mut slots[at >> 4];
     if *slot == 0 {
         let start = probs.len();
+        #[allow(clippy::disallowed_methods)] // 16 cells a slot touched: at most 2^22 cells
         probs.resize(start + 16, 0);
         // At most 2^22 cells: every physical offset fits in u32, including its sentinel.
         *slot = (start + 1) as u32;

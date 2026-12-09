@@ -7,7 +7,6 @@
 //!
 //! Layer: `WORDS_BYTE`, the size difference as in a core header (zigzag varint), the inner
 //! delta. A byte of the new data that is a code byte is written after the escape byte.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 
@@ -336,6 +335,7 @@ struct Table {
 }
 
 impl Table {
+    #[allow(clippy::disallowed_methods)] // sized by `within`'s charge
     fn with_capacity(capacity: usize) -> Self {
         let size = (capacity * 2).next_power_of_two().max(64);
         Self { keys: vec![0; size], slots: vec![0; size], shift: 64 - size.trailing_zeros(), entries: Vec::new() }
@@ -364,6 +364,7 @@ impl Table {
         }
     }
 
+    #[allow(clippy::disallowed_methods)] // doubled within `within`'s room, charged before
     fn grow(&mut self) {
         let size = self.keys.len() * 2;
         let (keys, slots) = (core::mem::replace(&mut self.keys, vec![0; size]), core::mem::replace(&mut self.slots, vec![0; size]));
@@ -423,6 +424,7 @@ impl<'a> Dict<'a> {
     /// may hold: a word of 3 bytes and a byte between, no table grown), the ranked words and the
     /// rewritten base.
     #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
+    #[allow(clippy::disallowed_methods)] // each table charged against the room (`taken`) before it grows, within what a `Vec` holds (above); the rewritten base the base and `SLACK`
     pub(crate) fn within(base: &'a [u8], room: usize) -> Result<Option<(Self, Vec<u8>)>, Error> {
         if too_long(base.len()) {
             return Ok(None);
@@ -588,6 +590,7 @@ impl<'a> Dict<'a> {
     }
 
     /// `text` with the dictionary's words replaced by their codes and code bytes escaped.
+    #[allow(clippy::disallowed_methods)] // encoder: at most 2 bytes a byte of the text held (each code byte escaped)
     pub(crate) fn rewrite(&self, text: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(text.len() + text.len() / 64);
         // Bytes from `plain` on are not written yet, those to `at` are checked for code bytes.
@@ -689,6 +692,7 @@ impl<'a> Dict<'a> {
 
 /// Sorts `keys` by their upper 32 bits, keeping the order of equal ones (a radix sort, a byte
 /// at a time from the lowest).
+#[allow(clippy::disallowed_methods)] // a copy of the keys held
 fn sort_high(keys: &mut Vec<u64>) {
     let mut sorted = vec![0u64; keys.len()];
     for shift in [32, 40, 48, 56] {
@@ -723,6 +727,7 @@ fn header(base_len: usize, new_len: usize) -> Vec<u8> {
 /// The word layer's delta, if the options allow it, the new data looks like text and the
 /// layer is worth trying ([`trial`]); against the plain delta where that is not clear. With its
 /// modelled decoding time where known.
+#[allow(clippy::disallowed_methods)] // encoder: a header and the inner delta held
 pub(crate) fn with_words(base: &[u8], new: &[u8], options: Options) -> Option<(Vec<u8>, Option<u64>)> {
     if !options.words || options.text || too_long(new.len()) || !crate::encode::looks_textual(new) {
         return None;
@@ -827,6 +832,7 @@ fn mixed(k: u64) -> u64 {
 
 /// The words of `new` with a code that follow another word than in the base (by a filter of
 /// the base's word pairs), and its code bytes.
+#[allow(clippy::disallowed_methods)] // a bit filter: at most 2^29 bits (64 MiB) on 32-bit targets
 fn fresh_words(dict: &Dict<'_>, new: &[u8]) -> (usize, usize) {
     let base = dict.base;
     let pairs: usize = dict.table.entries.iter().map(|e| e.count as usize).sum();
@@ -898,6 +904,7 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], lim: crate::Lim<'_>, spare: &mut
 /// Research: the layer's delta, whatever its size.
 #[cfg(ndelta_research)]
 #[must_use]
+#[allow(clippy::disallowed_methods)] // research builds only: a header and the inner delta
 pub fn research_encode(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
     let (dict, rewritten_base) = Dict::new(base)?;
     let inner = Options { words: false, text: true, ..options.base64(false) };

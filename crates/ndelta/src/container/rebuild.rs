@@ -1,5 +1,4 @@
 //! Deflate streams rebuilt: zlib's settings, corrections, or a base stream followed.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 #[allow(clippy::wildcard_imports)] // a part of the parent module, split by topic
 use super::*;
@@ -107,8 +106,10 @@ pub(super) fn corrections(s: &Stream, compressed: &[u8], other: Option<(usize, &
             match deflate_rebuild(compressed, &s.plain, source, threads, pays, Some((follow, charged)), limits)? {
                 Rebuilt::Zlib(data, deflating) => Some(timed((Kind::Zlib, data, deflating))),
                 Rebuilt::Following { base, data, deflating, .. } => {
+                    #[allow(clippy::disallowed_methods)] // the data held, copied, and a varint
                     let mut out = Vec::with_capacity(data.len() + 4);
                     write_varint(&mut out, base as u64);
+                    #[allow(clippy::disallowed_methods)] // within its room: the data held and a varint
                     out.extend_from_slice(&data);
                     Some(timed((Kind::ZlibFollowed, out, deflating)))
                 }
@@ -151,6 +152,7 @@ type Source<'a> = Option<(usize, &'a [u8], usize, usize, bool, &'a [u8])>;
 
 /// Data of corrections that guess from the base stream `followed` (its index) as kind
 /// `followed`, with the index in front; else as kind `plain`.
+#[allow(clippy::disallowed_methods)] // a varint and the data held, copied
 fn with_base(plain: Kind, followed_kind: Kind, followed: Option<usize>, data: Vec<u8>) -> (Kind, Vec<u8>) {
     match followed {
         Some(k) => {
@@ -310,6 +312,7 @@ const RECIPE_PROBE_TAIL: usize = 1 << 16;
 /// What rebuilds the IDAT chunks `compressed` of a PNG from their zlib stream's plain text:
 /// the chunk sizes, the zlib header and a zlib recipe (and how it deflates) or corrections, if the
 /// chunks come out exactly as they are (their CRCs and the Adler-32 checksum right).
+#[allow(clippy::disallowed_methods)] // encoder: the stream's corrections and sizes, fewer than its bytes held
 fn png_corrections(compressed: &[u8], plain: &[u8], source: Source<'_>, threads: usize, pays: &dyn Fn(usize) -> bool, limits: &crate::Limits) -> Option<(Kind, Vec<u8>, Deflating)> {
     let (_, sizes, zlib) = idat_chunks(compressed, 4)?;
     let deflate = &zlib[2..zlib.len() - 4];
@@ -356,10 +359,14 @@ fn png_rebuild(plain: &[u8], these: &[u8], (max_out, threads): (usize, usize), z
     } else {
         corrections_rebuild(plain, data, base, max_out.saturating_sub(18), threads)?
     };
+    #[allow(clippy::disallowed_methods)] // the deflate stream held, copied, and 6 bytes
     let mut zlib = Vec::with_capacity(deflate.len() + 6);
+    #[allow(clippy::disallowed_methods)] // within its room: the deflate stream and 6 bytes
     zlib.extend_from_slice(header);
+    #[allow(clippy::disallowed_methods)] // within its room: the deflate stream and 6 bytes
     zlib.extend_from_slice(&deflate);
     drop(deflate);
+    #[allow(clippy::disallowed_methods)] // within its room: the deflate stream and 6 bytes
     zlib.extend_from_slice(&adler32(plain).to_be_bytes());
     idat_frame(&zlib, &sizes)
 }
@@ -397,6 +404,7 @@ pub(super) fn followed_plains(
     if kept.iter().map(|&k| ranges[k].len()).sum::<usize>() > base_plain.len() / 2 {
         return (base_plain, ranges);
     }
+    #[allow(clippy::disallowed_methods)] // one a base stream's range, held
     let mut moved = vec![0..0; ranges.len()];
     let mut to = 0;
     for &k in &kept {
@@ -491,6 +499,7 @@ fn zlib_following(plain: &[u8], these: &[u8], (base_plain, tokens): (alloc::borr
     for _ in 0..count {
         let gap = u32::try_from(read_varint_at(these, &mut pos).ok()?).ok()?;
         at = at.checked_add(gap)?;
+        #[allow(clippy::disallowed_methods)] // within its room: `count` (`held` above)
         exceptions.push(at);
     }
     if pos != these.len() {

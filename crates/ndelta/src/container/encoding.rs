@@ -1,6 +1,5 @@
 //! Encoding a container delta: both sides scanned, the streams to expand chosen, the header,
 //! maps and skips written.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 #[allow(clippy::wildcard_imports)] // a part of the parent module, split by topic
 use super::*;
@@ -80,6 +79,7 @@ pub(super) fn scan_both(base: &[u8], new: &[u8], wanted: Scan, threads: usize) -
 /// the length of what rebuilds it.
 type Expanded = (usize, Kind, usize, usize);
 
+#[allow(clippy::disallowed_methods)] // encoder: a few bytes a stream found, and the skips held
 fn write_header(out: &mut Vec<u8>, new_len: usize, manifest: &[Expanded], scan: Scan, skips: &[u8]) {
     out.push(CONTAINER_SCAN_BYTE);
     write_varint(out, scan.flags());
@@ -98,6 +98,7 @@ fn write_header(out: &mut Vec<u8>, new_len: usize, manifest: &[Expanded], scan: 
 
 /// Filter 5 in front of a container delta: the maps of `pairs`, whose base streams (at `ranges`
 /// in `base_plain`) are remapped in place.
+#[allow(clippy::disallowed_methods)] // encoder: a few bytes a stream, and its maps (smaller than its plain text held)
 fn write_remaps(
     out: &mut Vec<u8>,
     pairs: &[(usize, Maps)],
@@ -159,6 +160,7 @@ enum Failed {
 }
 
 /// [`encode`], with skipped base streams if `skips`.
+#[allow(clippy::disallowed_methods)] // encoder: one entry a stream found (each some bytes of the data), the body within `BODY_MOST` (checked above), the corrections no larger than their streams
 fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, bool), budget: Option<(usize, u64)>) -> Result<(Vec<u8>, u64, bool), Failed> {
     let _phase = crate::phases::enter("pass", crate::phases::key(&[], &[u64::from(png), u64::from(skips)]));
     // Rebuilding an xz stream means compressing it again at the xz tools' slow presets: at
@@ -195,10 +197,10 @@ fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, b
     let mut body = Vec::with_capacity(new.len());
     let mut corrections = Vec::new();
     let mut manifest = Vec::new();
-    let mut raw_from = 0;
+    // `held`: what the body holds where every room is given (shorter: one was not).
+    let (mut raw_from, mut held) = (0, new.len());
     let mut plain_ranges = Vec::new();
-    let mut new_names = Vec::new();
-    let mut works = Vec::new();
+    let (mut new_names, mut works) = (Vec::new(), Vec::new());
     for (&k, these) in changed.iter().zip(analysed) {
         let Some((kind, these, work)) = these else { continue };
         works.push(work);
@@ -208,6 +210,7 @@ fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, b
         let s = &mut found[k];
         s.kind = kind;
         new_names.push(s.name.clone());
+        held = held - s.len + s.plain.len();
         append(&mut body, &new[raw_from..s.start], BODY_MOST);
         let at = body.len();
         append_plain(&mut body, core::mem::take(&mut s.plain), BODY_MOST);
@@ -224,8 +227,9 @@ fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, b
     }
     append(&mut body, &new[raw_from..], BODY_MOST);
     append(&mut body, &corrections, BODY_MOST);
-    // The decoder's bound: corrections pay against a stream's delta, not its length.
-    if body.len() > limits(scan).1.saturating_add(new.len()) { return Err(Failed::Png(false)); }
+    // The decoder's bound: corrections pay against a stream's delta, not its length; and the
+    // body whole, not shorter where the system did not give its room (C22).
+    if body.len() != held + corrections.len() || body.len() > limits(scan).1.saturating_add(new.len()) { return Err(Failed::Png(false)); }
     let base_names: Vec<Option<core::ops::Range<usize>>> =
         base_streams.iter().map(|s| s.name.clone()).collect();
     let layer = layer_work(base_streams.iter().map(|s| s.len).sum(), new.len(), &works) + layer_kernel_work(&base_streams, &plain_ranges);
@@ -322,6 +326,7 @@ fn skips_pay((len, ranges): (usize, usize), (time, plain_time): (u64, u64), save
 /// Returns the list (empty: none skipped) and the decoding work (thousandths of a nanosecond)
 /// skipping saves: inflating the skipped streams and their expanded memory ([`PACKED_WORK`],
 /// [`KERNEL_BASE_PLAIN_WORK`]).
+#[allow(clippy::disallowed_methods)] // encoder: one a stream found, held
 pub(super) fn skipped((base, base_streams): (&[u8], &mut Vec<Stream>), (new, found): (&[u8], &[Stream]), changed: &[usize], scan: Scan) -> (Vec<u8>, u64) {
     let (stream_max, max_plain) = limits(scan);
     let widest = if scan.xz || scan.zstd { stream_max.max(MAX_XZ_PLAIN) } else { stream_max };

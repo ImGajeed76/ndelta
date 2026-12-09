@@ -1,5 +1,4 @@
 //! What sampled data looks like: text, structured records, padding.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 #[allow(clippy::wildcard_imports)] // a part of the parent module, split by topic
 use super::*;
@@ -31,6 +30,7 @@ pub(super) fn printable_at_least(data: &[u8], share: usize) -> bool {
         printable += text;
         all += chunk.len() - zero;
         if h > 0 {
+            #[allow(clippy::disallowed_methods)] // one a sampled chunk: about `TEXT_SAMPLE_CHUNKS`
             high.push((chunk, h));
         }
     }

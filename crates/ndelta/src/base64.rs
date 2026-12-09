@@ -5,7 +5,6 @@
 //!
 //! A run is found the same way in the base by encoder and decoder ([`runs`]); the new data's
 //! runs are listed in the delta, each with how its text was laid out.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 use crate::{Error, Options, read_varint, write_varint};
@@ -129,6 +128,7 @@ fn line_at(data: &[u8], at: usize) -> (usize, usize) {
 
 /// Decodes `text` (characters only, no padding) if it is a canonical encoding: no lone
 /// character in the last group, unused bits zero.
+#[allow(clippy::disallowed_methods)] // within its room: 3 bytes a 4 characters held
 fn decode_chars(text: &[u8]) -> Option<Vec<u8>> {
     if text.len() % 4 == 1 {
         return None;
@@ -187,6 +187,7 @@ fn encode_chars(plain: &[u8], out: &mut Vec<u8>) {
 /// characters straight into `out`, then the lines moved apart for their separators, back to front
 /// (no copy of the text besides: [`text_len`] bytes in all).
 #[inline(never)]
+#[allow(clippy::disallowed_methods)] // a run's text: 4 characters a 3 bytes held and its line breaks (the decoder checks it against `new_len` first)
 fn write_run(plain: &[u8], line: usize, separator: Separator, padded: bool, out: &mut Vec<u8>) {
     let start = out.len();
     encode_chars(plain, out);
@@ -305,6 +306,7 @@ impl<'a> LineStarts<'a> {
 /// The base64 runs of `data`: maximal, at least `MIN_RUN` characters, lines of equal length
 /// (a shorter last one) joined by one kind of separator, canonical, and written again exactly
 /// as found. The decoder finds the base's runs with this too: it is part of the format.
+#[allow(clippy::disallowed_methods)] // a run's text, held, copied, and one entry a run of 64 bytes at least
 fn runs(data: &[u8]) -> Vec<Run> {
     let mut found = Vec::new();
     let mut starts = LineStarts::new(data);
@@ -367,6 +369,7 @@ fn runs(data: &[u8]) -> Vec<Run> {
 }
 
 /// `data` with its runs replaced by their decoded bytes.
+#[allow(clippy::disallowed_methods)] // the data held, its runs no longer decoded: within its room
 fn expand(data: &[u8], runs: &[Run]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
     let mut at = 0;
@@ -524,6 +527,7 @@ pub(crate) fn plan(base: &[u8], new: &[u8], share: usize) -> Option<Plan> {
 /// The layer's delta of `new` against `base` along `plan`: the new data's runs (gap of other
 /// bytes before each, decoded length, layout), then an ordinary delta of the expanded new data
 /// against the expanded base, coded with `options`.
+#[allow(clippy::disallowed_methods)] // encoder: the delta's header, a varint or five a run, and the inner delta held
 pub(crate) fn encode_planned(base: &[u8], new: &[u8], plan: &Plan, options: Options) -> Vec<u8> {
     let Plan { new_runs, base_runs } = plan;
     let inner = crate::encode_one(&expand(base, base_runs), &expand(new, new_runs), options);
@@ -594,6 +598,7 @@ fn header(delta: &[u8], lim: crate::Lim<'_>) -> Result<Header, Error> {
             return Err(Error::Corrupt);
         }
         after_padding = padded;
+        #[allow(clippy::disallowed_methods)] // within its room: a run 4 bytes of the header at least (`held` above)
         runs.push((gap, plain, line, separator, padded));
     }
     Ok(Header { new_len, runs, inner: pos })
@@ -632,6 +637,7 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], lim: crate::Lim<'_>, spare: &mut
         if out.len().saturating_add(gap).saturating_add(text_len(plain, line, separator, padded)) > h.new_len {
             return Err(Error::Corrupt);
         }
+        #[allow(clippy::disallowed_methods)] // within the room for `new_len` (checked above)
         out.extend_from_slice(&bytes[..gap]);
         write_run(&bytes[gap..], line, separator, padded, &mut out);
         at = plain_end;
@@ -639,6 +645,7 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], lim: crate::Lim<'_>, spare: &mut
     if out.len().saturating_add(expanded.len() - at) != h.new_len {
         return Err(Error::Corrupt);
     }
+    #[allow(clippy::disallowed_methods)] // within the room for `new_len` (checked above)
     out.extend_from_slice(&expanded[at..]);
     Ok(out)
 }

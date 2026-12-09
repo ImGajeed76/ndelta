@@ -6,7 +6,6 @@
 //! outermost phase ends, every path is printed to standard error as
 //! `NDTPHASE <path> <calls> <instructions> <repeated calls> <their instructions>`.
 //! Without `ndelta_knobs`, or with `NDT_PHASES` unset, [`enter`] does nothing.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 /// A phase, counted while it lives.
 pub(crate) struct Guard {
@@ -164,6 +163,7 @@ mod imp {
             }
             let path = state.stack.last().map_or_else(|| String::from(name), |p| alloc::format!("{}/{name}", p.0));
             let now = read(state.fd);
+            #[allow(clippy::disallowed_methods)] // research builds only: phases nest a few deep
             state.stack.push((path, now, key));
             true
         })

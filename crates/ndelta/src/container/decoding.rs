@@ -1,5 +1,4 @@
 //! Decoding a container delta: the manifest read, the pieces rebuilt in parallel and assembled.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 #[allow(clippy::wildcard_imports)] // a part of the parent module, split by topic
 use super::*;
@@ -73,6 +72,7 @@ pub(crate) fn split_remaps(delta: &[u8]) -> Result<(Vec<RemapTable<'_>>, &[u8]),
         pos += 1;
         let len = read_usize(delta, &mut pos)?;
         let end = pos.checked_add(len).ok_or(Error::Corrupt)?;
+        #[allow(clippy::disallowed_methods)] // within its room: one a 3 bytes of the delta (`held` above)
         pairs.push((k, kind, delta.get(pos..end).ok_or(Error::Truncated)?));
         pos = end;
         next = k.checked_add(1).ok_or(Error::Corrupt)?;
@@ -157,6 +157,7 @@ fn read_manifest(delta: &[u8], pos: &mut usize, scan: Scan) -> Result<Vec<Entry>
         trace!("manifest kind", u64::from(*delta.get(*pos - 1).unwrap_or(&0)));
         let plain = read_usize(delta, pos)?;
         let corrections = read_usize(delta, pos)?;
+        #[allow(clippy::disallowed_methods)] // within its room: one a 4 bytes of the delta (`held` above)
         manifest.push((gap, kind, plain, corrections));
         if *pos > delta.len() {
             return Err(Error::Truncated);
@@ -233,6 +234,7 @@ fn decode_body(
         .len()
         .checked_sub(corrections_len)
         .ok_or(Error::Corrupt)?;
+    #[allow(clippy::disallowed_methods)] // one a manifest entry, held
     let mut pieces: Vec<Piece> = Vec::with_capacity(manifest.len());
     let (mut at, mut corrections_at) = (0usize, split);
     for &(gap, kind, plain, correction) in manifest {
@@ -244,6 +246,7 @@ fn decode_body(
         at = plain.end;
         let these = corrections_at..corrections_at + correction;
         corrections_at = these.end;
+        #[allow(clippy::disallowed_methods)] // within the room made above: one a manifest entry
         pieces.push((raw, kind, plain, these));
     }
     #[cfg(ndelta_knobs)]
@@ -488,6 +491,7 @@ pub(super) fn followed_memory(kind: Kind, (plain, tokens): &(alloc::borrow::Cow<
 #[cfg(ndelta_knobs)]
 fn time_piece(kind: Kind, plain: &[u8], these: &[u8], start: std::time::Instant) {
     let ns = start.elapsed().as_nanos();
+    #[allow(clippy::disallowed_methods)] // research builds only: a record a piece, op or symbol traced
     research::PIECES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(alloc::format!("{kind:?} {} {} {ns}", plain.len(), these.len()));
 }
 
@@ -526,6 +530,7 @@ fn count_decode((base, new_len): (usize, usize), places: &[(usize, usize, bool, 
     }
     for &(k, kind, _) in remaps {
         let name = if kind == CLASS_MAPS { "class" } else { "dex" };
+        #[allow(clippy::disallowed_methods)] // research builds only: one a remap table
         counts.push((name, ranges.get(k).map_or(0, core::ops::Range::len) as u64));
     }
     crate::tune::work::add("cont", &counts);
@@ -559,11 +564,15 @@ pub(super) fn assemble(mut body: Vec<u8>, pieces: &[Piece], streams: &[Vec<u8>],
         body.shrink_to_fit();
         return body;
     }
+    #[allow(clippy::disallowed_methods)] // the pieces held, copied: `new_len` in all (at most what a `Vec` holds, `assembled`)
     let mut out = Vec::with_capacity(new_len);
     for ((raw, ..), stream) in pieces.iter().zip(streams) {
+        #[allow(clippy::disallowed_methods)] // within the room for `new_len`
         out.extend_from_slice(&body[raw.clone()]);
+        #[allow(clippy::disallowed_methods)] // within the room for `new_len`
         out.extend_from_slice(stream);
     }
+    #[allow(clippy::disallowed_methods)] // within the room for `new_len`
     out.extend_from_slice(&body[tail]);
     out
 }

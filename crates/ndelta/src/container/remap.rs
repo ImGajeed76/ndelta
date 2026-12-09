@@ -1,6 +1,5 @@
 //! The expanded data, and the maps that renumber Java classes and DEX files of the base as the
 //! new data numbers them.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 #[allow(clippy::wildcard_imports)] // a part of the parent module, split by topic
 use super::*;
@@ -9,7 +8,7 @@ use super::*;
 /// each one went, in memory of exactly its size (grown by doubling it was up to twice that: a
 /// 47 MB tar.gz's 331 MB for 212). `None` where it is more than a `Vec` holds: the scan bounds
 /// the plain texts alone, and on 32-bit targets a base and its texts past 2 GiB panicked with
-/// "capacity overflow" (council round 14, Sol M1, Opus L2).
+/// "capacity overflow" (council round 14, Sol M1, Opus L2), or where the system does not give it.
 pub(super) fn expanded(base: &[u8], streams: &mut [Stream]) -> Option<(Vec<u8>, Vec<core::ops::Range<usize>>)> {
     let total = streams.iter().try_fold(base.len(), |n, s| n.checked_add(s.plain.len())).filter(|&n| n <= isize::MAX.unsigned_abs())?;
     let mut out = base.to_vec();
@@ -21,19 +20,22 @@ pub(super) fn expanded(base: &[u8], streams: &mut [Stream]) -> Option<(Vec<u8>, 
             at..out.len()
         })
         .collect();
-    Some((out, ranges))
+    // Shorter where a text's room was not given (and it was left out).
+    (out.len() == total).then_some((out, ranges))
 }
 
 /// Appends a stream's plain text to `out`, which will hold at most `total` bytes. Plain texts
 /// can run to gigabytes: one larger than what is in `out` keeps its own memory, with `out`
 /// moved in front of it, instead of being copied while both exist (a 1.7 GB kernel tar: 1.7 GB
-/// less at the peak).
+/// less at the peak). Left out where its room is not given ([`make_room`]): `out` is then
+/// shorter than its callers' total.
 pub(super) fn append_plain(out: &mut Vec<u8>, plain: Vec<u8>, total: usize) {
     if plain.len() > out.len() {
         let mut whole = plain;
-        make_room(&mut whole, out.len(), total);
-        whole.splice(0..0, out.iter().copied());
-        *out = whole;
+        if make_room(&mut whole, out.len(), total) {
+            whole.splice(0..0, out.iter().copied());
+            *out = whole;
+        }
     } else {
         append(out, &plain, total);
     }
@@ -42,24 +44,25 @@ pub(super) fn append_plain(out: &mut Vec<u8>, plain: Vec<u8>, total: usize) {
 /// The most the encoder's body holds: what a `Vec` holds.
 pub(super) const BODY_MOST: usize = isize::MAX.unsigned_abs();
 
-/// Appends `more` to `out` as [`append_plain`] makes room.
+/// Appends `more` to `out` as [`append_plain`] makes room; left out where it is not given.
 #[inline(never)]
 pub(super) fn append(out: &mut Vec<u8>, more: &[u8], total: usize) {
-    make_room(out, more.len(), total);
-    out.extend_from_slice(more);
+    if make_room(out, more.len(), total) {
+        #[allow(clippy::disallowed_methods)] // within the room just made
+        out.extend_from_slice(more);
+    }
 }
 
 /// Room in `v` for `more` bytes, made by doubling as `Vec` does but never past `total` bytes:
 /// at every step no more than doubling makes, and none to spare at the end; where the allocator
-/// refuses that, room for `more` alone (musl refuses 2 GiB less 4 KiB). `total` is at most what
-/// a `Vec` holds: doubling past 1 GiB asked for more on 32-bit targets and panicked (the
-/// encoder's body, council round 14, Opus S1).
+/// refuses that, room for `more` alone (musl refuses 2 GiB less 4 KiB); whether there is room,
+/// none where that is refused too (C22: no growth that cannot fail after one that did, which
+/// aborted). `total` is at most what a `Vec` holds: doubling past 1 GiB asked for more on 32-bit
+/// targets and panicked (the encoder's body, council round 14, Opus S1).
 #[inline(never)]
-fn make_room(v: &mut Vec<u8>, more: usize, total: usize) {
+fn make_room(v: &mut Vec<u8>, more: usize, total: usize) -> bool {
     let need = v.len().saturating_add(more);
-    if v.capacity() < need && v.try_reserve_exact(v.capacity().saturating_mul(2).min(total).max(need) - v.len()).is_err() {
-        v.reserve_exact(more);
-    }
+    v.capacity() >= need || v.try_reserve_exact(v.capacity().saturating_mul(2).min(total).max(need) - v.len()).is_ok() || v.try_reserve_exact(more).is_ok()
 }
 
 /// The maps of one base stream in filters 4 and 5: its index, their kind and their bytes.
@@ -174,6 +177,7 @@ pub(super) fn dex_pairs(base_plains: &[&[u8]], new: &[&[u8]], threads: usize) ->
         else {
             break;
         };
+        #[allow(clippy::disallowed_methods)] // one a DEX stream of the new data paired: fewer than the streams found
         pairs.push((free.swap_remove(at), plain));
     }
     let maps = parallel_map(&pairs, threads, |&(k, plain)| {
@@ -220,6 +224,15 @@ mod tests {
             by_extend.extend_from_slice(&more);
             assert_eq!((&body, body.capacity()), (&by_extend, by_extend.capacity()), "after {n}");
         }
+    }
+
+    /// Room the system does not give is none, the body as it was: the room for the part alone
+    /// was reserved infallibly after the doubled one failed, and aborted (C22).
+    #[test]
+    fn room_not_given_is_none() {
+        let mut body = vec![7u8; 3];
+        assert!(!make_room(&mut body, isize::MAX.unsigned_abs() - 8, BODY_MOST));
+        assert_eq!(body, [7, 7, 7]);
     }
 
     /// A base and plain texts past what a `Vec` holds are not expanded (32-bit targets: 2 GiB;

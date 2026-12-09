@@ -1,6 +1,5 @@
 //! The core delta's body: one stream, or segments planned over threads, each coded in the
 //! layout that pays.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 #[allow(clippy::wildcard_imports)] // a part of the parent module, split by topic
 use super::*;
@@ -26,6 +25,7 @@ pub(crate) const THREAD_WORTH: usize = 10;
 pub(crate) type Alternatives = sync::Lock<Vec<(Vec<u8>, Option<u64>)>>;
 
 /// Adds the codings `shared` set aside to `alternatives` as deltas of `new`.
+#[allow(clippy::disallowed_methods)] // encoder: a few deltas set aside, copies of bodies held
 fn set_aside(base: &[u8], new: &[u8], shared: &encode::Shared<'_>, alternatives: Option<&Alternatives>) {
     let Some(alternatives) = alternatives else { return };
     if let Some(raw) = shared.take_raw_alternative() {
@@ -216,6 +216,7 @@ pub(crate) fn encode_raw(base: &[u8], new: &[u8], options: Options, whole: bool)
 }
 
 /// Codes `new` with the index `shared`, or as a splice or stored bytes when smaller.
+#[allow(clippy::disallowed_methods)] // encoder: the bodies coded, held, copied after a header
 fn code(
     base: &[u8],
     new: &[u8],
@@ -406,6 +407,7 @@ const PLAN_JOBS: usize = 8;
 
 /// Binary data coded in segments of `1 << segment_log` bytes; where the level would code it as
 /// one stream (`one_stream`), also so, kept where smaller by `1/JOIN_MARGIN`.
+#[allow(clippy::disallowed_methods)] // encoder: the bodies coded, held, copied after a header
 fn binary_segments(
     base: &[u8],
     new: &[u8],

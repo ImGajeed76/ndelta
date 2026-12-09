@@ -13,7 +13,6 @@
 //! builds from the base, and the decoder writes the rows back into the tables after the rest
 //! of the delta is decoded. Only records whose numbers are written in their shortest form are
 //! taken, so that writing them back gives the same bytes.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 
@@ -70,6 +69,7 @@ pub(crate) fn tables<'a>(data: &[u8], lim: crate::Lim<'a>) -> Result<(Vec<(usize
                 let Some(offset) = u32_at(info, at + 4) else { break };
                 let lsda = (m.base as u32).wrapping_add(offset).wrapping_sub(except.2) as usize;
                 if lsda < except.1 - except.0 {
+                    #[allow(clippy::disallowed_methods)] // one a record of the unwind info, 8 bytes at least
                     lsdas.push(except.0 + lsda);
                 }
             }
@@ -80,12 +80,14 @@ pub(crate) fn tables<'a>(data: &[u8], lim: crate::Lim<'a>) -> Result<(Vec<(usize
     }
     crate::sort_indices(&mut lsdas);
     lsdas.dedup();
+    #[allow(clippy::disallowed_methods)] // one a table start found, and at most one a 4 bytes of the table
     let mut out = Vec::with_capacity(lsdas.len().min((except.1 - except.0) / 4));
     let mut last = 0;
     for &lsda in &lsdas {
         // A record must start after the last table taken: zeroed, that table would change
         // the headers read here.
         if let Some((start, end)) = table(&data[..except.1], lsda).filter(|_| lsda >= last) {
+            #[allow(clippy::disallowed_methods)] // within its room (made below what it takes)
             out.push((start, end));
             last = end;
         }
@@ -115,6 +117,7 @@ fn frame_lsdas(data: &[u8], (frames, frames_end, frames_addr): Section, (except,
             if let Some((width, lsda)) = cie_encodings(&data[id_at + 4..end])
                 .and_then(|(code, lsda)| Some((pointer(code)?.0 as u8, lsda.filter(|&l| pointer(l).is_some())?)))
             {
+                #[allow(clippy::disallowed_methods)] // one a frame record of 8 bytes at least
                 cies.push((record, width, lsda));
             }
             continue;
@@ -132,6 +135,7 @@ fn frame_lsdas(data: &[u8], (frames, frames_end, frames_addr): Section, (except,
         let base = if relative { frames_addr.wrapping_add((field - frames) as u32) } else { 0 };
         let lsda = base.wrapping_add(v).wrapping_sub(except_addr) as usize;
         if lsda < except_end - except {
+            #[allow(clippy::disallowed_methods)] // one a frame record of 8 bytes at least
             lsdas.push(except + lsda);
         }
     }
@@ -283,7 +287,9 @@ pub(crate) fn plan(base: &[u8], new: &[u8]) -> Option<Plan> {
     let (mut taken, mut rows_new, mut indices) = (Vec::new(), Vec::new(), Vec::new());
     for (k, &(s, e)) in new_tables.iter().enumerate() {
         if s < e && !known.contains(&new[s..e]) && rows(&new[s..e], &mut rows_new) {
+            #[allow(clippy::disallowed_methods)] // encoder: one a table of the new data found
             taken.push((s, e));
+            #[allow(clippy::disallowed_methods)] // encoder: one a table of the new data found
             indices.push(k);
         }
     }
@@ -297,6 +303,7 @@ pub(crate) fn plan(base: &[u8], new: &[u8]) -> Option<Plan> {
         crate::write_varint(&mut side, (k - next) as u64);
         next = k + 1;
     }
+    #[allow(clippy::disallowed_methods)] // encoder: the new tables' rows, held
     side.extend_from_slice(&rows_new);
     Some((rows_within(base).ok()?, side, taken))
 }
@@ -349,10 +356,12 @@ pub(crate) fn fill(out: &mut [u8], base: &[u8], rows: &[u8], lim: crate::Lim<'_>
         return Err(Error::Corrupt);
     }
     let _idx = hold.lim(0).take(count * size_of::<usize>())?;
+    #[allow(clippy::disallowed_methods)] // one a table found, held (`count` checked against them)
     let mut indices = Vec::with_capacity(count);
     let mut k = 0usize;
     for _ in 0..count {
         let index = k.checked_add(next()?).ok_or(Error::Corrupt)?;
+        #[allow(clippy::disallowed_methods)] // within its room: `count`
         indices.push(index);
         k = index.checked_add(1).ok_or(Error::Corrupt)?;
     }

@@ -2,7 +2,6 @@
 //! delta may be. Each layer checks the layers below it before it decodes its inner delta, with
 //! the same splits its decoder uses, in a loop: a delta that breaks the grammar is corrupt before
 //! anything recurses, so hostile nesting cannot exhaust the stack.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::{Error, filter, read_varint};
 

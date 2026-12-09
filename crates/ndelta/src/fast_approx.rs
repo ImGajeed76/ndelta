@@ -19,7 +19,6 @@
 //! target's page predicts it; an absolute pointer changes by what the last pointer into the
 //! same page changed by. Otherwise a field names a recent difference (as in `approx.rs`) or
 //! codes its bytes. These predictions after Zucchini's reference tables, without parsing code.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 
@@ -276,6 +275,7 @@ pub(crate) const fn decision_count(hot_count: usize) -> usize {
 }
 
 impl Model {
+    #[allow(clippy::disallowed_methods)] // a page of the base's code each: under 0.004 bytes a base byte
     pub(crate) fn new(targets: usize, hot: [bool; 256], repeats: usize) -> Self {
         let mut hot_index = [0u16; 256];
         let mut n = 0;
@@ -381,6 +381,7 @@ impl Model {
     }
 
     /// Treats relative references as ARM64 instruction fields, for a base of ARM64 code.
+    #[allow(clippy::disallowed_methods)] // a page of the base's code each: under 0.008 bytes a base byte
     pub(crate) fn arm64(mut self, on: bool) -> Self {
         if on {
             self.arm = true;
@@ -508,6 +509,7 @@ impl Model {
 
     /// Notes that pointers into `page` (counted from 1) changed by `d`.
     #[inline(always)]
+    #[allow(clippy::disallowed_methods)] // constant: 2^`ABS_BITS` pairs
     fn set_absolute(&mut self, page: u32, d: u32) {
         if self.absolute.is_empty() {
             self.absolute = vec![(0, 0); 1 << ABS_BITS];
@@ -752,6 +754,7 @@ pub(crate) fn candidates<'a>(
 
 impl Model {
     /// Codes the copy of `base[src..]` that produced `new` at output position `at`.
+    #[allow(clippy::disallowed_methods)] // encoder: two decisions or symbols a byte of the approximate copies of one stream at most (`crate::stream_held`)
     pub(crate) fn encode(
         &mut self,
         base: &[u8],
@@ -881,6 +884,7 @@ impl Model {
     /// Codes the field that starts with the changed byte at copy offset `f`; returns the copy
     /// offset after what it covered.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::disallowed_methods)] // encoder: two decisions or symbols a byte of the approximate copies of one stream at most (`crate::stream_held`)
     fn encode_field(
         &mut self,
         base: &[u8],
@@ -980,6 +984,7 @@ fn bit(ctx: usize, value: bool) -> Decision {
     Decision::Bit(ctx as u16, value)
 }
 
+#[allow(clippy::disallowed_methods)] // encoder: two decisions or symbols a byte of the approximate copies of one stream at most (`crate::stream_held`)
 fn push_uniform(decisions: &mut Vec<Decision>, value: usize, n: usize) {
     #[allow(clippy::cast_possible_truncation)]
     decisions.push(Decision::Uniform(value as u32, n as u32));

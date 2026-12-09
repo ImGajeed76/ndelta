@@ -3,7 +3,6 @@
 //! (memory reused across encodes), [`parse`] (the parsers), [`shared`] (one encode's shared
 //! state and its segments), [`ops`] (operations after the parse), [`classify`] (what data looks
 //! like), [`price`] (choosing a coding by size and decoding time), [`write`] (the layouts).
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 use crate::codec::{
@@ -142,6 +141,7 @@ pub mod stats {
     pub(crate) fn record_probs(probs: &[u16]) {
         PROBS.with(|acc| {
             let mut acc = acc.borrow_mut();
+            #[allow(clippy::disallowed_methods)] // research builds only: one a probability of a model
             acc.resize(probs.len(), (0, 0));
             for (a, &p) in acc.iter_mut().zip(probs) {
                 let count = u64::from(p >> 12);
@@ -234,6 +234,7 @@ pub mod stats {
     /// bits; `u32::MAX` and the new data's length start a coding.
     pub(crate) fn op_log(at: u32, len: u32, bits: f64) {
         #[allow(clippy::cast_possible_truncation)]
+        #[allow(clippy::disallowed_methods)] // research builds only: a record a piece, op or symbol traced
         OP_LOG.with(|l| l.borrow_mut().push((at, len, bits as f32)));
     }
 
@@ -244,6 +245,7 @@ pub mod stats {
     }
 
     pub(crate) fn literal_byte(b: u8) {
+        #[allow(clippy::disallowed_methods)] // research builds only: a record a piece, op or symbol traced
         LITERALS.with(|l| l.borrow_mut().push(b));
     }
 

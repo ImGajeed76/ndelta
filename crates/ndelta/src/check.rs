@@ -2,7 +2,6 @@
 //! XXH64 (seed 0) of the data it rebuilds, after the delta, behind its own first byte
 //! (FORMAT.md, "Checked deltas"). The same value zstd frames carry as their content checksum;
 //! about 19 GB/s on one core, 0.05 ms a MB of output.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::Error;
 use crate::prelude::*;
@@ -141,6 +140,7 @@ pub(crate) fn verify(check: Option<u32>, data: &[u8]) -> Result<(), Error> {
 }
 
 /// `delta` of `new` as a checked delta, if `options` ask for one.
+#[allow(clippy::disallowed_methods)] // encoder: the delta's exact copy and its check
 pub(crate) fn wrap(delta: Vec<u8>, new: &[u8], options: crate::Options) -> Vec<u8> {
     // Every encode ends here (`encode_stream` aside): tests and fuzzing with debug assertions
     // meet any delta the grammar refuses (layers nested twice) where it is written.

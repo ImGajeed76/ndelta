@@ -6,7 +6,6 @@
 //! bytes no delta can predict (Mach-O ARM64 tuning pairs at level 3: a median 8.7% of the
 //! delta). The encoder zeroes the hashes it has verified in the new data and codes that; the
 //! decoder computes them again from the data it rebuilt, which lies before them.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 
@@ -179,6 +178,7 @@ fn macho(data: &[u8], start: usize, end: usize, tables: &mut Vec<Table>) -> Opti
             && be32(directory, 28)? == table.limit.div_ceil(table.page())
             && table.slots.saturating_add(32 * be32(directory, 28)?) <= end
         {
+            #[allow(clippy::disallowed_methods)] // at most 16 architectures of 64 directories (`MAX_TABLES` kept)
             tables.push(table);
         }
     }
@@ -194,6 +194,7 @@ pub(crate) fn verified(data: &[u8], tables: Vec<Table>, threads: usize) -> Vec<T
     tables.retain(|&t| {
         let keep = apart(&kept.iter().copied().chain([t]).collect::<Vec<_>>());
         if keep {
+            #[allow(clippy::disallowed_methods)] // at most `MAX_TABLES`
             kept.push(t);
         }
         keep
@@ -235,6 +236,7 @@ pub(crate) fn zero(data: &mut [u8], tables: &[Table]) -> Vec<u8> {
     let mut kept = Vec::new();
     for t in tables {
         let slots = &mut data[t.slot_bytes()];
+        #[allow(clippy::disallowed_methods)] // the slots of the tables kept, bytes of the data
         kept.extend_from_slice(slots);
         slots.fill(0);
     }
@@ -287,6 +289,7 @@ pub(crate) fn read(delta: &[u8]) -> Result<(Vec<Table>, &[u8]), Error> {
     }
     // Positions in the decoded data: past the address space (32-bit targets), too large here.
     let place = |v: u64| usize::try_from(v).map_err(|_| Error::TooLarge);
+    #[allow(clippy::disallowed_methods)] // at most `MAX_TABLES` (checked above)
     let mut tables = Vec::with_capacity(count);
     // Each field checked as it is read: a limit of 0 or a page size's log outside 12..=16 is
     // corrupt before the fields after it are read.
@@ -298,6 +301,7 @@ pub(crate) fn read(delta: &[u8]) -> Result<(Vec<Table>, &[u8]), Error> {
         let gap = place(raw()?)?;
         let slots = start.checked_add(limit).and_then(|e| e.checked_add(gap)).ok_or(Error::TooLarge)?;
         let page_log = u32::try_from(raw()?).ok().filter(|l| PAGE_LOGS.contains(l)).ok_or(Error::Corrupt)?;
+        #[allow(clippy::disallowed_methods)] // within its room: at most `MAX_TABLES` (checked above)
         tables.push(Table { start, limit, slots, page_log });
     }
     Ok((tables, &delta[used..]))
@@ -426,11 +430,13 @@ impl<'t> Signing<'t> {
             if carry.len() != at - r.start {
                 return Err(corrupt());
             }
+            #[allow(clippy::disallowed_methods)] // at most a page (64 KiB)
             carry.extend_from_slice(&data[..r.end - at]);
             self.hashes.lock().entry(k).or_insert_with(|| ndelta_sha256::sha256(carry));
         }
         self.hash_inside(at, data, true);
         match self.across(end) {
+            #[allow(clippy::disallowed_methods)] // at most a page (64 KiB)
             Some((_, r)) if r.start < at => carry.extend_from_slice(data),
             Some((_, r)) => *carry = data[r.start - at..].to_vec(),
             None => carry.clear(),
@@ -450,9 +456,11 @@ impl<'t> Signing<'t> {
                 return Err(corrupt());
             }
             out(&data[from - at..s - at])?;
+            #[allow(clippy::disallowed_methods)] // the slots of one chunk of the output, at most its bytes
             let mut bytes = Vec::with_capacity(e - s + 64);
             let mut hashes = self.hashes.lock();
             for k in first + (s - t.slots) / 32..first + (e - t.slots).div_ceil(32) {
+                #[allow(clippy::disallowed_methods)] // within its room: the slots of one chunk
                 bytes.extend_from_slice(hashes.get(&k).ok_or_else(corrupt)?);
                 // A slot written whole needs its hash no more.
                 let slot = t.slots + 32 * (k - first);

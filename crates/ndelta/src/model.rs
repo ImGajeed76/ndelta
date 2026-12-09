@@ -1,5 +1,4 @@
 //! Probability models shared by the encoder and decoder.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 
@@ -309,6 +308,7 @@ pub(crate) struct LitCoder {
 /// `len` zeros: in `buf`'s memory if it holds as many, else as `vec![0; len]` makes them, in
 /// memory the allocator hands out zeroed (fresh pages need no writing, and growing an emptied
 /// buffer would copy what it held).
+#[allow(clippy::disallowed_methods)] // its callers' tables: at most `O1_WIDE_SAMPLE` or 256 a class
 fn zeroed<T: Copy + Default>(mut buf: Vec<T>, len: usize) -> Vec<T> {
     if buf.capacity() < len {
         return vec![T::default(); len];
@@ -390,6 +390,7 @@ struct Tables {
 
 impl Tables {
     /// Empty, in the memory of `numbers`.
+    #[allow(clippy::disallowed_methods)] // constant: 2^16 numbers
     fn renew(mut numbers: Vec<u32>, order2: bool) -> Self {
         if order2 {
             numbers.clear();
@@ -404,6 +405,7 @@ impl Tables {
     /// next number).
     #[inline]
     #[allow(clippy::cast_possible_truncation)]
+    #[allow(clippy::disallowed_methods)] // within the room reserved: at most 256 rows
     fn number(&mut self, ctx: usize) -> (usize, bool) {
         let at = if self.order2 {
             let row = &mut self.rows[ctx >> 8];
@@ -452,6 +454,7 @@ impl Seeds {
     /// Appends the next table's `followers`, sorted: a counting sort that visits only the byte
     /// values present (a bit each), so linear in the followers and their distinct values.
     #[allow(clippy::cast_possible_truncation)]
+    #[allow(clippy::disallowed_methods)] // at most `O1_WIDE_SAMPLE` followers, one end a table (2^16)
     fn push(&mut self, followers: impl Iterator<Item = u8>) {
         let mut counts = [0u16; 256];
         let mut present = [0u64; 4];
@@ -597,6 +600,7 @@ impl SampleIndex {
         }) && at == self.bytes.len()
     }
 
+    #[allow(clippy::disallowed_methods)] // the sample: at most 65 pieces, `O1_WIDE_SAMPLE` bytes
     fn of(mix: &Mix, pieces: &[(&[u8], usize)]) -> Self {
         let mut bytes = Vec::with_capacity(pieces.iter().map(|&(c, n)| (n + 2).min(c.len())).sum());
         for &(c, n) in pieces {
@@ -676,6 +680,7 @@ impl Mix {
     }
 
     /// [`Mix::new`] in `b` (emptied: their contents are not looked at).
+    #[allow(clippy::disallowed_methods)] // constant tables
     fn in_buffers(mut b: MixBuffers, order2: bool, cm: bool, len: usize) -> Self {
         let q = 1usize << (crate::rc::PROB_BITS - MIX_SHIFT);
         let half = 1u32 << (MIX_SHIFT - 1);
@@ -738,6 +743,7 @@ impl Mix {
     /// model), and with it what followed three bytes.
     #[inline(never)]
     #[allow(clippy::cast_possible_truncation)]
+    #[allow(clippy::disallowed_methods)] // constant bucket starts, and the sample: at most `O1_WIDE_SAMPLE` pairs
     fn index_sample<'a>(&mut self, chunks: impl Iterator<Item = &'a [u8]>) {
         // Counted in `u16`: no more triples than byte pairs of the wide order-1 sample. With
         // the context-mixing model, the triples with a byte before them in their piece are
@@ -834,6 +840,7 @@ impl Mix {
     /// first use (`followers`: the order-1 model's, [`LitCoder::seed_from`]).
     #[inline]
     #[allow(clippy::cast_possible_truncation)]
+    #[allow(clippy::disallowed_methods)] // one table a context: at most 2^16 (u16 keys)
     fn table_index(&mut self, before: u8, earlier: u8, followers: &[u8]) -> usize {
         let ctx = if self.order2 {
             usize::from(before) << 8 | usize::from(earlier)
@@ -864,6 +871,7 @@ impl Mix {
     /// Appends what followed the bytes `earlier`, `before` in the sample to the seeds.
     #[cold]
     #[allow(clippy::cast_possible_truncation)]
+    #[allow(clippy::disallowed_methods)] // one a first byte (256) and the sample's followers
     fn seed_followers(&mut self, before: u8, earlier: u8, followers: &[u8]) {
         let e = usize::from(earlier);
         let from = usize::from(self.group_start[e]);
@@ -1161,6 +1169,7 @@ impl LitCoder {
         self.seed_from_with::<true>(chunks, lanes, wide);
     }
 
+    #[allow(clippy::disallowed_methods)] // at most 65 sample chunks, and constant room
     fn seed_from_with<'a, const ENCODING: bool>(&mut self, chunks: impl Iterator<Item = &'a [u8]> + Clone, lanes: bool, wide: bool) {
         let mut pair_chunks: Vec<&[u8]> = Vec::with_capacity(4);
         let mut budget = if wide { O1_WIDE_SAMPLE } else { O1_SAMPLE };
@@ -1288,7 +1297,9 @@ impl LitCoder {
             mix.seeded = true;
             // Room for the seeds of as many tables as `probs` has, and for the most followers
             // there are (only those in use are touched).
+            #[allow(clippy::disallowed_methods)] // at most a table a context (2^16) and `O1_WIDE_SAMPLE` followers
             mix.seeds.ends.reserve(mix.probs.capacity() / mix.width);
+            #[allow(clippy::disallowed_methods)] // at most `O1_WIDE_SAMPLE` followers
             mix.seeds.followers.reserve(O1_WIDE_SAMPLE);
             if order2 {
                 mix.group_start = *start;
@@ -1334,6 +1345,7 @@ impl LitCoder {
     /// Index in `own` of the follower counts of the byte in context `ctx`, computing them on
     /// first use.
     #[allow(clippy::cast_possible_truncation)]
+    #[allow(clippy::disallowed_methods)] // one a context with its own counts: at most 2^16
     fn own_index(&mut self, ctx: u16) -> usize {
         let c = usize::from(ctx & 0xff);
         if self.own_slot[c] == 0 {
@@ -1416,6 +1428,7 @@ impl LitCoder {
     /// x86 field slot), allocating it on first use. Seeds depend on the byte before only.
     #[inline]
     #[allow(clippy::cast_possible_truncation)]
+    #[allow(clippy::disallowed_methods)] // one table a context: at most 2^16 (u16 keys)
     fn table_index(&mut self, key: u16) -> usize {
         let ctx = key;
         let slot = usize::from(self.slot[usize::from(ctx)]);

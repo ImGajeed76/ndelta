@@ -14,7 +14,6 @@
 //! coordinate delta of 0 as "same", below 256 as one byte. A glyph that does not come out
 //! the same is kept as it is (a "raw" glyph). The transform runs its own inverse before it
 //! is used, so a font it cannot give back is left alone.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 // The format packs fields into bytes and 16-bit words whose ranges the parsing checks.
 #![allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::many_single_char_names)]
@@ -93,6 +92,7 @@ fn sfnt(d: &[u8]) -> Option<Sfnt> {
 }
 
 /// WOFF2's 255UInt16: one byte below 253, else a code and one or two bytes.
+#[allow(clippy::disallowed_methods)] // encoder: the transform's streams, stopped past `transformed_limit` (C21)
 fn put_u255(out: &mut Vec<u8>, v: usize) {
     if v < 253 {
         out.push(v as u8);
@@ -253,6 +253,7 @@ impl Outline {
     }
 
     /// Parses a simple glyph `g` with `n` contours into `self` (`flags` a scratch buffer).
+    #[allow(clippy::disallowed_methods)] // one glyph: at most 65,536 points
     fn parse(&mut self, g: &[u8], n: usize, flags: &mut Vec<u8>) -> Option<()> {
         let mut p = 10;
         self.contours.clear();
@@ -515,6 +516,7 @@ fn streams(d: &[u8], s: &Sfnt, min_run: usize, glyphs: usize, threads: usize) ->
 /// past `most` bytes of triplets (a byte a point at least), found as they are written, pieces
 /// started past it stopping at once: a degenerate font's points made its streams 600 times its
 /// size (C18 open item 2). The other streams take at most a few bytes a byte of the glyphs.
+#[allow(clippy::disallowed_methods)] // encoder: the transform's streams, stopped past `transformed_limit` (C21)
 fn streams_within(d: &[u8], s: &Sfnt, min_run: usize, glyphs: usize, threads: usize, most: usize) -> Option<(Streams, Vec<usize>)> {
     let piece = crate::tune::get("GLYPHPIECE", STREAM_PIECE);
     let pieces = glyphs.div_ceil(piece);
@@ -551,6 +553,7 @@ const STREAM_PIECE: usize = 128;
 
 /// [`streams_within`] of the glyphs `range`, appended to `st`; their lengths. None once its
 /// triplets pass `most` bytes.
+#[allow(clippy::disallowed_methods)] // encoder: the transform's streams, stopped past `transformed_limit` (C21)
 fn streams_of(d: &[u8], s: &Sfnt, min_run: usize, range: core::ops::Range<usize>, st: &mut Streams, most: usize) -> Option<Vec<usize>> {
     let entry = if s.long_loca { 4 } else { 2 };
     let offset = |k: usize| -> Option<usize> {
@@ -672,6 +675,7 @@ fn transform_unchecked(d: &[u8]) -> Option<Vec<u8>> {
 
 /// [`transform`] without the check, with the repeat threshold `min_run` if known (else found
 /// by probing the first glyphs); none where the triplets pass `most` bytes.
+#[allow(clippy::disallowed_methods)] // the loca table and output exactly their room (`form_room`)
 fn transform_with(d: &[u8], min_run: Option<usize>, threads: usize, most: usize) -> Option<Vec<u8>> {
     if d.len() < MIN_FONT {
         return None;
@@ -738,6 +742,7 @@ fn transform_with(d: &[u8], min_run: Option<usize>, threads: usize, most: usize)
 
 /// Room for the transformed form of `d` with the streams `st`: its header's varints (at most 10
 /// bytes each), the font without `glyf` and `loca`, the streams and their lengths.
+#[allow(clippy::disallowed_methods)] // exactly the transformed font's room
 fn form_room(d: &[u8], s: &Sfnt, st: &Streams) -> Vec<u8> {
     let streams = st.all().iter().map(|v| v.len() + 10).sum::<usize>();
     Vec::with_capacity(70 + d.len().saturating_sub(s.glyf.1 + s.loca.1) + streams)
@@ -761,6 +766,7 @@ fn point_bytes(d: &[u8], s: &Sfnt) -> usize {
 
 /// The glyphs from the streams `r`: `count` of them appended to `glyf` (at most `glyf_len`
 /// bytes of them), each one's start (from where they begin in `glyf`) in `offsets`.
+#[allow(clippy::disallowed_methods)] // one glyph's points (at most 65,535, checked before); its bytes in the room `fits` made; one offset a glyph
 fn glyphs_back(r: &mut [Reader<'_>; 13], count: usize, min_run: usize, glyf: &mut Vec<u8>, offsets: &mut Vec<usize>, glyf_len: usize) -> Result<(), Error> {
     let start = glyf.len();
     let [kinds, contours, points, point_flags, triplets, box_bits, boxes, ins_len, ins, comps, raw, pad_len, pads] = r;
@@ -855,6 +861,7 @@ fn fits(glyf: &mut Vec<u8>, start: usize, glyf_len: usize, more: usize) -> Resul
 /// A simple glyph's points from their classes and triplet data (`overlap`: the first point's
 /// flag has the overlap bit): each point's flag, x and y bytes as a compiler writes them, the box
 /// of the points, and whether any delta does not fit 16 bits.
+#[allow(clippy::disallowed_methods)] // one glyph's points: at most 65,535 (checked before)
 fn points_back(point_classes: &[u8], mut data: &[u8], overlap: bool, (flags, xs, ys): (&mut Vec<u8>, &mut Vec<u8>, &mut Vec<u8>)) -> ([i32; 4], bool) {
     let total = point_classes.len();
     // Written by index into room made at once, as `fold_flags`.
@@ -1001,6 +1008,7 @@ const TRIPLET_BYTES: [u8; 128] = {
 /// of a 15.7 MB CJK font took over a third of its level 4 decoding on one thread). Appended to
 /// `glyf` (the font being rebuilt: no copy of the table of its own); the glyphs' starts from
 /// where they begin there.
+#[allow(clippy::disallowed_methods)] // at most 65,535 glyphs, pieces of `GLYPH_PIECE`; a piece's bytes within `fits`
 fn glyphs_back_parallel(
     r: &mut [Reader<'_>; 13],
     glyphs: usize,
@@ -1041,10 +1049,12 @@ fn glyphs_back_parallel(
         let (g, o) = part?;
         let shift = glyf.len() - start;
         offsets.extend(o.into_iter().map(|x| x + shift));
-        glyf.extend_from_slice(&g);
-        if glyf.len() - start > glyf_len {
+        // Checked first: never past the room made for the output.
+        if shift.saturating_add(g.len()) > glyf_len {
             return Err(Error::Corrupt);
         }
+        #[allow(clippy::disallowed_methods)] // within `glyf_len`, checked just above, in the room `rebuild` made
+        glyf.extend_from_slice(&g);
     }
     *r = at;
     Ok(offsets)
@@ -1067,6 +1077,7 @@ type Copies<'a> = (&'a [u8], &'a Sfnt, &'a [(usize, usize, usize)], usize);
 /// form (FORMAT.md, font layer v2): the runs' glyphs copied from the base between the rebuilt
 /// ones, `loca` rebuilt, every stream read to its end.
 #[allow(clippy::too_many_lines)]
+#[allow(clippy::disallowed_methods)] // within the room for `len` (`try_reserve_exact`): the parts add up to it; one offset a glyph
 fn rebuild(t: &[u8], limit: usize, copies: Option<Copies<'_>>, threads: usize) -> Result<Vec<u8>, Error> {
     // The form is data the inner delta rebuilt, not the delta: a varint it cuts short is corrupt
     // there, as every other fault of it (truncated is for deltas cut short).
@@ -1203,6 +1214,7 @@ fn loca_given(offsets: &[usize], stored: &[u8], long_loca: bool) -> bool {
 
 /// A delta of `new` against `base` through the transform, if `new` is a TrueType font it gives
 /// back (`inner` codes the transformed forms).
+#[allow(clippy::disallowed_methods)] // encoder: a header and the inner delta held
 pub(crate) fn encode(base: &[u8], new: &[u8], inner: crate::Options) -> Option<Vec<u8>> {
     let threads = inner.thread_count();
     // Transforms past what the decoder takes are not made: their streams stop there (a degenerate
@@ -1235,6 +1247,7 @@ const V2_MODE: usize = 4;
 /// Runs of `new`'s glyphs equal byte for byte to consecutive glyphs of `base`: (new start, base
 /// start, length), in order, from each new glyph the longest run of at most `RUN_CANDIDATES`
 /// base glyphs with its bytes (hashed, then compared).
+#[allow(clippy::disallowed_methods)] // at most 65,535 glyphs
 fn glyph_runs(base: &[u8], sb: &Sfnt, new: &[u8], sn: &Sfnt) -> Option<Vec<(usize, usize, usize)>> {
     let hash = |g: &[u8]| g.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
     let base_glyphs: Vec<&[u8]> = (0..sb.glyphs).map(|i| glyph_of(base, sb, i)).collect::<Option<_>>()?;
@@ -1277,6 +1290,7 @@ fn glyph_of<'a>(d: &'a [u8], s: &Sfnt, i: usize) -> Option<&'a [u8]> {
 /// The reduced transformed form of font `d` (FORMAT.md, font layer v2): the transformed form's
 /// fields with the glyph count of the glyphs `keep` marks, `loca` rebuilt, the font without
 /// `glyf` and `loca`, and those glyphs' streams only.
+#[allow(clippy::disallowed_methods)] // encoder: the transform's streams, stopped past `transformed_limit` (C21); the output exactly its room (`form_room`)
 fn transform_subset(d: &[u8], s: &Sfnt, min_run: usize, keep: &[bool]) -> Option<Vec<u8>> {
     let mut st = Streams::default();
     let (mut kept, mut k) = (0, 0);
@@ -1319,6 +1333,7 @@ fn transform_subset(d: &[u8], s: &Sfnt, min_run: usize, keep: &[bool]) -> Option
 /// transformed forms (`t_base`, `t_new`: their repeat thresholds, and whether `loca` follows
 /// from the glyphs): `None` where no glyph runs, `loca` is not rebuilt, or the delta does not
 /// give the font back.
+#[allow(clippy::disallowed_methods)] // at most 65,535 glyphs; a header and the inner delta held
 fn encode_v2(base: &[u8], new: &[u8], (t_base, t_new): (&[u8], &[u8]), inner: crate::Options) -> Option<Vec<u8>> {
     let (sb, sn) = (sfnt(base)?, sfnt(new)?);
     let (base_run, new_flags) = (min_run_of(t_base)?, flags_of(t_new)?);
@@ -1364,6 +1379,7 @@ fn encode_v2(base: &[u8], new: &[u8], (t_base, t_new): (&[u8], &[u8]), inner: cr
 
 /// Rebuilds the new font of a v2 font delta (FORMAT.md, font layer v2): `data` after the mode
 /// (the glyph map, then the inner delta), the base's repeat threshold `base_run`.
+#[allow(clippy::disallowed_methods)] // at most 65,535 glyphs
 fn decode_v2(base: &[u8], data: &[u8], (len, base_run): (usize, usize), spare: &mut crate::codec::Spare, hold: &crate::sync::Hold<'_>, threads: usize) -> Result<Vec<u8>, Error> {
     let sb = sfnt(base).ok_or(Error::Corrupt)?;
     let map = GlyphMap::read(data, sb.glyphs)?;
@@ -1433,6 +1449,7 @@ impl GlyphMap {
     /// Reads the map at the start of `data` against a base of `base_glyphs` glyphs: runs in order
     /// and apart (gaps from the last one's end), at least a glyph each, inside both fonts.
     #[allow(clippy::cast_possible_wrap, clippy::cast_sign_loss)]
+    #[allow(clippy::disallowed_methods)] // within its room: `count`, at most the glyphs (checked first)
     fn read(data: &[u8], base_glyphs: usize) -> Result<Self, Error> {
         let mut r = Reader::new(data);
         let glyphs = r.varint()?;

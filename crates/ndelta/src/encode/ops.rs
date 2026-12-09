@@ -1,6 +1,5 @@
 //! Parsed operations after the parse: the memo of parses, the canonical form, merged
 //! diagonals and copies extended forward.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 #[allow(clippy::wildcard_imports)] // a part of the parent module, split by topic
 use super::*;
@@ -112,6 +111,7 @@ impl ParseMemo {
         Some((ops, flags, inline))
     }
 
+    #[allow(clippy::disallowed_methods)] // at most `PARSE_MEMO_BYTES` of operations kept
     pub(super) fn keep(&self, key: &ParseKey, (ops, cfg, inline): &(Ops, Config, Option<Vec<u8>>)) {
         let bytes = memo_bytes(ops, inline.as_ref());
         let mut kept = self.0.lock();
@@ -169,6 +169,7 @@ pub(super) fn absolute_ops(ops: &[(Option<Src>, usize)], cursor: usize) -> Ops {
 
 /// Absolute operations with every base copy that differs from the base split into its
 /// matching stretches of at least `MIN_BASE_COPY` bytes and literals between them.
+#[allow(clippy::disallowed_methods)] // encoder: operations of one stream, at most one a byte (`crate::stream_held`)
 pub(super) fn exact_runs(base: &[u8], new: &[u8], absolute: &[(Option<Src>, usize)]) -> Ops {
     let mut out: Ops = Vec::with_capacity(absolute.len());
     let mut o = 0;
@@ -200,6 +201,7 @@ pub(super) fn exact_runs(base: &[u8], new: &[u8], absolute: &[(Option<Src>, usiz
 }
 
 /// Absolute operations back in their cheapest form, with adjacent literal runs joined.
+#[allow(clippy::disallowed_methods)] // encoder: operations of one stream, at most one a byte (`crate::stream_held`)
 pub(super) fn canonical_ops(absolute: &[(Option<Src>, usize)], cursor: usize) -> Ops {
     let mut st = State::at(cursor);
     let mut out: Ops = Vec::with_capacity(absolute.len());
@@ -243,6 +245,7 @@ pub(super) fn canonical_owned(mut ops: Ops, cursor: usize) -> Ops {
 /// [`canonical_ops`] of the absolute operations of consecutive windows, without that list of
 /// absolute operations between, as large as this one (a quarter of a joined group's memory in
 /// heavily changed executables at level 1).
+#[allow(clippy::disallowed_methods)] // encoder: operations of one stream, at most one a byte (`crate::stream_held`)
 pub(super) fn joined_ops(windows: &[Window<'_>], cursor: usize) -> Ops {
     let mut st = State::at(cursor);
     let mut out: Ops = Vec::with_capacity(windows.iter().map(|w| w.0.len()).sum());
@@ -268,6 +271,7 @@ type Window<'o> = (&'o [(Option<Src>, usize)], usize);
 /// Appends the absolute operation `(src, len)` to `out` in its cheapest form after the state
 /// `st`.
 #[inline]
+#[allow(clippy::disallowed_methods)] // encoder: operations of one stream, at most one a byte (`crate::stream_held`)
 fn push_canonical(st: &mut State, out: &mut Ops, src: Option<Src>, len: usize) {
     let src = src.map(|src| st.canonical(src));
     // A short repeat may have lost its repeat slot; it cannot be coded as a distance.
@@ -293,6 +297,7 @@ fn push_canonical(st: &mut State, out: &mut Ops, src: Option<Src>, len: usize) {
 /// from the base. With `chain`, the copies and everything between them become one
 /// approximate copy instead. Works on absolute operations; returns `None` when too few
 /// stretches merge to matter.
+#[allow(clippy::disallowed_methods)] // encoder: operations of one stream, at most one a byte (`crate::stream_held`)
 pub(super) fn merge_diagonals(
     base: &[u8],
     new: &[u8],
@@ -380,6 +385,7 @@ fn similar_enough(a: &[u8], b: &[u8], similar: usize) -> bool {
 /// bsdiff's forward extension: each base copy grows along its diagonal to the length that
 /// maximizes `2 * matching bytes - length`, taking over (and trimming) the operations it
 /// covers. Works on absolute operations.
+#[allow(clippy::disallowed_methods)] // encoder: operations of one stream, at most one a byte (`crate::stream_held`)
 pub(super) fn extend_forward(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)]) -> Ops {
     let mut out: Ops = Vec::with_capacity(ops.len());
     let mut pending: alloc::collections::VecDeque<(Option<Src>, usize)> =

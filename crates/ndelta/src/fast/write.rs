@@ -1,6 +1,5 @@
 //! Writing the fast layout: operations turned into symbols, the tables fitted to them or the
 //! trained ones, and the rANS stream.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 #[allow(clippy::wildcard_imports)] // a part of the parent module, split by topic
 use super::*;
@@ -20,6 +19,7 @@ impl Writer {
     }
 
     #[allow(clippy::cast_possible_truncation)]
+    #[allow(clippy::disallowed_methods)] // encoder: the items of one stream, at most 48 bytes a byte (`crate::stream_held`)
     fn symbol(&mut self, group: usize, ctx: usize, symbol: usize) {
         self.items.push(Item::symbol(group as u8, ctx as u16, symbol as u16));
     }
@@ -76,6 +76,7 @@ pub(crate) fn normalize(counts: &[u32]) -> Vec<u16> {
 }
 
 /// Variable-length number as raw bits: 7 bits per group, then a continuation bit.
+#[allow(clippy::disallowed_methods)] // encoder: the items of one stream, at most 48 bytes a byte (`crate::stream_held`)
 pub(crate) fn put_number(items: &mut Vec<Item>, mut value: u64) {
     loop {
         let more = value >= 0x80;
@@ -226,6 +227,7 @@ fn fit_lower_bound(counts: &[u32]) -> u64 {
 }
 
 /// A fitted table, for coding with.
+#[allow(clippy::disallowed_methods)] // a table of the alphabet: at most 256 symbols and a set's words
 fn table_from(freq: &[u16], alphabet: usize) -> Table {
     let mut with_escape = freq.to_vec();
     with_escape.push(0);
@@ -239,6 +241,7 @@ fn table_from(freq: &[u16], alphabet: usize) -> Table {
 /// words if `words`), and their cost with the static tables per group and context.
 type Counts = (Vec<Vec<Vec<u32>>>, Vec<Vec<u64>>);
 
+#[allow(clippy::disallowed_methods)] // constant tables: one a group
 fn empty_counts(fits: [bool; GROUPS], words: bool) -> Counts {
     let counts = (0..GROUPS)
         .map(|g| vec![vec![0; alphabet(g, words)]; if fits[g] { CONTEXTS[g] } else { 0 }])
@@ -365,6 +368,7 @@ impl TableWork {
 
 /// [`finish`], for the approximate layout when `approx` is given: its header items (after
 /// the groups' tables), its field tables, and the range-coded stream that goes in front.
+#[allow(clippy::disallowed_methods)] // encoder: the items of one stream, at most 48 bytes a byte (`crate::stream_held`), and the coded bytes, fewer
 fn finish_with(items: &[Vec<Item>], out: &mut Vec<u8>, approx: Option<ApproxParts>, words: bool, threads: usize) -> TableWork {
     let (set, used) = choose_set(items, words, threads);
     let static_tables = set_tables(set);
@@ -462,6 +466,7 @@ fn finish_with(items: &[Vec<Item>], out: &mut Vec<u8>, approx: Option<ApproxPart
 
 /// The groups' modes and fitted tables' descriptions after the table set, with dictionary words
 /// if `words`.
+#[allow(clippy::disallowed_methods)] // a header: a few items a group
 fn put_modes(header: &mut Vec<Item>, modes: [u64; GROUPS], descriptions: Vec<Item>, words: bool) {
     let any = words || modes.iter().any(|&m| m != GROUP_STATIC);
     header.push(Item::bits(u64::from(any), 1));
@@ -520,6 +525,7 @@ struct ApproxParts {
 /// the delta has dictionary words) where `fitted` brings none; `approx` for the approximate
 /// layout. Returns the symbols per context, and the ranks.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::disallowed_methods)] // encoder: the items of one stream, at most 48 bytes a byte (`crate::stream_held`)
 fn write(
     header: &[Item],
     items: &[Vec<Item>],
@@ -695,6 +701,7 @@ pub(crate) fn encode(new: &[u8], ops: &[(Option<Src>, usize)], cursor: usize) ->
 /// Codes recorded operations (literal runs as `None`, dictionary words among them) in the fast
 /// layout, with their items in `room` (emptied first), which it gives back; their items written,
 /// counted and priced in chunks on up to `threads` threads ([`chunk_starts`]).
+#[allow(clippy::disallowed_methods)] // encoder: the items of one stream, at most 48 bytes a byte (`crate::stream_held`)
 pub(super) fn encode_with(
     (base_len, new): (usize, &[u8]),
     ops: &[(Option<Src>, usize)],
@@ -774,6 +781,7 @@ pub(crate) fn encode_approx(
 }
 
 /// [`encode_approx`] with fields placed by gaps or by candidates.
+#[allow(clippy::disallowed_methods)] // encoder: the items of one stream, at most 48 bytes a byte (`crate::stream_held`)
 pub(super) fn encode_approx_in(
     base: &[u8],
     new: &[u8],
@@ -838,6 +846,7 @@ pub(super) fn encode_approx_in(
 
 /// The range-coded stream of `decisions` with fixed probabilities fitted to them, which go
 /// to `header` (per context whether used, then its 9-bit code).
+#[allow(clippy::disallowed_methods)] // encoder: the items of one stream, at most 48 bytes a byte (`crate::stream_held`)
 fn code_decisions(
     decisions: &[crate::fast_approx::Decision],
     contexts: usize,
@@ -879,6 +888,7 @@ fn code_decisions(
 
 /// Tables fitted to the field symbols of `items`, per group and context in use, described
 /// in `header`.
+#[allow(clippy::disallowed_methods)] // encoder: the items of one stream, at most 48 bytes a byte (`crate::stream_held`)
 fn field_tables(items: &[Item], header: &mut Vec<Item>, gaps: bool) -> Vec<Vec<Option<Table>>> {
     let groups = FIELD_GROUPS - 1 + usize::from(gaps);
     let mut counts: Vec<Vec<Vec<u32>>> = (0..groups)
@@ -976,6 +986,7 @@ pub(crate) const CHUNK_ITEMS: usize = 1 << 16;
 /// equal size and at least [`CHUNK_ITEMS`] each, each after a copy: the writers' loops start
 /// an operation there with the state that the operations before left. Each chunk's items can
 /// then be written, counted and priced on a thread of its own; all of it adds up to the same.
+#[allow(clippy::disallowed_methods)] // encoder: one start a chunk: `chunks`, a few
 pub(crate) fn chunk_starts(new_len: usize, ops: &[(Option<Src>, usize)], cursor: usize, chunks: usize) -> Vec<Start> {
     let mut starts = vec![Start::at(cursor)];
     // A literal has an item, a copy about four.
@@ -1018,6 +1029,7 @@ pub(crate) fn chunk_starts(new_len: usize, ops: &[(Option<Src>, usize)], cursor:
 
 /// The items of `ops` from `start` up to operation `end` (`ops.len()`, or one after a copy) in
 /// `room` (emptied first), with each base copy's differences if `approx` is given.
+#[allow(clippy::disallowed_methods)] // encoder: the items of one stream, at most 48 bytes a byte (`crate::stream_held`)
 pub(super) fn write_ops(
     (base_len, new): (usize, &[u8]),
     ops: &[(Option<Src>, usize)],

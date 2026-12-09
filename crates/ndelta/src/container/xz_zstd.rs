@@ -1,5 +1,4 @@
 //! xz and zstd streams: inflated, and deflated again with the parameters that wrote them.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 #[allow(clippy::wildcard_imports)] // a part of the parent module, split by topic
 use super::*;
@@ -106,6 +105,7 @@ pub(super) struct XzParams {
 }
 
 impl XzParams {
+    #[allow(clippy::disallowed_methods)] // two bytes
     pub(super) fn write(self, out: &mut Vec<u8>) {
         out.push(self.preset);
         out.push(self.check);

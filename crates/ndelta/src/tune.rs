@@ -1,6 +1,5 @@
 //! Research knobs read from `NDT_<NAME>` environment variables (in builds with
 //! `RUSTFLAGS="--cfg ndelta_knobs"`, not a Cargo feature). Not part of the format.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 /// The knob `NDT_<name>`, or `default` if it is not set (always without `ndelta_knobs`).
 pub(crate) fn get(name: &str, default: usize) -> usize {
@@ -92,6 +91,7 @@ impl Tally {
             ];
             if self.counts[2] > 0 {
                 const NAMES: [&str; 6] = ["tail4", "tail8", "tail16", "tail32", "tail64", "tail128"];
+                #[allow(clippy::disallowed_methods)] // research builds only: six values
                 values.push(("runs", self.counts[2]));
                 values.extend(NAMES.iter().zip(&self.counts[3..]).map(|(&name, &n)| (name, n)));
             }

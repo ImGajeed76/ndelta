@@ -3,7 +3,6 @@
 //!
 //! Block layout: a mode byte, then for rANS the frequency table, the four final states and
 //! the renormalization bytes, read forwards by the decoder.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 
@@ -19,6 +18,7 @@ const MODE_STORED: u8 = 0;
 const MODE_RANS: u8 = 1;
 const MODE_SINGLE: u8 = 2;
 
+#[allow(clippy::disallowed_methods)] // encoder: five bytes a value
 fn write_varint(out: &mut Vec<u8>, mut value: u32) {
     while value >= 0x80 {
         #[allow(clippy::cast_possible_truncation)]
@@ -80,6 +80,7 @@ fn normalize(counts: &[u32; 256], total: usize) -> [u32; 256] {
 }
 
 /// One block: rANS coded, or stored unless that saves more than `keep` bytes.
+#[allow(clippy::disallowed_methods)] // encoder: a block coded, fewer bytes than the block held
 fn encode_block(data: &[u8], out: &mut Vec<u8>, keep: usize) {
     let start = out.len();
     let mut counts = [0u32; 256];
@@ -126,6 +127,7 @@ fn encode_block(data: &[u8], out: &mut Vec<u8>, keep: usize) {
 }
 
 /// Frequencies as varints with runs of absent bytes collapsed.
+#[allow(clippy::disallowed_methods)] // encoder: a table of 256 frequencies
 fn write_table(freqs: &[u32; 256], out: &mut Vec<u8>) {
     let mut b = 0;
     while b < 256 {
@@ -193,6 +195,7 @@ pub(crate) fn stored_block(data: &[u8], pos: &mut usize, len: usize) -> Result<O
 }
 
 /// Appends the `len` bytes of the block at `pos` in `data` to `out`, `pos` moved past it.
+#[allow(clippy::disallowed_methods)] // the block's `len` within the output's room (checked by the caller)
 pub(crate) fn decode_block(data: &[u8], pos: &mut usize, len: usize, out: &mut Vec<u8>) -> Result<(), Error> {
     let mode = *data.get(*pos).ok_or(Error::Truncated)?;
     *pos += 1;
@@ -222,6 +225,7 @@ pub(crate) fn decode_block(data: &[u8], pos: &mut usize, len: usize, out: &mut V
 }
 
 #[allow(clippy::cast_possible_truncation)]
+#[allow(clippy::disallowed_methods)] // constant tables, and the block's `len` within the output's room
 fn decode_rans(data: &[u8], pos: &mut usize, len: usize, out: &mut Vec<u8>) -> Result<(), Error> {
     let freqs = read_table(data, pos)?;
     // Per slot: the symbol (bits 0..8), the slot's offset in its symbol's range (8..20) and
@@ -327,6 +331,7 @@ pub(crate) fn coded_symbols(data: &[u8], mut pos: usize, len: usize) -> usize {
     0
 }
 
+#[allow(clippy::disallowed_methods)] // at most the output's `len`, reserved already by the caller
 pub(crate) fn decode(data: &[u8], pos: &mut usize, len: usize) -> Result<Vec<u8>, Error> {
     // Room for all at once (`len` is at most the output's, which is reserved already): growing,
     // single-symbol blocks of 128 KiB in 2 bytes each took three times that.

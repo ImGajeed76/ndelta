@@ -5,7 +5,6 @@
 //! the pool entries of both versions by content and sends where each base entry went (runs
 //! of equal shifts); both sides rewrite the base's references into the new numbering before
 //! the delta, which then finds unchanged code unchanged.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 
@@ -70,6 +69,7 @@ const NONE: usize = usize::MAX;
 impl Pool {
     fn read(data: &[u8]) -> Option<Self> {
         let count = u16_at(data, 8)?;
+        #[allow(clippy::disallowed_methods)] // a class file's pool: at most 65,535 entries
         let mut offsets = vec![NONE; count.max(1)];
         let mut i = 10;
         let mut k = 1;
@@ -243,6 +243,7 @@ pub(crate) fn write_maps(maps: &Maps, out: &mut Vec<u8>) {
     for v in maps.0.iter().enumerate().map(value) {
         match runs.last_mut() {
             Some((len, last)) if *last == v => *len += 1,
+            #[allow(clippy::disallowed_methods)] // one a pool entry at most: 65,535
             _ => runs.push((1, v)),
         }
     }
@@ -265,6 +266,7 @@ pub(crate) fn read_maps(data: &[u8], base: &[u8]) -> Result<Maps, Error> {
         *pos += used;
         Ok(v)
     };
+    #[allow(clippy::disallowed_methods)] // a class file's pool: at most 65,535 entries
     let mut map = Vec::with_capacity(count);
     let runs = next(&mut pos)?;
     let mut last = None;
@@ -282,6 +284,7 @@ pub(crate) fn read_maps(data: &[u8], base: &[u8]) -> Result<Maps, Error> {
                 return Err(Error::Corrupt);
             }
             let i = i64::try_from(map.len()).map_err(|_| Error::Corrupt)?;
+            #[allow(clippy::disallowed_methods)] // within its room: at most `count` (checked above)
             map.push(match v {
                 0 => None,
                 v => {

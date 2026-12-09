@@ -6,7 +6,6 @@
 //! so the encoder reads only that part of the base (and the page cache holds it). The new
 //! data is read window by window; each window becomes an independent segment, so memory stays
 //! at the index plus a few windows. For a base too large for memory, pass a memory map of it.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 
@@ -175,6 +174,7 @@ fn on_base(pos: usize, diagonal: i128, len: usize) -> usize {
 }
 
 impl<'a> Locator<'a> {
+    #[allow(clippy::disallowed_methods)] // two slots a sampled block of the base: at most `LOCATE_SAMPLES` samples
     fn new(base: &'a [u8], threads: usize) -> Self {
         let step = (base.len() / LOCATE_SAMPLES).max(LOCATE_STEP);
         let count = base.len().saturating_sub(LOCATE_LEN) / step + 1;
@@ -205,6 +205,7 @@ impl<'a> Locator<'a> {
     /// Where `window` starts in the base: as its first probe finds it (from the first place
     /// whose sampled block matches `LOCATE_CHECK` bytes), and as most of its probes do, the
     /// one nearest `expected` among equals (a window may span an insertion).
+    #[allow(clippy::disallowed_methods)] // at most `LOCATE_PROBES`
     fn find(&self, window: &[u8], expected: usize) -> (Option<usize>, Option<usize>) {
         let size = self.slots.len();
         let mut starts: Vec<usize> = Vec::with_capacity(LOCATE_PROBES);
@@ -277,6 +278,7 @@ impl<'w, R: Read> Reader<'_, 'w, R> {
     }
 
     /// Reads segments until `count` are pending or the stream has ended.
+    #[allow(clippy::disallowed_methods)] // one a window a worker
     fn fill(&mut self, count: usize) -> io::Result<()> {
         while self.pending.len() < count && self.start < self.total {
             let want = self.segment.min(self.total - self.start);
@@ -297,6 +299,7 @@ impl<'w, R: Read> Reader<'_, 'w, R> {
     /// as many as that takes): of new data in memory, the bytes there rather than a copy (a
     /// changed entry of a 5 GB zip encoded in memory was copied whole, in a buffer grown to
     /// twice its size).
+    #[allow(clippy::disallowed_methods)] // within its room: bytes of windows held
     fn take_until(&mut self, end: usize) -> io::Result<Cow<'w, [u8]>> {
         let from = self.pending.front().map_or(self.start, |p| p.0);
         let end = end.min(self.total);
@@ -408,6 +411,7 @@ impl<'a> Walker<'a> {
         }
     }
 
+    #[allow(clippy::disallowed_methods)] // one a group of archive entries: fewer than the entries
     fn walk(&mut self, pending: &VecDeque<(usize, Cow<'_, [u8]>)>) {
         let (Some(&(first, _)), Some((last, window))) = (pending.front(), pending.back()) else { return };
         let end = last + window.len();
@@ -526,6 +530,7 @@ pub(crate) fn plans_groups(base: &[u8], new: &[u8], options: Options) -> bool {
 }
 
 /// `len` bytes of the pending segments from new position `at`, if they have been read.
+#[allow(clippy::disallowed_methods)] // within its room: `len` bytes of windows held
 fn gather(pending: &VecDeque<(usize, Cow<'_, [u8]>)>, at: usize, len: usize) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(len);
     for (start, window) in pending {
@@ -547,6 +552,7 @@ fn gather(pending: &VecDeque<(usize, Cow<'_, [u8]>)>, at: usize, len: usize) -> 
 /// against the base around the entry's counterpart, with the archive layer allowed streams as
 /// large as the entry. Returns the frame: its head (cursor, length and layout, segments, inner
 /// layout), then its body (the base slice's length, then the delta).
+#[allow(clippy::disallowed_methods)] // encoder: the group's delta, held, copied, and its frame
 fn archive_group(base: &[u8], range: &[u8], first: usize, group: &Group, segment: usize, options: Options) -> Vec<u8> {
     // The base around the counterpart as far as the segments reach around the entry, so the
     // neighbouring entries they hold (in the same order) copy too.
@@ -662,6 +668,7 @@ fn clear_workers(jobs: &mpsc::Sender<Work<'_>>, workers: usize) -> io::Result<()
 const ARCHIVE_SLACK: usize = 1 << 16;
 
 /// Writes the workers' segments in order; returns the bytes written.
+#[allow(clippy::disallowed_methods)] // a frame of 20 bytes
 fn write_parts(out: &mut impl Write, parts: Vec<Done>) -> io::Result<u64> {
     // Each part's index once: any sort gives this order.
     let order = crate::order_by_key(parts.len(), |k| parts[k].0 as u64);
@@ -731,6 +738,7 @@ impl<'a> Placer<'a> {
 
     /// The index for a round of `windows` (new data at `offsets`, ending at `end`) and each
     /// window's cursor if placed here (else the index's own guess).
+    #[allow(clippy::disallowed_methods)] // one a window of the round: one a thread
     fn round(&mut self, windows: &[Cow<'_, [u8]>], offsets: &[usize], end: usize) -> (Arc<encode::Shared<'a>>, Vec<Option<usize>>) {
         let len = self.base.len();
         let Some(locator) = &self.locator else {
@@ -789,6 +797,7 @@ impl<'a> Placer<'a> {
 const WINDOW_RESERVE: usize = 1 << 24;
 
 /// Reads up to `limit` bytes, fewer only at the end of the stream.
+#[allow(clippy::disallowed_methods)] // at most `WINDOW_RESERVE` to start, then as read: a window of the new data
 fn read_window(reader: &mut impl Read, limit: usize) -> io::Result<Vec<u8>> {
     // A damaged length may claim gigabytes: memory grows only with what arrives.
     let mut buf = Vec::with_capacity(limit.min(WINDOW_RESERVE));
@@ -929,6 +938,7 @@ pub(crate) fn encode_stream_in_memory(base: &[u8], new: &[u8], out: impl Write, 
 }
 
 /// [`encode_stream`] reading the new data from `whole` if given, else from `new`.
+#[allow(clippy::disallowed_methods)] // one a segment in flight: `count`, a few a thread
 fn encode_stream_from(
     base: &[u8],
     mut new: impl Read,
@@ -1302,6 +1312,7 @@ std::thread_local! {
 /// data comes are undone on all of it at the end. With `sign`, the workers hash the pages of
 /// the segments they decode, and the pages the undoing changes are hashed again as written.
 #[allow(clippy::too_many_lines)]
+#[allow(clippy::disallowed_methods)] // one a segment in flight (as far ahead as the threads), and `held` within the room made just before
 fn undo_in_order(
     base: &[u8],
     choice: filter::Choice,
@@ -1701,6 +1712,7 @@ fn decode_ahead(threads: usize, segment: usize) -> usize {
 /// ([`DecodeOptions::threads`]): their count does not depend on the work ([`crate::decode_threads`]),
 /// and 16 threads asked for held 32 segments' bodies before the first worker started, also where
 /// the system then started none (council round 4: Sol L1).
+#[allow(clippy::disallowed_methods)] // at most twice the decoding threads' cap
 fn read_ahead<'a>(
     next: &mut impl FnMut() -> io::Result<Option<Segment<'a>>>,
     segments: usize,

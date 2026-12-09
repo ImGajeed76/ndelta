@@ -1,5 +1,4 @@
 //! What the fast layout's symbols cost, for the parser ([`Prices`]).
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 #[allow(clippy::wildcard_imports)] // a part of the parent module, split by topic
 use super::*;

@@ -1,6 +1,5 @@
 //! Decoding: a delta's layers by their first byte, a core delta's segments over threads, and
 //! splices.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 #[allow(clippy::wildcard_imports)] // a part of the parent module, split by topic
 use super::*;
@@ -187,12 +186,14 @@ fn decode_segmented(base: &[u8], data: &[u8], new_len: usize, mut out: Vec<u8>, 
     let (segment, parts, read) = segment_entries(base.len(), data, new_len);
     out.clear();
     out.try_reserve_exact(new_len).map_err(|_| Error::TooLarge)?;
+    #[allow(clippy::disallowed_methods)] // one a part read, held
     let mut places = Vec::with_capacity(parts.len());
     // Each place is prepared by the thread that decodes it (`codec::Out::start`).
     let mut rest = &mut out.spare_capacity_mut()[..new_len];
     for &(_, _, _, units) in &parts {
         let len = units.saturating_mul(segment).min(rest.len());
         let (place, after) = core::mem::take(&mut rest).split_at_mut(len);
+        #[allow(clippy::disallowed_methods)] // within the room made above: one a part
         places.push(sync::Lock::new(Some(place)));
         rest = after;
     }
@@ -456,14 +457,14 @@ fn decode_splice(base: &[u8], delta: &[u8], lim: Lim<'_>, mut out: Vec<u8>) -> R
     }
     out.clear();
     // Too large past what a `Vec` holds (32-bit targets: a base and inserted bytes past 2 GiB
-    // panicked with "capacity overflow"; council round 14 sweep).
-    if new_len > isize::MAX.unsigned_abs() {
-        return Err(Error::TooLarge);
+    // panicked with "capacity overflow"; council round 14 sweep) or the system gives.
+    out.try_reserve_exact(new_len).map_err(|_| Error::TooLarge)?;
+    #[allow(clippy::disallowed_methods)] // within the room just made: `new_len` in all
+    {
+        out.extend_from_slice(&base[..prefix]);
+        out.extend_from_slice(inserted);
+        out.extend_from_slice(&base[prefix + removed..]);
     }
-    out.reserve_exact(new_len);
-    out.extend_from_slice(&base[..prefix]);
-    out.extend_from_slice(inserted);
-    out.extend_from_slice(&base[prefix + removed..]);
     Ok(out)
 }
 

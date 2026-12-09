@@ -5,7 +5,6 @@
 //! hundred bytes); both sides then rewrite the base's references into the new version's
 //! numbering, and the delta of the new file against that base finds code that only moved its
 //! references unchanged.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::prelude::*;
 
@@ -156,6 +155,7 @@ impl<'a> Keys<'a> {
                 str_cache.insert(off_u32, strings.len() as u32);
                 s
             };
+            #[allow(clippy::disallowed_methods)] // within its room: `counts[STRING]`
             strings.push(s);
         }
         let types = (0..t.counts[TYPE])
@@ -246,6 +246,7 @@ impl Offsets {
     /// (items shared by several others, as debug info): a run starts at each anchor whose shift
     /// differs from the one before.
     #[allow(clippy::cast_possible_truncation)]
+    #[allow(clippy::disallowed_methods)] // encoder: one an anchor found: a step of `Anchors::left` each
     fn from_anchors(mut anchors: Vec<(u64, u32)>) -> Self {
         anchors.sort_unstable_by_key(|&(a, _)| a);
         let mut kept: Vec<(u64, u64)> = Vec::new();
@@ -341,6 +342,7 @@ impl<'a> Anchors<'a> {
         self.pair(u32_at(self.base, b), u32_at(self.new, n), weight);
     }
 
+    #[allow(clippy::disallowed_methods)] // encoder: one a step of `Anchors::left`: a byte of the two files each
     fn pair(&mut self, b: Option<u32>, n: Option<u32>, weight: u32) {
         if let (Some(b), Some(n)) = (b, n)
             && b != 0
@@ -393,6 +395,7 @@ impl<'a> Anchors<'a> {
 
     /// Walks each distinct `class_data_item` and annotation-directory pair once with its exact
     /// multiplicity from [`class`].
+    #[allow(clippy::disallowed_methods)] // encoder: one a step of `Anchors::left`: a byte of the two files each
     fn finish(&mut self, maps: &Maps) {
         let (base, new) = (self.base, self.new);
         let mut keyed = core::mem::take(&mut self.keyed);
@@ -486,6 +489,7 @@ fn index<K: Ord>(keys: impl Iterator<Item = K>) -> BTreeMap<K, u32> {
 /// Matches the entries of the base's ID tables to the new file's, by content, and the items of
 /// their data sections by those; none for equal files.
 #[allow(clippy::cast_possible_truncation)]
+#[allow(clippy::disallowed_methods)] // encoder: one a proto of the base and its parameters, bytes of the base
 pub(crate) fn maps(base: &[u8], new: &[u8]) -> Option<Maps> {
     if base == new {
         return None;
@@ -600,6 +604,7 @@ fn class_steps(data: &[u8], mut at: usize) -> u64 {
 /// Appends the maps: per table a varint count of runs, then per run a varint length and a
 /// varint value, 0 for removed entries, else the zigzagged shift (new minus base index)
 /// plus one.
+#[allow(clippy::disallowed_methods)] // encoder: one run a map entry at most (each an entry of 4 bytes of the DEX at least)
 pub(crate) fn write_maps(maps: &Maps, out: &mut Vec<u8>) {
     for space in &maps.0 {
         let value = |(i, m): (usize, &Option<u32>)| {
@@ -652,11 +657,8 @@ fn read_maps_with(data: &[u8], t: &Tables) -> Result<Maps, Error> {
     let next = |pos: &mut usize| next_varint(data, pos);
     let mut maps: [Vec<Option<u32>>; SPACES] = Default::default();
     for (space, map) in maps.iter_mut().enumerate() {
-        // Too large past what a `Vec` holds (as `Keys::read`).
-        if t.counts[space] > isize::MAX.unsigned_abs() / size_of::<Option<u32>>() {
-            return Err(Error::TooLarge);
-        }
-        map.reserve_exact(t.counts[space]);
+        // Too large past what a `Vec` holds (as `Keys::read`) or the system gives.
+        map.try_reserve_exact(t.counts[space]).map_err(|_| Error::TooLarge)?;
         let runs = next(&mut pos)?;
         for _ in 0..runs {
             let len = usize::try_from(next(&mut pos)?).map_err(|_| Error::Corrupt)?;
@@ -665,6 +667,7 @@ fn read_maps_with(data: &[u8], t: &Tables) -> Result<Maps, Error> {
                 return Err(Error::Corrupt);
             }
             if v == 0 || len == 0 {
+                #[allow(clippy::disallowed_methods)] // within its room: `counts[space]` (checked above)
                 map.resize(map.len() + len, None);
                 continue;
             }
@@ -691,6 +694,7 @@ fn read_maps_with(data: &[u8], t: &Tables) -> Result<Maps, Error> {
         let z = u32::try_from(next(&mut pos)?).map_err(|_| Error::Corrupt)?;
         start = start.checked_add(gap).ok_or(Error::Corrupt)?;
         shift = shift.wrapping_add((z >> 1) ^ (z & 1).wrapping_neg());
+        #[allow(clippy::disallowed_methods)] // within its room: one a 2 bytes of the maps (`held` above)
         runs.push((start, shift));
     }
     if pos != data.len() {
@@ -812,6 +816,7 @@ pub(crate) fn remap(base: &[u8], maps: &Maps) -> Vec<u8> {
 
 /// [`remap`], `None` where the class data give more than `most` code offsets and places: the
 /// walks stop there.
+#[allow(clippy::disallowed_methods)] // one a class or an ID entry of the base (each 4 bytes of it at least)
 fn remap_within(base: &[u8], maps: &Maps, most: usize) -> Option<Vec<u8>> {
     let mut out = base.to_vec();
     let Some(t) = Tables::read(base) else {
@@ -961,6 +966,7 @@ fn sort_dedup(keys: &mut Vec<u32>) {
 /// Sorts `keys` (a radix sort, at most 12 bits at a time from the lowest, in as few passes as the
 /// largest key needs: items' offsets come in no order the library's sorts gain from).
 #[inline(never)]
+#[allow(clippy::disallowed_methods)] // a copy of the keys held
 fn sort(keys: &mut Vec<u32>) {
     let bits = 32 - keys.iter().fold(0, |m, &k| m | k).leading_zeros();
     if bits == 0 {

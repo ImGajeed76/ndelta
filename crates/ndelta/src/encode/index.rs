@@ -1,6 +1,5 @@
 //! The hash indexes of the base and the new data: keys hashed into slots with tags, buckets of
 //! several ways, filled by several threads for large data ([`Index`]).
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 #[allow(clippy::wildcard_imports)] // a part of the parent module, split by topic
 use super::*;
@@ -341,6 +340,7 @@ impl<const LEN: usize, const TAG_MIN: usize> Drop for Index<LEN, TAG_MIN> {
             let table = (core::mem::take(&mut self.slots), self.top, self.tag_mask);
             with_spare(|spare| {
                 if spare.len() < SPARE_TABLES {
+                    #[allow(clippy::disallowed_methods)] // at most `SPARE_TABLES`
                     spare.push(table);
                 } else if let Some(k) = (0..spare.len()).min_by_key(|&k| spare[k].0.capacity())
                     && spare[k].0.capacity() < table.0.capacity()
@@ -367,6 +367,7 @@ impl<const LEN: usize, const TAG_MIN: usize> Index<LEN, TAG_MIN> {
     }
 
     /// [`Index::new`] (`sparse`) or [`Index::with_tags`].
+    #[allow(clippy::disallowed_methods)] // 2^bits slots, bits within the index-bits limit (at most 26 on 32-bit targets: 256 MiB)
     fn made(span: usize, ways: usize, len: usize, tags: bool, sparse: bool, max_log2: u32) -> Self {
         const { assert!(TAG_MIN <= LEN && TAG_MIN <= 8) };
         // At most `2^max_log2` positions ([`crate::Limits::index_bits`]); research
@@ -686,6 +687,7 @@ impl<const LEN: usize, const TAG_MIN: usize> Index<LEN, TAG_MIN> {
         for &(mut start, step, mut count) in runs {
             while count > 0 {
                 let take = count.min(room);
+                #[allow(clippy::disallowed_methods)] // a few runs a round
                 round.push((start, step, take));
                 start += take * step;
                 count -= take;
@@ -752,6 +754,7 @@ impl<const LEN: usize, const TAG_MIN: usize> Index<LEN, TAG_MIN> {
             out.resize_with(parts, Vec::new);
             for part in &mut out {
                 part.clear();
+                #[allow(clippy::disallowed_methods)] // a round's positions: at most `FILL_ROUND` in all
                 part.reserve(share / parts + 64);
             }
             let (mut skip, mut left) = (t * share, share);
@@ -761,6 +764,7 @@ impl<const LEN: usize, const TAG_MIN: usize> Index<LEN, TAG_MIN> {
                 skip -= from;
                 left -= to - from;
                 for (h, value) in (from..to).filter_map(|k| hashed(start + k * step)) {
+                    #[allow(clippy::disallowed_methods)] // a round's positions: at most `FILL_ROUND` in all
                     out[h >> shift].push(((h & ((1 << shift) - 1)) as u32, value));
                 }
             }
@@ -955,6 +959,7 @@ pub(super) fn stepped_runs(
     dense: usize,
     far: usize,
 ) -> Vec<Run> {
+    #[allow(clippy::disallowed_methods)] // three runs at most
     let mut runs = Vec::with_capacity(3);
     let mut pos = first;
     while pos <= last {
@@ -966,6 +971,7 @@ pub(super) fn stepped_runs(
             (far, usize::MAX)
         };
         let count = (end.min(last + 1) - pos).div_ceil(step);
+        #[allow(clippy::disallowed_methods)] // three runs at most (`with_capacity(3)`)
         runs.push((pos, step, count));
         pos += count * step;
     }
