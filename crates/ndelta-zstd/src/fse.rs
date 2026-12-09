@@ -24,6 +24,7 @@ pub(crate) struct Table {
 
 impl Table {
     /// Builds the table of normalized `counts` (−1: less than one) of accuracy `log`.
+    #[allow(clippy::disallowed_methods)] // tables of 2^9 states and 256 counts at most
     pub(crate) fn new(counts: &[i16], log: u32) -> Result<Self, Error> {
         let size = 1usize << log;
         let mut states = vec![Entry::default(); size];
@@ -73,6 +74,7 @@ impl Table {
 
     /// Reads a table description at the start of `data` with symbols up to `max_symbol` and an
     /// accuracy of at most `max_log`; returns the table and the bytes it took.
+    #[allow(clippy::disallowed_methods)] // tables of 2^9 states and 256 counts at most
     pub(crate) fn read(data: &[u8], max_symbol: usize, max_log: u32) -> Result<(Self, usize), Error> {
         let mut r = Forward::new(data);
         if data.is_empty() {

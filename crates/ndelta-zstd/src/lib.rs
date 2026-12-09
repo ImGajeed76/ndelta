@@ -10,6 +10,9 @@
 //! The crate is `no_std` (it needs `alloc`).
 
 #![no_std]
+// Growth the input decides goes through this crate's fallible helpers, or says what bounds it (C22,
+// `clippy.toml`): the plain forms refused here.
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 // Sizes and fields here are bounded by the format (blocks of at most 128 KiB, tables of at
 // most 512 states): the casts between integer widths are deliberate.
 #![allow(clippy::cast_possible_truncation)]
@@ -114,6 +117,7 @@ pub fn decode_frame(data: &[u8], limit: usize, out: &mut Vec<u8>) -> Result<usiz
 /// # Errors
 ///
 /// As [`decode`], for the one frame.
+#[allow(clippy::disallowed_methods)] // the prefix within the room reserved exactly first (`try_reserve_exact`)
 pub fn decode_after(prefix: &[u8], data: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
     let size = usize::try_from(after_size(data)?).map_err(|_| Error::TooLarge)?;
     if size > limit {
@@ -170,6 +174,7 @@ pub fn content_size(data: &[u8]) -> Result<Option<u64>, Error> {
 
 /// [`decode_frame`] with matches reaching back to `out[refs..]`; `after`: with the blocks
 /// [`compress_after`] writes (each gives a byte, but an empty frame's one last raw block).
+#[allow(clippy::disallowed_methods)] // within the room `make_room` made just before (C17)
 fn decode_frame_from(data: &[u8], limit: usize, out: &mut Vec<u8>, refs: usize, after: bool) -> Result<usize, Error> {
     let magic = u32_le(data, 0)?;
     if magic & 0xFFFF_FFF0 == SKIPPABLE {
@@ -300,6 +305,7 @@ fn block_walk(data: &[u8], wanted: usize) -> (Vec<(usize, usize)>, Sequences) {
 }
 
 #[cfg(any(test, ndelta_research))]
+#[allow(clippy::disallowed_methods)] // tests and research builds only: a frame's blocks walked
 fn block_walk_inner(data: &[u8], wanted: usize, seqs: &mut Sequences) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let Ok(FrameHeader { mut at, .. }) = frame_header(data) else { return out };

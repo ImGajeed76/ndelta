@@ -71,6 +71,7 @@ impl Table {
 
     /// The hashes of the pages, one after the other, on up to `threads` threads
     /// ([`CHUNK_PAGES`] a job).
+    #[allow(clippy::disallowed_methods)] // the pages' hashes: 32 bytes a page of the data (4 KiB at least each), held
     fn hashes(self, data: &[u8], threads: usize) -> Vec<u8> {
         let page = |k| ndelta_sha256::sha256(self.hashed(data, k));
         crate::parallel(self.count().div_ceil(CHUNK_PAGES), threads, |c| {

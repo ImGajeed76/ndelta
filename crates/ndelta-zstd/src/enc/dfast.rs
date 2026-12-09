@@ -34,6 +34,7 @@ impl MatchState {
 
     /// Parses `d[start..end]` (libzstd's `ZSTD_compressBlock_doubleFast_noDict_generic`).
     #[allow(clippy::too_many_lines)]
+    #[allow(clippy::disallowed_methods)] // one block's literals and sequences: 128 KiB of data at most
     pub(crate) fn double_fast(&mut self, d: &[u8], start: usize, end: usize, rep: &mut [u32; 3], seqs: &mut Vec<Seq>, literals: &mut Vec<u8>) {
         let (long_bits, short_bits) = (self.params.hash_log, self.params.chain_log);
         let mls = self.params.min_match.clamp(4, 7);
@@ -189,6 +190,7 @@ impl MatchState {
     /// After a stored match ending at `ip`: the complementary insertions and the immediate
     /// repeats of the second offset.
     #[allow(clippy::type_complexity)]
+    #[allow(clippy::disallowed_methods)] // one block's literals and sequences: 128 KiB of data at most
     fn after_match(
         &mut self,
         d: &[u8],

@@ -351,6 +351,7 @@ impl MatchState {
         words * size_of::<u32>() + OPT_SIZE * (size_of::<Cell>() + size_of::<Candidate>())
     }
 
+    #[allow(clippy::disallowed_methods)] // match finder tables of 2^`hash_log` and 2^`chain_log` (the level's), `OPT_SIZE` cells
     pub(crate) fn new(params: Params) -> Self {
         let hash_log3 = if params.min_match == 3 { params.window_log.min(17) } else { 0 };
         Self {
@@ -586,6 +587,7 @@ impl MatchState {
     /// Parses the block `d[start..end]` (libzstd's `ZSTD_compressBlock_opt_generic`) into
     /// `seqs` and `literals`, updating `rep`.
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    #[allow(clippy::disallowed_methods)] // one block's literals and sequences: 128 KiB of data at most
     fn parse(&mut self, d: &[u8], start: usize, end: usize, rep: &mut [u32; 3], level: u32, seqs: &mut Vec<Seq>, literals: &mut Vec<u8>) {
         let mut ip = start;
         let mut anchor = start;

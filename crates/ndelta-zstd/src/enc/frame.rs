@@ -13,6 +13,7 @@ pub(crate) struct Parsed {
 }
 
 /// Writes a frame header: window log (when not single segment), content size, checksum flag.
+#[allow(clippy::disallowed_methods)] // a frame header: 18 bytes at most
 pub(crate) fn header(out: &mut Vec<u8>, window_log: u32, content_size: Option<u64>, checksum: bool) {
     out.extend_from_slice(&crate::MAGIC.to_le_bytes());
     let window = 1u64 << window_log;
@@ -186,6 +187,7 @@ pub(crate) fn emit(out: &mut Vec<u8>, body: Option<&[u8]>, src: &[u8], last: boo
 /// push of one byte), else as [`crate::make_room`] does; `None` where it cannot grow (on 32-bit
 /// targets a frame doubled past 1 GiB panicked, "capacity overflow", C17).
 #[must_use]
+#[allow(clippy::disallowed_methods)] // within the room `make_room` made just before
 pub(crate) fn put(out: &mut Vec<u8>, bytes: &[u8]) -> Option<()> {
     crate::make_room(out, bytes.len())?;
     out.extend_from_slice(bytes);

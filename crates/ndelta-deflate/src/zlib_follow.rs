@@ -112,6 +112,7 @@ impl<'b> Following<'b> {
     ///
     /// # Errors
     /// The tokens, where they do not make the text's length or it is 4 GiB or more.
+    #[allow(clippy::disallowed_methods)] // one start a 64 tokens and the tables of a stream held, exactly
     pub fn try_new(plain: &'b [u8], tokens: Vec<u32>) -> Result<Self, Vec<u32>> {
         if u32::try_from(plain.len()).is_err() {
             return Err(tokens);
@@ -412,6 +413,7 @@ pub(super) struct Part<'a> {
 impl Part<'_> {
     /// Notes the ends of the copies after `made` tokens, from `at`.
     #[allow(clippy::cast_possible_truncation)]
+    #[allow(clippy::disallowed_methods)] // a part's tokens, fresh copies and exceptions: one part of a stream held at most
     fn note(&mut self, mut at: usize, made: usize) {
         let record = self.start + RECORD;
         for (i, &t) in self.tokens[made..].iter().enumerate() {
@@ -426,6 +428,7 @@ impl Part<'_> {
     }
 
     /// The tokens the runner made since they were last taken, from `at`.
+    #[allow(clippy::disallowed_methods)] // a part's tokens, fresh copies and exceptions: one part of a stream held at most
     fn take_own(&mut self, at: usize) {
         let made = self.tokens.len();
         self.tokens.extend_from_slice(&take(&mut self.runner));
@@ -436,6 +439,7 @@ impl Part<'_> {
 /// The piece of `plain` from `start` to `stop` followed: from a fresh start there, up to the
 /// first step at or after `stop`; with `check` (the stream) finding the exceptions, else not
 /// taking the base's tokens at `exceptions` (those of this piece, in order).
+#[allow(clippy::disallowed_methods)] // a part's tokens, fresh copies and exceptions: one part of a stream held at most
 fn follow_part<'a, const COUNT: bool>(plain: &'a [u8], s: Settings, base: &Following<'_>, (start, stop): (usize, usize), check: Option<&Stream>, exceptions: &[u32]) -> Part<'a> {
     let w = 1usize << s.window_bits;
     let mut check = check.map(|c| Check::new(c, start));
@@ -500,6 +504,7 @@ fn follow_part<'a, const COUNT: bool>(plain: &'a [u8], s: Settings, base: &Follo
 /// stream's (`check`) or the next exception (`exception`) is not reached, up to the end of the
 /// last copy: where they end, where a join may next be tried, and the exception if one
 /// stopped them.
+#[allow(clippy::disallowed_methods)] // a part's tokens, fresh copies and exceptions: one part of a stream held at most
 fn follow(plain: &[u8], base: &Following<'_>, first: usize, (at, agreed, stop): (usize, usize, usize), tokens: &mut Vec<Token>, mut check: Option<&mut Check<'_>>, exception: Option<usize>) -> (usize, usize, Option<usize>) {
     let base_at = base.starts[first] as usize;
     let (text, end) = (base.plain, plain.len());
@@ -627,6 +632,7 @@ where
         }
         let mut next = *parts.next()?;
         crate::make_room(&mut found, next.exceptions.len())?;
+        #[allow(clippy::disallowed_methods)] // within the room `make_room` made just before
         found.append(&mut next.exceptions);
         steps += next.steps;
         // The parse so far, a step at a time from the cut, until it is at the end of a copy

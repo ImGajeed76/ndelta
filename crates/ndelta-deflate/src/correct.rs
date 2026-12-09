@@ -136,6 +136,7 @@ impl Params {
 
     /// The settings, and `flags` (how wrong guesses are coded): zlib's table level (or 0 and
     /// the four lengths), a flags byte, the hash and window bits.
+    #[allow(clippy::disallowed_methods)] // the parameters: a few bytes
     fn write(self, out: &mut Vec<u8>, flags: bool) {
         if let Some(l) = self.table_level() {
             out.push(l);
@@ -296,6 +297,7 @@ fn unpack_match(v: u32) -> Option<Match> {
 
 /// The predictor's guesses along its own parse of `plain[range]` (each guess taken as right).
 #[allow(clippy::cast_possible_truncation)]
+#[allow(clippy::disallowed_methods)] // one a predictor step of the piece, only where `ahead_fits` (20 bytes a byte within `isize::MAX / 2`)
 fn guesses_ahead(plain: &[u8], p: Params, range: core::ops::Range<usize>) -> Vec<Ahead> {
     let mut pr = Predictor::new(plain, p);
     let mut out = Vec::new();
@@ -316,6 +318,7 @@ fn guesses_ahead(plain: &[u8], p: Params, range: core::ops::Range<usize>) -> Vec
 }
 
 /// Where each token of `stream` starts in its plain text.
+#[allow(clippy::disallowed_methods)] // one a token of a stream held
 fn token_starts(stream: &Stream) -> Vec<usize> {
     let mut out = Vec::with_capacity(stream.tokens.len());
     let mut pos = 0;
@@ -336,6 +339,7 @@ fn token_starts(stream: &Stream) -> Vec<usize> {
 /// in one; `starts` from [`token_starts`]), as many as `cap` and one more at most. Before a
 /// stretch, lazy matching starts afresh and the chains are filled from the window before it
 /// (tokens ending farther back are left out of them).
+#[allow(clippy::disallowed_methods)] // encoder: the wrong guesses within `cap`
 fn sampled_guesses(stream: &Stream, p: Params, cap: usize, ranges: &[(usize, usize)], starts: &[usize]) -> Vec<Wrong> {
     let mut pr = Predictor::new(&stream.plain, p);
     let mut out = Vec::new();
@@ -387,6 +391,7 @@ const WHY: usize = 7;
 const FOLLOWED: usize = 6;
 
 impl<'a> Predictor<'a> {
+    #[allow(clippy::disallowed_methods)] // predictor tables: a hash of 2^`hash_bits` and `WINDOW` chains
     fn new(plain: &'a [u8], p: Params) -> Self {
         let (good, lazy, nice, chain) = (usize::from(p.good), usize::from(p.lazy), usize::from(p.nice), usize::from(p.chain));
         Self {
@@ -724,6 +729,7 @@ impl<'a> Predictor<'a> {
         out
     }
 
+    #[allow(clippy::disallowed_methods)] // one a hop: fewer than `HOPS` (256)
     fn walk(&self, mut link: u32, prev: &[u32], pos: usize, len: usize, skip: usize, out: &mut Vec<usize>) {
         let mut hops = 0;
         while link != 0 && hops < HOPS {
@@ -939,6 +945,7 @@ impl<'a> Base<'a> {
     /// The base stream inflated with its tokens (none if it is too large to follow, or a block's
     /// token range is not within its tokens).
     #[must_use]
+    #[allow(clippy::disallowed_methods)] // the stream's tokens and block starts, held, packed exactly
     pub fn new(stream: &'a Stream) -> Option<Self> {
         let mut packed = Vec::with_capacity(stream.tokens.len() + stream.blocks.len());
         for b in &stream.blocks {
@@ -955,6 +962,7 @@ impl<'a> Base<'a> {
     /// (`inflate::inflate_packed`), if they make that text's length and it is not too large
     /// to follow.
     #[must_use]
+    #[allow(clippy::disallowed_methods)] // a table of 2^bits (bits 24 at most) and one start a 64 tokens of a stream held
     pub fn from_packed(plain: &'a [u8], tokens: Vec<u32>) -> Option<Self> {
         if plain.len() as u64 >= u64::from(u32::MAX) || tokens.len() as u64 >= u64::from(u32::MAX) {
             return None;
@@ -1132,6 +1140,7 @@ struct Wrong {
 /// each token's guess context (`why`); `None` where they cannot be held (on 32-bit targets
 /// 34 M of them, 40 bytes each, doubled past what a `Vec` holds and panicked on full trials,
 /// whose `cap` is any; C20 sweep N10).
+#[allow(clippy::disallowed_methods)] // encoder: the wrong guesses within `cap`, room made fallibly at capacity (C21, N10); a position's candidates, `2 * HOPS` at most
 fn guesses_in(stream: &Stream, p: Params, cap: usize, base: Option<(&Base<'_>, u8)>, st: &mut Stats, why: Option<&mut Vec<u8>>) -> Option<Vec<Wrong>> {
     let mut why_out = why;
     let mut pr = Predictor::new(&stream.plain, p);
@@ -1417,6 +1426,7 @@ impl Trees {
 /// miniz's code lengths, at most `limit` long, for the frequencies `freq` (kept in 16 bits,
 /// as miniz keeps them): its sort by frequency (stable), its minimum-redundancy lengths
 /// (Moffat and Katajainen's in-place method), its limiting of the lengths.
+#[allow(clippy::disallowed_methods)] // one tree's code lengths and runs: 316 entries at most
 fn miniz_lengths(freq: &[u32], limit: usize) -> Vec<u8> {
     // Stable by frequency: the indices (below 2^16, alphabets are) are distinct and ascending,
     // so frequency then index orders as a stable sort would (an unstable sort of one `usize`
@@ -1521,6 +1531,7 @@ fn miniz_lengths(freq: &[u32], limit: usize) -> Vec<u8> {
 
 /// miniz's code-length symbols for the lengths of both codes (packed together, runs of a
 /// length after it is sent once, of up to 6; runs of zeros of up to 138).
+#[allow(clippy::disallowed_methods)] // one tree's code lengths and runs: 316 entries at most
 fn miniz_runs(lit: &[u8], dist: &[u8]) -> Vec<(u8, u8)> {
     let mut out = Vec::new();
     let (mut zeros, mut repeats, mut prev) = (0u8, 0u8, 0xffu8);
@@ -1634,6 +1645,7 @@ fn encode_header(e: &mut Encoder, m: &mut Model, trees: &mut Trees, h: &Header, 
 #[allow(clippy::too_many_lines)]
 /// None where, after the first ranking, `pays` says corrections of an estimated size (from
 /// the best's wrong guesses on the short stretches) would not pay.
+#[allow(clippy::disallowed_methods)] // encoder: one choice a setting tried, a few
 fn choose(stream: &Stream, pays: &dyn Fn(usize) -> bool, full_try_max: usize) -> Vec<Params> {
     // Stretches spread over the text (a stream can change its ways after its start): short
     // ones to rank the settings, longer ones to pick among the best few.
@@ -1882,6 +1894,7 @@ pub fn corrections_if(stream: &Stream, raw: &[u8], base: Option<&Base<'_>>, pays
 /// following of the base's stream) for streams of up to `full_try_max` bytes of plain text
 /// rather than the default 8 MiB: each try takes a whole pass over the stream.
 #[must_use]
+#[allow(clippy::disallowed_methods)] // encoder: the corrections, no larger than the stream (checked), over a few trials
 pub fn corrections_if_up_to(stream: &Stream, raw: &[u8], base: Option<&Base<'_>>, pays: &dyn Fn(usize) -> bool, full_try_max: usize) -> Option<Vec<u8>> {
     // The corrections code a copy's length, not its code: such a stream cannot come back,
     // and hash-chain positions are stored as `at as u32 + 1`.
@@ -2144,6 +2157,7 @@ type MapAhead<'m> = dyn FnMut(usize, &(dyn Fn(usize) -> Vec<Ahead> + Sync)) -> V
 /// [`rebuild_reusing_with`], one copy for every `map` (code size).
 #[inline(never)]
 #[allow(clippy::too_many_lines, clippy::many_single_char_names)]
+#[allow(clippy::disallowed_methods)] // within the rooms made first: `BitWriter::room` for a block's bytes, `try_reserve_exact(count)` for its tokens (C18 item 6)
 fn rebuild_inner(
     plain: &[u8],
     corrections: &[u8],
@@ -2344,6 +2358,7 @@ fn rebuild_inner(
     Ok(w.out)
 }
 
+#[allow(clippy::disallowed_methods)] // one tree's code lengths and runs: 316 entries at most
 fn decode_header(d: &mut Decoder<'_>, m: &mut Model, trees: &mut Trees, tokens: &[Token]) -> Result<Header, Error> {
     let (lf, df) = frequencies(tokens);
     let (pl, pd) = trees.lengths(&lf, &df);

@@ -1523,6 +1523,7 @@ pub(crate) mod research {
         }
         let deflated = if kind == Kind::ZlibFollowed { DEFLATED.with(core::cell::Cell::get) } else { plain };
         let line = alloc::format!("{kind:?} {level} {plain} {these} {} {deflated} {time}", steps.map_or(-1, |s| i64::try_from(s).unwrap_or(-1)));
+        #[allow(clippy::disallowed_methods)] // knobs builds only: one line a piece printed
         NOTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(start, line);
     }
 

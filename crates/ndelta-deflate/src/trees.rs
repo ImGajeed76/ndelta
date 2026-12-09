@@ -175,6 +175,7 @@ pub(crate) struct BitWriter {
 impl BitWriter {
     /// Appends the `count` (at most 32) low bits of `value`.
     #[inline(always)]
+    #[allow(clippy::disallowed_methods)] // within the room `BitWriter::room` made for the block (C17, C18 item 6)
     pub(crate) fn put(&mut self, value: u32, count: u32) {
         self.buf |= u64::from(value) << self.n;
         self.n += count;
@@ -226,6 +227,7 @@ impl BitWriter {
     }
 
     /// Pads with zero bits to a byte boundary.
+    #[allow(clippy::disallowed_methods)] // within the room `BitWriter::room` made for the block (C17, C18 item 6)
     pub(crate) fn align(&mut self) {
         while self.n > 0 {
             #[allow(clippy::cast_possible_truncation)]
@@ -332,6 +334,7 @@ pub(crate) struct Blocks {
 
 impl Blocks {
     /// Blocks of at most `lit_bufsize - 1` symbols.
+    #[allow(clippy::disallowed_methods)] // the symbol buffer: `lit_bufsize` (64 Ki) at most
     pub(crate) fn new(lit_bufsize: usize, stored_only: bool, fixed_strategy: bool) -> Self {
         let mut b = Self {
             lit: Tree::new(L_CODES, MAX_BITS, &EXTRA_LBITS, END_BLOCK + 1, Some(&STATIC_LLEN)),
@@ -360,6 +363,7 @@ impl Blocks {
 
     /// Tallies a literal; whether the block is full.
     #[inline(always)]
+    #[allow(clippy::disallowed_methods)] // the symbol buffer: `lit_bufsize` (64 Ki) at most, a block ending when it is full
     pub(crate) fn literal(&mut self, byte: u8) -> bool {
         self.syms.push((0, byte));
         self.lit.freq[usize::from(byte)] += 1;
@@ -368,6 +372,7 @@ impl Blocks {
 
     /// Tallies a match of `len` (3–258) at `dist`; whether the block is full.
     #[inline(always)]
+    #[allow(clippy::disallowed_methods)] // the symbol buffer: `lit_bufsize` (64 Ki) at most, a block ending when it is full
     pub(crate) fn copy(&mut self, dist: usize, len: usize) -> bool {
         #[allow(clippy::cast_possible_truncation)]
         self.syms.push((dist as u16, (len - 3) as u8));
@@ -660,6 +665,7 @@ impl Blocks {
     /// zlib's code-length symbols (with their repeat bits) for the lengths `lit` and `dist`
     /// (sent apart, as zlib sends them).
     #[cfg(feature = "correct")]
+    #[allow(clippy::disallowed_methods)] // one tree's code lengths and runs: 316 at most
     pub(crate) fn zlib_runs(lit: &[u8], dist: &[u8]) -> Vec<(u8, u8)> {
         let mut out = Vec::new();
         for lengths in [lit, dist] {
@@ -779,6 +785,7 @@ impl Blocks {
 
     /// A stored block of `plain` (at most 65535 bytes; not where its room cannot be made:
     /// [`BitWriter::room`]).
+    #[allow(clippy::disallowed_methods)] // within the room `BitWriter::room` made for the block (C17, C18 item 6)
     pub(crate) fn stored_block(&mut self, plain: &[u8], last: bool) {
         // Header and padding (up to 4 bytes held), sizes, text.
         if !self.bits.room(plain.len() + 10) {
@@ -857,6 +864,7 @@ enum Run {
 }
 
 /// The walk zlib makes over `len[..=max_code]`.
+#[allow(clippy::disallowed_methods)] // one tree's runs: 316 at most
 fn runs(len: &[u16], max_code: usize) -> Vec<Run> {
     let at = |n: usize| if n == max_code + 1 { 0xffff } else { len[n] };
     let mut out = Vec::new();

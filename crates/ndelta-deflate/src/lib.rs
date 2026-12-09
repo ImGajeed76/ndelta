@@ -20,6 +20,9 @@
 //! corrections' choices to standard error: a library that reads the environment would surprise.
 
 #![no_std]
+// Growth the input decides goes through this crate's fallible helpers, or says what bounds it (C22,
+// `clippy.toml`): the plain forms refused here.
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
 extern crate alloc;
 #[cfg(any(ndelta_knobs, test))]

@@ -55,6 +55,7 @@ impl Encoder {
         Self { cost: 0.0, low: 0, range: u32::MAX, cache: 0, pending: 1, out: Vec::new() }
     }
 
+    #[allow(clippy::disallowed_methods)] // encoder: the coded bytes, fewer than the tokens coded
     fn shift_low(&mut self) {
         if self.low < 0xff00_0000 || self.low >= 1 << 32 {
             #[allow(clippy::cast_possible_truncation)]
@@ -201,6 +202,7 @@ pub(crate) struct Tree {
 }
 
 impl Tree {
+    #[allow(clippy::disallowed_methods)] // a model of 2^bits probabilities, bits 16 at most
     pub(crate) fn new(bits: u32) -> Self {
         Self { probs: vec![HALF; 1 << bits], bits }
     }

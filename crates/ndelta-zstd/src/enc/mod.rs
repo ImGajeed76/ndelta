@@ -42,6 +42,7 @@ impl Bits {
     }
 
     #[inline]
+    #[allow(clippy::disallowed_methods)] // a block's bit writer: one block (128 KiB at most)
     fn flush_bytes(&mut self) {
         while self.n >= 8 {
             self.bytes.push(self.acc as u8);
@@ -57,6 +58,7 @@ impl Bits {
     }
 
     /// Writes the bits, the last byte partly.
+    #[allow(clippy::disallowed_methods)] // a block's bit writer: one block (128 KiB at most)
     pub(crate) fn finish_plain(mut self, out: &mut Vec<u8>) {
         self.flush_bytes();
         if self.n > 0 {
@@ -264,6 +266,7 @@ pub fn compress_stream_threads(src: &[u8], level: i32, version: Libzstd, (thread
 /// no checksum. [`crate::decode_after`] decodes it. `None` for other levels, when the two
 /// need a window above 1 GiB, or for a frame that cannot be held.
 #[must_use]
+#[allow(clippy::disallowed_methods)] // the prefix and the input held, copied (`compress_after`'s documented use)
 pub fn compress_after(prefix: &[u8], src: &[u8], level: i32) -> Option<Vec<u8>> {
     let mut params = stream_params(level).filter(|p| p.strategy >= Strategy::BtOpt)?;
     let max_log: u32 = if usize::BITS <= 32 { 27 } else { 30 };
@@ -296,6 +299,7 @@ pub fn compress_after(prefix: &[u8], src: &[u8], level: i32) -> Option<Vec<u8>> 
 }
 
 /// The jobs of `src`: (prefix start, start, end, last).
+#[allow(clippy::disallowed_methods)] // one entry a job (512 KiB to 2 MiB of input each)
 fn jobs(src: &[u8], params: &Params) -> Vec<(usize, usize, usize, bool)> {
     let job = job_size(params);
     let mut out = Vec::new();
@@ -317,6 +321,7 @@ fn jobs(src: &[u8], params: &Params) -> Vec<(usize, usize, usize, bool)> {
     out
 }
 
+#[allow(clippy::disallowed_methods)] // the frame within the room reserved exactly (`try_reserve_exact`) or written through `put`
 fn stream_threads(src: &[u8], params: Params, version: Libzstd, (threads, limit): (usize, usize)) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity((src.len() / 3 + 64).min(1 << 20).min(limit.saturating_add(16)));
     // With nothing read before the end, the size is known: zero.
@@ -389,6 +394,7 @@ pub fn stream_starts_as(src: &[u8], level: i32, version: Libzstd, frame: &[u8]) 
 
 /// `f` of each job, in order, on up to `threads` threads.
 #[cfg(feature = "std")]
+#[allow(clippy::disallowed_methods)] // one entry a job (512 KiB to 2 MiB of input each)
 fn run_jobs<J: Sync, F: Fn(&J) -> Vec<u8> + Sync>(jobs: &[J], threads: usize, f: F) -> Vec<Vec<u8>> {
     use core::sync::atomic::{AtomicUsize, Ordering};
     let threads = threads.clamp(1, jobs.len().max(1));

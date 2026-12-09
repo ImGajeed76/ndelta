@@ -1846,6 +1846,7 @@ fn decode_in_order<'a>(
                         if workers == 0 {
                             let _scope = release.then(crate::ReleaseScope::new);
                             let (k, part) = decode_job((sent, at, job));
+                            #[allow(clippy::disallowed_methods)] // one a segment decoded ahead: as far ahead as the threads
                             ready.insert(k, part);
                         } else {
                             // Workers only stop once the queue is dropped.
@@ -1863,6 +1864,7 @@ fn decode_in_order<'a>(
                 let Some((k, part)) = decoded.recv().map_err(|_| invalid(Error::Corrupt))? else {
                     return Err(invalid(Error::Corrupt));
                 };
+                #[allow(clippy::disallowed_methods)] // one a segment decoded ahead: as far ahead as the threads
                 ready.insert(k, part);
             }
             let part = ready.remove(&written).unwrap_or(Err(Error::Corrupt));

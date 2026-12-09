@@ -136,6 +136,7 @@ pub(super) fn class_pairs(
     let mut by_name: BTreeMap<&[u8], usize> = BTreeMap::new();
     for k in (0..base.0.len()).filter(|&k| crate::jclass::is_class(base.0[k])) {
         if let Some(name) = base.1[k] {
+            #[allow(clippy::disallowed_methods)] // one a class of the base found, held
             by_name.insert(name, k);
         }
     }

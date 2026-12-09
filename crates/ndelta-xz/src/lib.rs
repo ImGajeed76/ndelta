@@ -5,6 +5,9 @@
 //! Only the LZMA2 filter is supported (what the xz tools' presets use).
 
 #![no_std]
+// Growth the input decides goes through this crate's fallible helpers, or says what bounds it (C22,
+// `clippy.toml`): the plain forms refused here.
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 #![deny(unsafe_code)]
 // Sizes and positions are bounded by the format (LZMA2 chunks of at most 2 MiB, positions in
 // a block below 4 GiB): the casts between integer widths here are deliberate.
@@ -123,6 +126,7 @@ fn read_varint(data: &[u8], at: &mut usize) -> Option<u64> {
 }
 
 /// Appends a multibyte integer.
+#[allow(clippy::disallowed_methods)] // ten bytes a value at most (its callers' room)
 fn write_varint(out: &mut Vec<u8>, mut value: u64) {
     while value >= 0x80 {
         out.push((value & 0x7f) as u8 | 0x80);
@@ -159,6 +163,7 @@ fn make_room_past_doubling(out: &mut Vec<u8>, n: usize) -> Option<()> {
 }
 
 /// Writes `bytes` to `out`, growing it as [`make_room`] does.
+#[allow(clippy::disallowed_methods)] // within the room just made
 pub(crate) fn put(out: &mut Vec<u8>, bytes: &[u8]) -> Option<()> {
     make_room(out, bytes.len())?;
     out.extend_from_slice(bytes);
@@ -366,6 +371,7 @@ fn block_bound(size: u64) -> u64 {
 }
 
 /// A block header: with the sizes given, padded to `size` bytes (0: as small as possible).
+#[allow(clippy::disallowed_methods)] // a check (32 bytes at most), varints, a block header (1,024 bytes at most)
 fn block_header(compressed: Option<u64>, uncompressed: Option<u64>, dict_byte: u8, size: usize) -> Vec<u8> {
     let natural = 2 + compressed.map_or(0, varint_len) + uncompressed.map_or(0, varint_len) + 3 + 4;
     let size = if size == 0 { (natural + 3) & !3 } else { size };
@@ -474,6 +480,7 @@ const PARALLEL: bool = !cfg!(all(target_family = "wasm", not(target_feature = "a
 
 /// [`encode`] with LZMA2 options of any preset.
 #[allow(clippy::too_many_lines)]
+#[allow(clippy::disallowed_methods)] // the header into the room made first, a record a block (as many as the preflight counted), every other write within the room `put`, `make_room` or `make_room_by_doubling` made just before
 fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8, u64), threads: usize, limit: usize) -> Option<Vec<u8>> {
     let params = Params { level: 0, extreme: false, check, block_size };
     check_of(check, b"")?;

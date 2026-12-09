@@ -217,6 +217,7 @@ pub mod stats {
             i += len;
         }
         let _ = writeln!(text, "E {:02x}", new.last().copied().unwrap_or(0));
+        #[allow(clippy::disallowed_methods)] // research builds only: the operations traced
         OPS.with(|o| o.borrow_mut().push_str(&text));
     }
 

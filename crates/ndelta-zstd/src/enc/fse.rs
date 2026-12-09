@@ -54,6 +54,7 @@ const ROUND_UP: [u64; 8] = [0, 473_195, 504_333, 520_860, 550_000, 700_000, 750_
 
 /// Normalizes `count` (of `total` symbols, up to `max_symbol`) to sum to `1 << log`; rare
 /// symbols get −1 when `low_prob` holds, else 1. Returns `None` when one symbol is all of them.
+#[allow(clippy::disallowed_methods)] // tables of 2^9 states and 256 counts at most
 pub(crate) fn normalize(count: &[u32], total: usize, max_symbol: u32, log: u32, low_prob: bool) -> Result<Option<Vec<i16>>, Failed> {
     let log = if log == 0 { DEFAULT_LOG } else { log };
     if !(MIN_LOG..=MAX_LOG).contains(&log) || log < min_log(total, max_symbol) {
@@ -247,6 +248,7 @@ pub(crate) struct CTable {
 
 impl CTable {
     /// The table of `norm` at accuracy `log`.
+    #[allow(clippy::disallowed_methods)] // tables of 2^9 states and 256 counts at most
     pub(crate) fn new(norm: &[i16], log: u32) -> Self {
         let size = 1usize << log;
         let mask = size - 1;
@@ -302,6 +304,7 @@ impl CTable {
     }
 
     /// The table of one symbol (RLE mode).
+    #[allow(clippy::disallowed_methods)] // tables of 2^9 states and 256 counts at most
     pub(crate) fn rle(symbol: u8) -> Self {
         let mut transform = vec![(0u32, 0i32); usize::from(symbol) + 1];
         transform[usize::from(symbol)] = (0, 0);
@@ -432,6 +435,7 @@ pub(crate) fn cross_entropy_cost(norm: &[i16], log: u32, count: &[u32], max: u32
 }
 
 /// The size of the table description `count` would get (libzstd's `ZSTD_NCountCost`).
+#[allow(clippy::disallowed_methods)] // tables of 2^9 states and 256 counts at most
 pub(crate) fn counts_cost(count: &[u32], max: u32, total: usize, max_log: u32) -> Result<usize, Failed> {
     let log = optimal_log(max_log, total, max);
     let norm = normalize(count, total, max, log, total >= 2048)?;

@@ -20,6 +20,7 @@ pub(crate) struct Table {
 
 impl Table {
     /// Reads a tree description at the start of `data`; returns the table and the bytes taken.
+    #[allow(clippy::disallowed_methods)] // 256 weights and a table of 2^11 at most
     pub(crate) fn read(data: &[u8]) -> Result<(Self, usize), Error> {
         let header = usize::from(*data.first().ok_or(Error::Truncated)?);
         let mut weights: Vec<u8> = Vec::with_capacity(256);
@@ -64,6 +65,7 @@ impl Table {
     }
 
     /// The table of `weights` (the last symbol's implied).
+    #[allow(clippy::disallowed_methods)] // 256 weights and a table of 2^11 at most
     fn from_weights(weights: &mut Vec<u8>) -> Result<Self, Error> {
         if weights.iter().any(|&w| u32::from(w) > MAX_BITS) {
             return Err(Error::Corrupt);
@@ -149,6 +151,7 @@ impl Table {
     }
 
     /// Decodes `size` literals from `data`, in one stream or in four (after a jump table).
+    #[allow(clippy::disallowed_methods)] // one block's literals: 128 KiB at most (`size`, checked by the caller)
     pub(crate) fn decode(&self, data: &[u8], size: usize, four: bool, out: &mut Vec<u8>) -> Result<(), Error> {
         let start = out.len();
         out.resize(start + size, 0);

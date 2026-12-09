@@ -6,6 +6,9 @@
 //! elsewhere plain Rust (which compilers do not vectorize well here).
 
 #![no_std]
+// Growth the input decides goes through this crate's fallible helpers, or says what bounds it (C22,
+// `clippy.toml`): the plain forms refused here.
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 #![deny(unsafe_code)]
 
 #[cfg(any(feature = "std", test))]

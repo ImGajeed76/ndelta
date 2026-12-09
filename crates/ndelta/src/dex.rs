@@ -152,6 +152,7 @@ impl<'a> Keys<'a> {
                 }
                 let s = &tail[..len];
                 #[allow(clippy::cast_possible_truncation)]
+                #[allow(clippy::disallowed_methods)] // one a string of the base read (an entry of 4 bytes of it each)
                 str_cache.insert(off_u32, strings.len() as u32);
                 s
             };

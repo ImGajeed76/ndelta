@@ -92,6 +92,7 @@ impl<'a> MatchFinder<'a> {
         (sons + hash_params(kind, dict_size).1 as usize) * 4
     }
 
+    #[allow(clippy::disallowed_methods)] // hash and son tables of the dictionary's size (`memory()` counts them, the caller's limit)
     pub(crate) fn new(data: &'a [u8], kind: Kind, dict_size: u32, nice_len: u32, depth: u32) -> Self {
         let hash_bytes = kind.hash_bytes();
         let nice_len = nice_len.max(hash_bytes);
@@ -134,6 +135,7 @@ impl<'a> MatchFinder<'a> {
     /// block can have written are cleared, those at the hashes of its positions (computed
     /// again), or the whole table where that costs less; the cyclic buffer follows the block,
     /// and is cleared, or made again at another block's size.
+    #[allow(clippy::disallowed_methods)] // hash and son tables of the dictionary's size (`memory()` counts them, the caller's limit)
     pub(crate) fn next_block(&mut self, data: &'a [u8], dict_size: u32) {
         // A position takes three hashes and clears scattered entries, about what clearing 16
         // entries in one pass over the table takes: past a sixteenth of the table, one pass.
@@ -298,6 +300,7 @@ impl<'a> MatchFinder<'a> {
         self.read_ahead += amount;
     }
 
+    #[allow(clippy::disallowed_methods)] // one position's matches: at most `MATCH_LEN_MAX + 1` (its room)
     fn find_raw(&mut self, matches: &mut Vec<Match>) {
         let min = self.kind.hash_bytes();
         let len_limit = self.avail().min(self.nice_len as usize) as u32;
@@ -406,6 +409,7 @@ impl<'a> MatchFinder<'a> {
         self.cyclic_pos.wrapping_sub(delta).wrapping_add(if delta > self.cyclic_pos { self.cyclic_size } else { 0 }) as usize
     }
 
+    #[allow(clippy::disallowed_methods)] // one position's matches: at most `MATCH_LEN_MAX + 1` (its room)
     fn hc_find(&mut self, len_limit: u32, pos: u32, mut cur_match: u32, matches: &mut Vec<Match>, mut len_best: u32) {
         let cur = self.read_pos;
         self.son[self.cyclic_pos as usize] = cur_match;
@@ -431,6 +435,7 @@ impl<'a> MatchFinder<'a> {
         }
     }
 
+    #[allow(clippy::disallowed_methods)] // one position's matches: at most `MATCH_LEN_MAX + 1` (its room)
     fn bt_find(&mut self, len_limit: u32, pos: u32, mut cur_match: u32, matches: &mut Vec<Match>, mut len_best: u32) {
         let cur = self.read_pos;
         let mut ptr0 = (self.cyclic_pos as usize) * 2 + 1;

@@ -626,6 +626,7 @@ impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
     /// the stream: a zip entry's is the rest of the archive), nor more than the data can inflate
     /// to. More is made by doubling as bytes are decoded. Packed tokens are only taken from whole
     /// streams: room for those as before.
+    #[allow(clippy::disallowed_methods)] // the first room: 1 MiB at most (`FIRST_ROOM`), and packed symbols 2^24 at most; then grown through `grow` and `put`
     fn new(data: &'a [u8], limit: usize, size: Option<usize>) -> Self {
         let most = data.len().saturating_mul(MAX_RATIO);
         let guess = size.unwrap_or_else(|| data.len().saturating_mul(3)).min(FIRST_ROOM).min(most).min(limit);
@@ -746,6 +747,7 @@ impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
         Ok(Coding::Stored { padding, len: len as u16 })
     }
 
+    #[allow(clippy::disallowed_methods)] // one code-length symbol a tree's entry: 316 at most (recorded streams)
     fn header(&mut self, t: &mut Tables) -> Result<Header, Error> {
         self.bits.refill();
         let lit_codes = self.bits.take(5) as usize + 257;
@@ -946,6 +948,7 @@ impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
 /// "capacity overflow", C17).
 #[cold]
 #[inline(never)]
+#[allow(clippy::disallowed_methods)] // within the room `make_room` made just before, or the capacity held
 fn grow(mut out: Vec<u8>, need: usize, limit: usize) -> Result<Vec<u8>, Error> {
     let ahead = out.len().clamp(1 << 12, 1 << 20);
     let to = (out.len() + ahead).min(out.capacity()).min(limit.saturating_add(SLACK)).max(need);
@@ -963,6 +966,7 @@ fn grow(mut out: Vec<u8>, need: usize, limit: usize) -> Result<Vec<u8>, Error> {
 /// 2^28 packed tokens and an empty stored block on 32-bit targets, within the container's 256
 /// MiB of text; council round 13). The only check is the push's own.
 #[inline(always)]
+#[allow(clippy::disallowed_methods)] // within the room just made where full (`room_for_one`)
 fn put<T>(v: &mut Vec<T>, item: T) -> Result<(), Error> {
     if v.len() == v.capacity() {
         room_for_one(v)?;

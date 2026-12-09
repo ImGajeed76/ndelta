@@ -119,6 +119,7 @@ impl Lzma2Decoder {
 
     /// Decodes the LZMA2 data at the start of `data`, appending to `out` (at most `limit`
     /// bytes in all, `over` set where a chunk would take it past); the bytes of `data` it took.
+    #[allow(clippy::disallowed_methods)] // within the room made for the chunk before its writes (C17)
     pub(crate) fn decode(&mut self, data: &[u8], out: &mut Vec<u8>, limit: usize, over: &mut bool) -> Option<usize> {
         let mut at = 0;
         let mut first = true;
@@ -197,6 +198,7 @@ impl Lzma2Decoder {
 
 /// Decodes LZMA symbols until `out` reaches `end` bytes.
 #[allow(clippy::too_many_lines)]
+#[allow(clippy::disallowed_methods)] // within the room made for the chunk before its writes (C17)
 fn decode_chunk(
     rc: &mut RangeDecoder<'_>,
     model: &mut Probs,
@@ -318,6 +320,7 @@ fn decode_chunk(
 
 /// Appends `len` bytes copied from `distance` back in `out` (the copy may overlap itself).
 #[inline(always)]
+#[allow(clippy::disallowed_methods)] // within the room made for the chunk before its writes (C17)
 fn copy_back(out: &mut Vec<u8>, distance: usize, len: usize) {
     let start = out.len() - distance;
     if distance >= len {

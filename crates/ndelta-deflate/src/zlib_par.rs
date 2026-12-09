@@ -36,6 +36,7 @@ pub(super) struct Rec {
 }
 
 impl Rec {
+    #[allow(clippy::disallowed_methods)] // `RECORD` (2^16) states, a constant
     pub(super) fn new(start: usize, record: bool) -> Self {
         let n = if record { RECORD } else { 0 };
         Self { tokens: Vec::new(), start, states: vec![NONE; n], made: vec![0; n] }
@@ -249,6 +250,7 @@ pub(super) fn take(d: &mut Deflater<'_>) -> Vec<Token> {
 /// ([`crate::make_room`]): grown by doubling, a stream's tokens on 32-bit targets asked for more
 /// than a `Vec` holds where the next doubling passed 2 GiB, from 179 million tokens (6 bytes
 /// each) on (council round 13 sweep); `None` where they cannot grow.
+#[allow(clippy::disallowed_methods)] // within the room `make_room` made just before
 pub(super) fn join(tokens: &mut Vec<Token>, more: &[Token]) -> Option<()> {
     crate::make_room(tokens, more.len())?;
     tokens.extend_from_slice(more);
@@ -274,6 +276,7 @@ struct Planned {
 /// the last position, which the end writes (whether the block is full is not asked then). GNU
 /// gzip's blocks also end where `gzip_stop` says, counting the plain bytes up to one past the
 /// symbol, and with `--rsyncable` after the symbol that holds a sync point.
+#[allow(clippy::disallowed_methods)] // one a planned block, a token at most (the tokens held, 6 bytes each)
 fn plan(plain: &[u8], s: Settings, tokens: &[Token]) -> Vec<Planned> {
     let mut out = Vec::with_capacity(tokens.len() / ((1usize << (s.mem_level + 6)) - 1) + 1);
     out.extend(Plan::new(plain, s, tokens));
@@ -419,6 +422,7 @@ const GROUPS: usize = 64;
 /// groups joined where they share a byte. `serial` (the caller has one thread): one group,
 /// whose blocks are chosen and written in one pass (in groups each block's symbols are counted
 /// and its trees built twice: a third of the time of writing a 32 MB tar's stream).
+#[allow(clippy::disallowed_methods)] // one choice a planned block (`per` a group, its room made first), 64 group starts at most, the output within the room of its size counted (`bit`)
 pub(super) fn write<'a, M>(plain: &[u8], s: Settings, tokens: &[Token], (serial, max_out): (bool, usize), map: &M) -> Vec<u8>
 where
     M: Fn(usize, &(dyn Fn(usize) -> Piece<'a> + Sync)) -> Vec<Piece<'a>>,

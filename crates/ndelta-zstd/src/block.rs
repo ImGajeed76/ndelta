@@ -62,6 +62,7 @@ impl State {
     }
 
     /// Reads the literals section into `self.literals`; returns its size.
+    #[allow(clippy::disallowed_methods)] // one block's literals: 128 KiB at most
     fn read_literals(&mut self, body: &[u8]) -> Result<usize, Error> {
         let b0 = *body.first().ok_or(Error::Truncated)?;
         let kind = b0 & 3;
@@ -153,6 +154,7 @@ impl State {
 
     /// Decodes the sequences section `data` and executes each sequence as it comes (at most
     /// `block_max` bytes).
+    #[allow(clippy::disallowed_methods)] // within the room `make_room` made just before; one block's sequences (128 KiB at most)
     fn sequences(&mut self, data: &[u8], out: &mut Vec<u8>, start: usize, limit: usize, block_max: usize) -> Result<(), Error> {
         let byte = |k: usize| data.get(k).map(|&b| usize::from(b)).ok_or(Error::Truncated);
         let b0 = byte(0)?;
@@ -299,6 +301,7 @@ const WILD: usize = 32;
 /// returns the new end of the room.
 #[cold]
 #[inline(never)]
+#[allow(clippy::disallowed_methods)] // within the room `make_room` made just before
 fn widen(out: &mut Vec<u8>, base: usize, end: usize, needed: usize, max_end: usize, limit: usize) -> Result<usize, Error> {
     if needed > max_end {
         return Err(if needed > limit { Error::TooLarge } else { Error::Corrupt });

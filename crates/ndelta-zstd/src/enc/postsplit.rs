@@ -141,6 +141,7 @@ fn literals_of<'a>(seqs: &[Seq], literals: &'a [u8], start: usize, end: usize) -
     &literals[before..before + within]
 }
 
+#[allow(clippy::disallowed_methods)] // one a split of a block (128 KiB at most)
 fn split_helper(splits: &mut Vec<usize>, start: usize, end: usize, seqs: &[Seq], literals: &[u8], prev: &Entropy, strategy: Strategy) {
     if end - start < MIN_SEQUENCES || splits.len() >= MAX_SPLITS {
         return;
@@ -200,6 +201,7 @@ pub(crate) fn covered(seqs: &[Seq]) -> usize {
 }
 
 /// Splits of `seqs` as (sequence range, literal range).
+#[allow(clippy::disallowed_methods)] // one a partition of a block (128 KiB at most)
 pub(crate) fn partitions(seqs: &[Seq], literals: &[u8], cuts: &[usize]) -> Vec<(usize, usize, usize, usize)> {
     let mut out = Vec::new();
     let mut start = 0;

@@ -7,6 +7,9 @@
 //! every other suffix is then induced from them in two scans.
 
 #![no_std]
+// Growth the input decides goes through this crate's fallible helpers, or says what bounds it (C22,
+// `clippy.toml`): the plain forms refused here.
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 #![deny(unsafe_code)]
 
 extern crate alloc;
@@ -27,6 +30,7 @@ const EMPTY: u32 = u32::MAX;
 /// If `text` has 2^30 bytes or more, or its array (4 bytes a byte) more than a `Vec` holds:
 /// 2^29 bytes or more on 32-bit targets.
 #[must_use]
+#[allow(clippy::disallowed_methods)] // the suffix array: 4 bytes a byte of the input, within `isize::MAX` (asserted above)
 pub fn suffix_array(text: &[u8]) -> Vec<u32> {
     // In the array's bytes: on 32-bit targets a text of 2^29 bytes passed the bound in bytes of
     // text and panicked with "capacity overflow" (council round 14, Sol L2).
@@ -58,6 +62,7 @@ impl Symbol for u32 {
 /// Fills `sa` (as long as `s`) with the suffix array of `s`, whose symbols are below `k`.
 /// (Names as in the paper.)
 #[allow(clippy::many_single_char_names)]
+#[allow(clippy::disallowed_methods)] // the reduced problem: at most half the input
 fn sais<T: Symbol>(s: &[T], k: usize, sa: &mut [u32]) {
     let n = s.len();
     match n {
@@ -245,6 +250,7 @@ fn prefetch<T>(s: &[T], i: usize) {
 struct Lms(Vec<u64>);
 
 impl Lms {
+    #[allow(clippy::disallowed_methods)] // a bit a symbol of the input (its caller bounds the input: `isize::MAX / 4`)
     fn new<T: Symbol>(s: &[T]) -> Self {
         let n = s.len();
         let mut bits = vec![0u64; n.div_ceil(64)];
@@ -298,6 +304,7 @@ impl Lms {
 }
 
 /// Occurrences of each symbol below `k`.
+#[allow(clippy::disallowed_methods)] // one count a symbol of the alphabet
 fn counts<T: Symbol>(s: &[T], k: usize) -> Vec<u32> {
     let mut counts = vec![0u32; k];
     for &c in s {

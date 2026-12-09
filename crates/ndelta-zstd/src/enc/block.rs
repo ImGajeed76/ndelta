@@ -143,6 +143,7 @@ pub(crate) fn min_gain(size: usize, strategy: Strategy) -> usize {
     (size >> log) + 2
 }
 
+#[allow(clippy::disallowed_methods)] // one block's body (128 KiB and headers at most), written into the frame through `put`
 pub(crate) fn raw_literals(out: &mut Vec<u8>, src: &[u8]) {
     let n = src.len() as u32;
     match 1 + usize::from(n > 31) + usize::from(n > 4095) {
@@ -153,6 +154,7 @@ pub(crate) fn raw_literals(out: &mut Vec<u8>, src: &[u8]) {
     out.extend_from_slice(src);
 }
 
+#[allow(clippy::disallowed_methods)] // one block's body (128 KiB and headers at most), written into the frame through `put`
 fn rle_literals(out: &mut Vec<u8>, src: &[u8]) {
     let n = src.len() as u32;
     match 1 + usize::from(n > 31) + usize::from(n > 4095) {
@@ -164,6 +166,7 @@ fn rle_literals(out: &mut Vec<u8>, src: &[u8]) {
 }
 
 /// Writes the literals section (libzstd's `ZSTD_compressLiterals`), updating `next`'s table.
+#[allow(clippy::disallowed_methods)] // one block's body (128 KiB and headers at most), written into the frame through `put`
 fn compress_literals(
     out: &mut Vec<u8>,
     src: &[u8],
@@ -289,6 +292,7 @@ pub(crate) fn codes(s: &Seq) -> [u32; 3] {
 
 /// Chooses each table's mode and writes the RLE symbols and table descriptions (libzstd's
 /// `ZSTD_buildSequencesStatistics`); returns the modes and the size of the last description.
+#[allow(clippy::disallowed_methods)] // one block's body (128 KiB and headers at most), written into the frame through `put`
 pub(crate) fn sequence_tables(
     out: &mut Vec<u8>,
     table_codes: &[[u32; 3]],
@@ -336,6 +340,7 @@ pub(crate) fn sequence_tables(
 
 /// Writes the sequences section (header, table descriptions, bitstream); returns the size of
 /// the last compressed table description (for libzstd's old-decoder workaround).
+#[allow(clippy::disallowed_methods)] // one block's body (128 KiB and headers at most), written into the frame through `put`
 fn compress_sequences(out: &mut Vec<u8>, seqs: &[Seq], prev: &Entropy, next: &mut Entropy, strategy: Strategy) -> Result<usize, fse::Failed> {
     let n = seqs.len();
     if n < 128 {

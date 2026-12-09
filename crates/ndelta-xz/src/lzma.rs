@@ -100,6 +100,7 @@ pub(crate) struct Probs {
 }
 
 impl Probs {
+    #[allow(clippy::disallowed_methods)] // literal probabilities: 0x300 << (lc + lp), lc + lp at most 4
     pub(crate) fn new(props: Props) -> Box<Self> {
         Box::new(Self {
             literal: vec![PROB_INIT; 0x300 << (props.lc + props.lp)],

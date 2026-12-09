@@ -453,6 +453,7 @@ impl Recipe {
     /// # Panics
     /// If the settings are out of range ([`Settings::to_bytes`]).
     #[must_use]
+    #[allow(clippy::disallowed_methods)] // a recipe: a few bytes
     pub fn to_bytes(self) -> Vec<u8> {
         let mut out = self.settings.to_bytes().to_vec();
         if let Some(c) = self.chunks {
@@ -528,6 +529,7 @@ pub fn deflate_recipe_bounded(plain: &[u8], recipe: Recipe, max_out: usize) -> O
         // Grown as `append` would, but fallibly (doubled past 1 GiB on 32-bit targets, it
         // panicked, C17).
         crate::make_room(&mut out, d.blocks.bits.out.len())?;
+        #[allow(clippy::disallowed_methods)] // within the room `make_room` made just before
         out.append(&mut d.blocks.bits.out);
     }
     Some(out)
@@ -540,6 +542,7 @@ pub fn deflate_recipe_bounded(plain: &[u8], recipe: Recipe, max_out: usize) -> O
 /// If the settings are out of range, or where the stream cannot be held (past what a `Vec`
 /// holds, or memory: on 32-bit targets, a stream of 1-2 GiB grows by half past 1 GiB).
 #[must_use]
+#[allow(clippy::disallowed_methods)] // exactly the chunks' coded bytes, held
 pub fn deflate_recipe_with<M>(plain: &[u8], recipe: Recipe, map: M) -> Vec<u8>
 where
     M: FnOnce(usize, &(dyn Fn(usize) -> Vec<u8> + Sync)) -> Vec<Vec<u8>>,
@@ -804,6 +807,7 @@ impl Rsync {
 }
 
 /// A boxed array of zeros (allocated zeroed, not built on the stack).
+#[allow(clippy::disallowed_methods)] // `N`, a constant
 fn zeroed<T: Copy + Default + core::fmt::Debug, const N: usize>() -> Box<[T; N]> {
     vec![T::default(); N].into_boxed_slice().try_into().expect("N elements")
 }
@@ -874,6 +878,7 @@ struct Deflater<'a> {
 }
 
 impl<'a> Deflater<'a> {
+    #[allow(clippy::disallowed_methods)] // tables of the window's and the hash's size (2^15, 2^16 entries at most)
     fn new(input: &'a [u8], s: Settings, target: Option<&'a [u8]>) -> Self {
         let w_size = 1usize << s.window_bits;
         let hash_bits = match s.tool {
@@ -981,6 +986,7 @@ impl<'a> Deflater<'a> {
 
     /// Tallies a literal, checked against the target's tokens; whether the block is full.
     #[inline(always)]
+    #[allow(clippy::disallowed_methods)] // a piece's recorded tokens: one a byte of the piece at most (plain / (4 x threads): 2^28 tokens on 32-bit targets, 1.5 GiB)
     fn literal(&mut self, byte: u8) -> bool {
         if let Some(r) = &mut self.rec {
             r.tokens.push(Token::Literal(byte));
@@ -997,6 +1003,7 @@ impl<'a> Deflater<'a> {
 
     /// Tallies a copy, checked as [`Deflater::literal`].
     #[inline(always)]
+    #[allow(clippy::disallowed_methods)] // a piece's recorded tokens: one a byte of the piece at most (plain / (4 x threads): 2^28 tokens on 32-bit targets, 1.5 GiB)
     fn copy(&mut self, dist: usize, len: usize) -> bool {
         if let Some(r) = &mut self.rec {
             #[allow(clippy::cast_possible_truncation)]

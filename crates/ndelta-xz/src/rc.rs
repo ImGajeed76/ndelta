@@ -113,6 +113,7 @@ impl RangeEncoder {
         self.cache_size + 5 - 1
     }
 
+    #[allow(clippy::disallowed_methods)] // one LZMA2 chunk's output: 64 KiB at most, cleared each chunk
     fn shift_low(&mut self) {
         if (self.low as u32) < 0xFF00_0000 || (self.low >> 32) != 0 {
             let carry = (self.low >> 32) as u8;

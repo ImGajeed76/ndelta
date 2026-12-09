@@ -304,6 +304,7 @@ impl Table {
     }
 
     /// Writes the table description (libzstd's `HUF_writeCTable`).
+    #[allow(clippy::disallowed_methods)] // a Huffman header (129 bytes at most) and one block's literals (128 KiB at most)
     pub(crate) fn write(&self, out: &mut Vec<u8>) -> Result<usize, fse::Failed> {
         let max = self.max_symbol as usize;
         let weights: Vec<u8> =
@@ -350,6 +351,7 @@ impl Table {
     }
 
     /// Codes `src` as four streams after a jump table; `None` where libzstd declines.
+    #[allow(clippy::disallowed_methods)] // a Huffman header (129 bytes at most) and one block's literals (128 KiB at most)
     fn compress_4x(&self, src: &[u8], out: &mut Vec<u8>) -> Option<usize> {
         if src.len() < 12 {
             return None;
@@ -453,6 +455,7 @@ pub(crate) struct Flags {
 
 /// Compresses literals `src` (libzstd's `HUF_compress_internal`) into `out`; `table` holds the
 /// previous block's table (if `repeat` allows) and receives the new one.
+#[allow(clippy::disallowed_methods)] // a Huffman header (129 bytes at most) and one block's literals (128 KiB at most)
 pub(crate) fn compress(
     src: &[u8],
     four: bool,

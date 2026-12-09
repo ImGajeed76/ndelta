@@ -109,6 +109,7 @@ struct LenPrices {
 }
 
 impl LenPrices {
+    #[allow(clippy::disallowed_methods)] // fixed: price tables
     fn new(table_size: u32) -> Self {
         let Ok(prices) = vec![[0; LEN_SYMBOLS]; POS_STATES_MAX].into_boxed_slice().try_into() else {
             unreachable!()
@@ -223,6 +224,7 @@ pub(crate) struct Encoder<'a> {
 }
 
 impl<'a> Encoder<'a> {
+    #[allow(clippy::disallowed_methods)] // fixed: price tables and one position's matches
     pub(crate) fn new(data: &'a [u8], o: Options) -> Self {
         let mf = MatchFinder::new(data, o.mf, o.dict_size, o.nice_len, o.depth);
         let nice_len = o.nice_len.max(o.mf.hash_bytes());
@@ -1242,6 +1244,7 @@ pub(crate) fn memory(o: Options, len: usize) -> usize {
 /// The encoder is taken from `kept` (made for the first block) and left there for the next
 /// block of the stream, with the same options; the caller drops it where its tables must not be
 /// held.
+#[allow(clippy::disallowed_methods)] // a block of 5 bytes at most, stored; the rest within the room reserved fallibly (`data_room`, C16) or through `put`
 pub(crate) fn lzma2<'a>(data: &'a [u8], o: Options, limit: usize, room: bool, kept: &mut Option<Encoder<'a>>) -> Option<Vec<u8>> {
     #[cfg(test)]
     watched::count(data);
