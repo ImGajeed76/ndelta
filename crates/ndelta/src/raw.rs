@@ -46,7 +46,7 @@ const TARGET: u64 = 3;
 /// cursor it starts from. Their base copies need not be exact: differing bytes become literals.
 /// More than one window is written segmented ([`SEGMENTED_BYTE`]), to be decoded in parallel.
 /// The first `prefix` and last `suffix` bytes of `new` are known to equal the base's.
-#[allow(clippy::disallowed_methods)] // encoder: the segments' bytes, fewer than the new data held
+#[allow(clippy::disallowed_methods)] // encoder: the segments' bodies held, copied (32-bit targets: into room made for them at once)
 pub(crate) fn encode(
     base: &[u8],
     new: &[u8],
@@ -77,6 +77,12 @@ pub(crate) fn encode(
             write_varint(&mut out, *len as u64);
             write_varint(&mut out, body.len() as u64);
         }
+    }
+    // 32-bit targets: room for the bodies at once, or none to be had, as memory (doubled past
+    // 1 GiB, room for incompressible data asked for more than a `Vec` holds and panicked; council
+    // round 16, Neon M2).
+    if !crate::stream_held(new.len()) {
+        crate::exact_room(&mut out, bodies.iter().map(|b| b.1.len()).sum());
     }
     for (_, body) in &bodies {
         out.extend_from_slice(body);

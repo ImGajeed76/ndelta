@@ -158,6 +158,15 @@ pub(crate) mod faults {
         })
     }
 
+    /// `f` with no growth failing (counted still), the one named after it as before.
+    pub(crate) fn none<R>(f: impl FnOnce() -> R) -> R {
+        let (left, _) = LEFT.with(Cell::get);
+        LEFT.with(|l| l.set((usize::MAX, l.get().1)));
+        let r = f();
+        LEFT.with(|l| l.set((left, l.get().1)));
+        r
+    }
+
     pub(super) fn check() -> Result<(), Full> {
         LEFT.with(|l| {
             let (left, seen) = l.get();

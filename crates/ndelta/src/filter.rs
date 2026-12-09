@@ -1302,6 +1302,20 @@ pub(crate) fn cie_encodings(cie: &[u8]) -> Option<(u8, Option<u8>)> {
 /// address and the next function's, if any.
 type Indexed = (u32, u64, Option<u64>);
 
+/// The bytes a function takes at most in [`macho_in`]'s tables as they grow (doubled): its entry
+/// of the index by FDE ([`Indexed`], the largest of them: 24 bytes where `u64` is 4-byte aligned,
+/// as on i686, 32 where it is 8-byte aligned, as on wasm32 and arm32; 48 bytes taken for all
+/// 32-bit targets let wasm32 and arm32 abort; council round 16, Neon M1).
+const FUNCTION_BYTES: usize = 2 * size_of::<Indexed>();
+
+// The other tables of a function are within it on every target: its entry of `info_functions`
+// and its key by FDE, doubled.
+const _: () = assert!(FUNCTION_BYTES >= 2 * size_of::<(u64, u32)>() && FUNCTION_BYTES >= 16);
+
+/// The data whose tables [`Choice::holds`] always fit, functions a 4-byte entry at least of it:
+/// 170 MiB on i686, 128 MiB on wasm32 and arm32.
+const TABLES_HELD: usize = isize::MAX.unsigned_abs() / (FUNCTION_BYTES / 4);
+
 /// `index` by FDE offset, functions that name the same FDE in their order (sorting the offsets
 /// with the positions, which the decoder's other sorts share, not the entries).
 #[allow(clippy::cast_possible_truncation)]
@@ -2083,13 +2097,13 @@ const fn unwind_scratch(u: Unwind) -> usize {
 }
 
 /// Whether [`macho_in`]'s tables for `__unwind_info` `info` fit in what a `Vec` holds: its
-/// functions and their index by FDE, 48 bytes a function as they grow (a function a 4-byte entry
-/// at least: 12 bytes a byte, so within 170 MiB of `info` always), and [`info_layout`]'s lists, 4
-/// bytes a byte of the first-level index. Past 170 MiB (32-bit targets) the tables
-/// [`info_layout`] checks are counted: the section's length alone refused images whose tables
-/// were small (council round 15, Sol L3; round 14's sweep: past it the index panicked).
+/// functions and their index by FDE, [`FUNCTION_BYTES`] a function as they grow (a function a
+/// 4-byte entry at least: within [`TABLES_HELD`] of `info` always), and [`info_layout`]'s lists, 4
+/// bytes a byte of the first-level index. Past it (32-bit targets) the tables [`info_layout`]
+/// checks are counted: the section's length alone refused images whose tables were small
+/// (council round 15, Sol L3; round 14's sweep: past it the index panicked).
 fn info_holds(info: &[u8], stepped: bool) -> bool {
-    info.len() <= isize::MAX.unsigned_abs() / 12 || info_tables_hold(info, stepped)
+    info.len() <= TABLES_HELD || info_tables_hold(info, stepped)
 }
 
 /// [`info_holds`] past 170 MiB of `info`: its first-level index, and the functions its pages
@@ -2107,7 +2121,7 @@ fn info_tables_hold(info: &[u8], stepped: bool) -> bool {
                 functions += u16_at(info, at + 6).unwrap_or(0) as u64;
             }
         }
-        index.1 - index.0 <= most / 4 && functions < (most / 48) as u64
+        index.1 - index.0 <= most / 4 && functions < (most / FUNCTION_BYTES) as u64
     })
 }
 
@@ -2167,7 +2181,13 @@ impl Choice {
     /// longer gives can fail then, and that aborts, as it does anywhere (the caller's data must
     /// not be left part rewritten).
     pub(crate) fn apply_held(self, data: &mut [u8], side: usize, forward: bool) {
-        if self.applied(data, side, forward).is_err() {
+        // The unit tests' failed growths stand for room past what a `Vec` holds, which `holds`
+        // rules out: none here.
+        #[cfg(all(test, feature = "std"))]
+        let applied = crate::grow::faults::none(|| self.applied(data, side, forward));
+        #[cfg(not(all(test, feature = "std")))]
+        let applied = self.applied(data, side, forward);
+        if applied.is_err() {
             alloc::alloc::handle_alloc_error(core::alloc::Layout::new::<u8>());
         }
     }
@@ -2187,7 +2207,7 @@ impl Choice {
     /// ask; C20 sweep N3).
     #[inline(never)]
     pub(crate) fn holds(self, data: &[u8], forward: bool) -> Result<(), Error> {
-        let holds = data.len() <= isize::MAX.unsigned_abs() / 12
+        let holds = data.len() <= TABLES_HELD
             || match table_filter(self.filter) {
                 MACHO_TABLES => macho_unwind_tables(data).is_none_or(|m| macho_frames_hold(&m) && info_holds(&data[m.info.0..m.info.1], !forward)),
                 ELF_TABLES => unwind_tables(data).is_none_or(|u| frames_hold(u.frames)),
@@ -3432,5 +3452,54 @@ mod tests {
             assert_eq!(filter.apply_limited(&mut d, 1, forward, crate::Lim::none(usize::MAX)), Err(Error::TooLarge));
         }
         assert!(!has_unwind(&d));
+    }
+
+    /// The Mach-O tables' 32-bit bound follows the target's layout of their entries: 48 bytes a
+    /// function where `u64` is 4-byte aligned (i686), 64 where it is 8-byte aligned (wasm32,
+    /// arm32 and 64-bit targets): 48 on every 32-bit target let wasm32 and arm32 abort (council
+    /// round 16, Neon M1). The build checks the other tables against it (a `const` assertion).
+    #[test]
+    fn macho_bounds_follow_the_layout() {
+        assert_eq!(FUNCTION_BYTES, if align_of::<u64>() == 4 { 48 } else { 64 });
+        assert_eq!(TABLES_HELD, isize::MAX.unsigned_abs() / (FUNCTION_BYTES / 4));
+        assert_eq!(Choice { filter: MACHO_TABLES, go: [0; 2] }.holds(&[], true), Ok(()));
+    }
+
+    /// A growth refused while `decode_stream_mut` filters the caller's base in place leaves the
+    /// base as it was: it is filtered where its tables hold, or the process aborts as where memory
+    /// is not given, never refused part filtered (it was, through `apply_limited`; council round
+    /// 16, Opus L1). Each growth of the decode failed in turn.
+    #[cfg(feature = "std")]
+    #[test]
+    fn refused_growths_leave_an_in_place_base_as_it_was() {
+        use crate::grow::faults;
+        let mut rng = Rng(12);
+        let (mut base, choice) = macho(&mut rng, false, 70);
+        let (mut new, _) = macho(&mut rng, false, 80);
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let noise: Vec<u8> = (0..(6usize << 20)).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x.to_le_bytes()[0] }).collect();
+        base.extend_from_slice(&noise);
+        new.extend_from_slice(&noise[..3 << 20]);
+        new.extend_from_slice(&noise[(3 << 20) + 5000..]);
+        let mut delta = vec![FILTER_BYTE];
+        write(choice, &mut delta);
+        let inner = crate::encode_one(&choice.filtered(&base, 0).unwrap(), &choice.filtered(&new, 1).unwrap(), crate::Options::level(1).threads(2));
+        assert_eq!((crate::read_varint(&inner).unwrap().0 >> 2) & 3, crate::LAYOUT_SEGMENTED);
+        delta.extend(inner);
+        let one = crate::DecodeOptions::default().threads(1);
+        faults::fail(usize::MAX);
+        let mut back = Vec::new();
+        crate::decode_stream_mut(&mut base.clone(), &delta[..], &mut back, one).unwrap();
+        assert_eq!(back, new);
+        let (seen, _) = faults::seen();
+        assert!(seen > 0);
+        for k in 0..seen {
+            let (mut back, mut changing) = (Vec::new(), base.clone());
+            faults::fail(k);
+            let r = crate::decode_stream_mut(&mut changing, &delta[..], &mut back, one);
+            faults::fail(usize::MAX);
+            assert!(changing == base, "growth {k} of {seen}: the base left changed ({r:?})");
+            assert!(r.is_err() || back == new, "growth {k} of {seen}");
+        }
     }
 }

@@ -729,7 +729,9 @@ fn header(base_len: usize, new_len: usize) -> Vec<u8> {
 /// modelled decoding time where known.
 #[allow(clippy::disallowed_methods)] // encoder: a header and the inner delta held
 pub(crate) fn with_words(base: &[u8], new: &[u8], options: Options) -> Option<(Vec<u8>, Option<u64>)> {
-    if !options.words || options.text || too_long(new.len()) || !crate::encode::looks_textual(new) {
+    // The rewrite of `new` holds at most 2 bytes a byte, grown by doubling: within what a `Vec`
+    // holds below a quarter of it (32-bit targets: 1 GiB of text panicked; council round 16, Neon M5).
+    if !options.words || options.text || too_long(new.len()) || new.len() > isize::MAX.unsigned_abs() / 4 || !crate::encode::looks_textual(new) {
         return None;
     }
     let changed = changed(base, new);
@@ -1119,5 +1121,44 @@ mod tests {
         let base = sentence.repeat((768 << 20) / sentence.len());
         let made = Dict::within(&base, usize::MAX);
         assert!(matches!(made, Ok(Some(_))), "{:?}", made.map(|d| d.is_some()));
+    }
+
+    /// 32-bit targets: new text past a quarter of what a `Vec` holds is not rewritten (its rewrite,
+    /// at most two bytes a byte grown by doubling, of 1 GiB of text panicked with "capacity
+    /// overflow"; council round 16, Neon M5). 1 GiB written: run alone (`--ignored`).
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    #[ignore = "1 GiB written: run alone"]
+    fn text_past_what_its_rewrite_holds_has_no_layer() {
+        let (base, new) = shuffled_words(1010 << 20);
+        assert_eq!(with_words(&base, &new, Options::level(5).threads(1)).map(|d| d.0.len()), None);
+    }
+
+    /// A base of 300 lines of words of a vocabulary, and `len` bytes of new text of the same
+    /// words in other orders with a code byte (an "é") a line: text the layer is tried on.
+    #[cfg(target_pointer_width = "32")]
+    fn shuffled_words(len: usize) -> (Vec<u8>, Vec<u8>) {
+        let vocabulary: Vec<Vec<u8>> = (0..500usize).map(|k| (0..4 + k % 5).map(|j| b"etaoinshrdlucmfwyp"[(k * 7 + j * 11) % 18]).collect()).collect();
+        let text = |seed: u64, lines: usize, accent: bool| {
+            let mut x = seed;
+            let mut out = Vec::new();
+            for _ in 0..lines {
+                for _ in 0..8 {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    out.extend_from_slice(&vocabulary[(x % 500) as usize]);
+                    out.push(b' ');
+                }
+                if accent {
+                    out.extend_from_slice("\u{e9}".as_bytes());
+                }
+                out.push(b'\n');
+            }
+            out
+        };
+        let base = text(1, 300, false);
+        let lines = text(2, 20_000, true);
+        (base, lines.iter().copied().cycle().take(len).collect())
     }
 }

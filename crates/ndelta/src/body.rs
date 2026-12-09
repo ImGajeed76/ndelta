@@ -407,7 +407,7 @@ const PLAN_JOBS: usize = 8;
 
 /// Binary data coded in segments of `1 << segment_log` bytes; where the level would code it as
 /// one stream (`one_stream`), also so, kept where smaller by `1/JOIN_MARGIN`.
-#[allow(clippy::disallowed_methods)] // encoder: the bodies coded, held, copied after a header
+#[allow(clippy::disallowed_methods)] // encoder: the bodies coded, held, copied after a header (32-bit targets: into room made for them at once)
 fn binary_segments(
     base: &[u8],
     new: &[u8],
@@ -434,6 +434,12 @@ fn binary_segments(
         coded.clear();
         coded_header(&mut coded, base, new, LAYOUT_SEGMENTED);
         write_varint(&mut coded, u64::from(segment_log + shift));
+    }
+    // 32-bit targets: room for the bodies and their headers (30 bytes at most each) at once, or
+    // none to be had, as memory (doubled past 1 GiB it asked for more than a `Vec` holds and
+    // panicked; council round 16, Neon M2).
+    if !stream_held(new.len()) {
+        exact_room(&mut coded, parts.iter().map(|p| p.0.len() + 30).sum());
     }
     for (body, layout, cursor, units) in &parts {
         write_varint(&mut coded, *cursor as u64);
@@ -539,6 +545,29 @@ mod tests {
         let new = unmatched_text(300 << 20);
         let delta = crate::encode_with(&[0u8; 0][..], &new, crate::Options::level(3).threads(2));
         assert!(delta.len() < new.len());
+        assert_eq!(crate::decode(&[0u8; 0][..], &delta), Ok(new));
+    }
+
+    /// 32-bit targets: past what one stream holds, the segments' bodies are copied into room made
+    /// for them at once, exactly their bytes (doubled past 1 GiB, room for incompressible data asked
+    /// for more than a `Vec` holds and panicked; council round 16, Neon M2).
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn segments_past_what_a_stream_holds_are_joined_in_exact_room() {
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let new: alloc::vec::Vec<u8> = (0..(48usize << 20))
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x.to_le_bytes()[0]
+            })
+            .collect();
+        assert!(!crate::stream_held(new.len()));
+        let segment = 1usize << crate::HELD_SEGMENT_LOG;
+        let parts: alloc::vec::Vec<(usize, crate::encode::Ops)> = new.chunks(segment).map(|w| (0, alloc::vec![(None, w.len())])).collect();
+        let delta = crate::raw::encode(&[], &new, &parts, (0, 0));
+        assert_eq!(delta.capacity(), delta.len());
         assert_eq!(crate::decode(&[0u8; 0][..], &delta), Ok(new));
     }
 }

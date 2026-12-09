@@ -1224,6 +1224,17 @@ pub(crate) fn held<T>(count: usize) -> Result<Vec<T>, Error> {
     room(count)
 }
 
+/// Room for `more` bytes more in `v`, reserved exactly: an encoder's output whose parts it holds
+/// (32-bit targets: doubled past 1 GiB, it asked for more than a `Vec` holds and panicked). Where
+/// it cannot be had it is as memory the system does not give (an abort): such output takes more
+/// than the address space has with the parts.
+#[cfg_attr(target_pointer_width = "64", allow(dead_code))] // 32-bit targets' only
+pub(crate) fn exact_room(v: &mut Vec<u8>, more: usize) {
+    if v.try_reserve_exact(more).is_err() {
+        alloc::alloc::handle_alloc_error(core::alloc::Layout::new::<u8>());
+    }
+}
+
 /// `n` times `k` in 64 bits: a length times a share or a margin, as the encoder's decisions
 /// weigh them. In a 32-bit `usize` such products passed 32 bits from 43 MB on (a delta or a
 /// window's code times 100) and wrapped, which took the wrong branch (council round 13 sweep).

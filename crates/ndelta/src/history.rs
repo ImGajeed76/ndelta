@@ -384,7 +384,7 @@ impl Table {
 
     /// The distinct fingerprints of `list` (in the order they first occur), their table, and
     /// for each of `list` its place among them.
-    #[allow(clippy::disallowed_methods)] // a cut of a version at most, those of `picks` within `MOST_CUTS` (32-bit targets)
+    #[allow(clippy::disallowed_methods)] // a cut of a version at most, those of `picks` and `Chain::push` within `MOST_CUTS`
     fn distinct(list: &[u64]) -> (Vec<u64>, Self, Vec<u32>) {
         let size = (list.len() * 2).next_power_of_two().max(64);
         let mut table = Self { slots: crate::encode::filled(size, 0), shift: 64 - size.trailing_zeros() };
@@ -851,17 +851,23 @@ pub(crate) fn encode(history: &[Version], new: &[u8], options: Options) -> Resul
     Ok(encode_window(&window, new, options, |before| picks(&window, before, new, options.history_refs)))
 }
 
-/// The most cuts [`picks`] takes a version with on 32-bit targets: its tables hold at most 64
-/// bytes a cut in all (each a cut's place and fingerprint in lists that double, and tables of
-/// them), within what a `Vec` holds and the address space has (a crafted version with a cut a
-/// byte asked for its lists' doubling past 2 GiB, and 4 GiB in all; C22). 64-bit targets hold
-/// any.
-const MOST_CUTS: usize = isize::MAX.unsigned_abs() / 64;
+/// The most cuts [`picks`] and [`Chain::push`] take a version with: on 32-bit targets their
+/// tables hold at most 64 bytes a cut in all (each a cut's place and fingerprint in lists that
+/// double, and tables of them), within what a `Vec` holds and the address space has (a crafted
+/// version with a cut a byte asked for its lists' doubling past 2 GiB, and 4 GiB in all; C22);
+/// on 64-bit targets the tables number their fingerprints in 32 bits (a version of more than
+/// 4 GiB with a cut a byte panicked; council round 16, Neon M4).
+const MOST_CUTS: usize = if isize::MAX.unsigned_abs() / 64 < u32::MAX as usize { isize::MAX.unsigned_abs() / 64 } else { u32::MAX as usize };
 
-/// Whether `data` has at most `most` cuts: counted on 32-bit targets (and in the tests) only.
+/// Whether `data` has at most `most` cuts: counted only where it is longer (a cut a byte at
+/// most), and on 32-bit targets (and in the tests) only: on 64-bit ones a version past 4 GiB has
+/// none counted (`false`).
 fn cuts_within(data: &[u8], most: usize) -> bool {
-    if cfg!(all(target_pointer_width = "64", not(test))) {
+    if data.len() <= most {
         return true;
+    }
+    if cfg!(all(target_pointer_width = "64", not(test))) {
+        return false;
     }
     let mut cuts = 0usize;
     for_each_print(data, |_, _, _| cuts += 1);
@@ -1086,6 +1092,11 @@ impl Chain {
             let Some((added, removed)) = changed_cuts_held(before, new).ok() else {
                 return Picks { others: Vec::new(), missing: 0, supplied: 0 };
             };
+            // More than `MOST_CUTS` (as `picks`; council round 16, Neon M4: unchecked here).
+            if added.len() > MOST_CUTS {
+                changed = Some((added, removed));
+                return Picks { others: Vec::new(), missing: 0, supplied: 0 };
+            }
             let fresh: Vec<u64> = added.iter().filter(|&&(_, f)| !held.counted(f)).map(|&(_, f)| f).collect();
             let (missing, _, _) = Table::distinct(&fresh);
             changed = Some((added, removed));
@@ -2383,5 +2394,15 @@ mod tests {
                 assert!(earlier <= cap, "history_refs(Some({cap})) named {earlier} earlier versions: {backs:?}");
             }
         }
+    }
+
+    /// The most cuts number their fingerprints in 32 bits on every target (a version of more than
+    /// 4 GiB with a cut a byte panicked on 64-bit targets; council round 16, Neon M4), and a version
+    /// no longer than them is not counted (a cut a byte at most).
+    #[test]
+    fn most_cuts_number_in_32_bits() {
+        assert!(u32::try_from(MOST_CUTS).is_ok());
+        let data = cut_every_byte(4096);
+        assert!(cuts_within(&data, 4096) && !cuts_within(&data, 1000));
     }
 }
