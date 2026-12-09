@@ -10,7 +10,6 @@
 //! or against the version before alone where that is smaller. Merge commits of rails and
 //! rust-analyzer (240 changed files, level 3, both parents joined against parent 1 alone):
 //! median per file 0.38x, total 0.21x; 5-version text histories: total 0.98x, median 1.00x.
-#![allow(clippy::disallowed_methods)] // C21 roll-out: this module's growth is not yet through crate::grow
 
 use crate::grow::{Full, Grow};
 use crate::prelude::*;
@@ -132,6 +131,7 @@ pub(crate) fn refs(delta: &[u8]) -> Result<(Vec<usize>, &[u8]), Error> {
     let mut last = 0usize;
     for _ in 0..count {
         last = last.checked_add(next()?).and_then(|v| v.checked_add(1)).ok_or(Error::Corrupt)?;
+        #[allow(clippy::disallowed_methods)] // within its room: `count`, at most the bytes left (`held` above)
         back.push(last);
     }
     // One version just before (an ordinary delta) or 2-33 back (a reference byte) has a form of
@@ -149,6 +149,7 @@ pub(crate) fn refs(delta: &[u8]) -> Result<(Vec<usize>, &[u8]), Error> {
 /// The versions at `wanted` (indices into `history`), rebuilt where given as deltas; those
 /// not wanted are `None`. Only the deltas the wanted ones need are decoded, each once, and
 /// rebuilt versions are dropped once nothing later needs them.
+#[allow(clippy::disallowed_methods)] // one a version of the caller's history
 fn rebuild<'a>(
     history: &[Version<'a>],
     wanted: &[usize],
@@ -241,6 +242,7 @@ fn decode_unchecked(parts: &[&[u8]], delta: &[u8], lim: crate::Lim<'_>, out: &mu
     {
         lim.output(one.len())?;
         out.buf.clear();
+        #[allow(clippy::disallowed_methods)] // a version held, copied
         out.buf.extend_from_slice(one);
         return Ok(());
     }
@@ -265,6 +267,7 @@ fn decode_unchecked(parts: &[&[u8]], delta: &[u8], lim: crate::Lim<'_>, out: &mu
     let mut joined = if hold.limited() { Vec::new() } else { spare.version(len) };
     joined.try_reserve_exact(len).map_err(|_| Error::TooLarge)?;
     for part in parts {
+        #[allow(clippy::disallowed_methods)] // within the room just made: the versions referenced
         joined.extend_from_slice(part);
     }
     let done = crate::decode_one_into(&joined, inner, hold.lim(lim.out), out, spare);
@@ -381,6 +384,7 @@ impl Table {
 
     /// The distinct fingerprints of `list` (in the order they first occur), their table, and
     /// for each of `list` its place among them.
+    #[allow(clippy::disallowed_methods)] // a cut of a version at most, those of `picks` within `MOST_CUTS` (32-bit targets)
     fn distinct(list: &[u64]) -> (Vec<u64>, Self, Vec<u32>) {
         let size = (list.len() * 2).next_power_of_two().max(64);
         let mut table = Self { slots: crate::encode::filled(size, 0), shift: 64 - size.trailing_zeros() };
@@ -500,6 +504,7 @@ enum Keep {
 
 /// The fingerprints of `new` and `new` known with all of them wanted (their places in the
 /// distinct ones).
+#[allow(clippy::disallowed_methods)] // a cut of a version at most, those of `picks` within `MOST_CUTS` (32-bit targets)
 fn known_new(new: &[u8]) -> (Prints, Known<'_>) {
     use crate::encode::{give_vec, vec_for};
     let (lanes, len) = lanes(new.len());
@@ -568,6 +573,7 @@ impl Known<'_> {
     /// Which of `wanted` (`table` of them, the places this version's wanted cuts name) `data`
     /// holds, and `data` known as `keep` says; with [`Keep::All`] also its other cuts. This
     /// version is the last of `chain` ([`anchor`]).
+    #[allow(clippy::disallowed_methods)] // a cut of a version at most, those of `picks` within `MOST_CUTS` (32-bit targets)
     fn beside<'d>(chain: &[Self], data: &'d [u8], wanted: &[u64], table: &Table, keep: Keep) -> (Vec<bool>, Known<'d>, Vec<(usize, u64)>) {
         let this = chain.last().expect("a version to compare with");
         let base = this.data;
@@ -809,6 +815,7 @@ fn look_from(n: usize, len: impl Fn(usize) -> usize, options: Options) -> usize 
 
 /// The length of each version of `history`: from the deltas' headers where given as deltas
 /// (`None` where one does not tell).
+#[allow(clippy::disallowed_methods)] // one a version of the history
 fn lengths(history: &[Version]) -> Option<Vec<usize>> {
     let mut out: Vec<usize> = Vec::with_capacity(history.len());
     for (k, version) in history.iter().enumerate() {
@@ -844,9 +851,35 @@ pub(crate) fn encode(history: &[Version], new: &[u8], options: Options) -> Resul
     Ok(encode_window(&window, new, options, |before| picks(&window, before, new, options.history_refs)))
 }
 
+/// The most cuts [`picks`] takes a version with on 32-bit targets: its tables hold at most 64
+/// bytes a cut in all (each a cut's place and fingerprint in lists that double, and tables of
+/// them), within what a `Vec` holds and the address space has (a crafted version with a cut a
+/// byte asked for its lists' doubling past 2 GiB, and 4 GiB in all; C22). 64-bit targets hold
+/// any.
+const MOST_CUTS: usize = isize::MAX.unsigned_abs() / 64;
+
+/// Whether `data` has at most `most` cuts: counted on 32-bit targets (and in the tests) only.
+fn cuts_within(data: &[u8], most: usize) -> bool {
+    if cfg!(all(target_pointer_width = "64", not(test))) {
+        return true;
+    }
+    let mut cuts = 0usize;
+    for_each_print(data, |_, _, _| cuts += 1);
+    cuts <= most
+}
+
 /// The earlier versions of `window` (indices; the last is `before`) holding fingerprints of
 /// `new` that `before` lacks, as [`pick`] chooses them.
 fn picks(window: &[&[u8]], before: &[u8], new: &[u8], history_refs: usize) -> Picks {
+    picks_within(window, before, new, history_refs, MOST_CUTS)
+}
+
+/// [`picks`], none where a version has more than `most` cuts.
+#[allow(clippy::disallowed_methods)] // one a version of the window
+fn picks_within(window: &[&[u8]], before: &[u8], new: &[u8], history_refs: usize, most: usize) -> Picks {
+    if !cuts_within(new, most) || !window.iter().all(|v| cuts_within(v, most)) {
+        return Picks { others: Vec::new(), missing: 0, supplied: 0 };
+    }
     let (prints, known) = known_new(new);
     let (hit, last, _) = Known::beside(core::slice::from_ref(&known), before, &prints.distinct, &prints.table, Keep::Anchors);
     let missing: Vec<u64> = prints.distinct.iter().zip(hit).filter_map(|(&f, hit)| (!hit).then_some(f)).collect();
@@ -884,6 +917,7 @@ pub fn research_backs(window: &[&[u8]], new: &[u8]) -> (Vec<usize>, usize, usize
 /// the `missing` fingerprints each holds), greedily the one that supplies most of what is
 /// still missing, while one supplies at least [`MIN_GAIN`], at most `history_refs`. Candidates
 /// are only looked at if that many are missing.
+#[allow(clippy::disallowed_methods)] // one a version of the window, and a flag a fingerprint missing: a cut of a version at most, those of `picks` within `MOST_CUTS` (32-bit targets)
 fn pick(missing: &[u64], candidates: impl Iterator<Item = (usize, Vec<u32>)>, history_refs: usize) -> Picks {
     let mut others = Vec::new();
     if missing.len() < MIN_GAIN {
@@ -1031,11 +1065,17 @@ impl Chain {
     #[must_use]
     pub fn push(&mut self, new: &[u8]) -> Vec<u8> {
         let window: Vec<&[u8]> = self.versions.iter().map(|v| &v[..]).collect();
-        let prints = self.prints.get_or_insert_with(|| Window::of(&window));
+        if self.prints.is_none() {
+            self.prints = Window::of_held(&window).ok();
+        }
         let mut changed = None;
-        let held = &*prints;
+        let held = self.prints.as_ref();
         let delta = encode_window(&window, new, self.options, |before| {
             let n = window.len();
+            // Counts that cannot be held (32-bit targets): none picked; made again next time.
+            let Some(held) = held else {
+                return Picks { others: Vec::new(), missing: 0, supplied: 0 };
+            };
             // More versions than the window tells apart: the full search, as `encode` makes it.
             if n > WINDOW_VERSIONS {
                 return picks(&window, before, new, self.options.history_refs);
@@ -1063,10 +1103,13 @@ impl Chain {
             },
             Ok,
         );
-        match cuts {
-            Ok((added, removed)) => prints.step(&removed, &added),
-            // Cuts that cannot be held (32-bit targets): the counts are made again next time.
-            Err(_) => self.prints = None,
+        // Cuts or counts that cannot be held (32-bit targets): the counts are made again next time.
+        let stepped = match (cuts, self.prints.as_mut()) {
+            (Ok((added, removed)), Some(prints)) => prints.step_held(&removed, &added).is_ok(),
+            _ => false,
+        };
+        if !stepped {
+            self.prints = None;
         }
         self.remember(new.to_vec());
         crate::check::wrap(delta, new, self.options)
@@ -1141,6 +1184,7 @@ impl Chain {
     }
 
     /// Keeps `version` as the latest, and of the others those the encoder looks at.
+    #[allow(clippy::disallowed_methods)] // one a version kept, as `look_from` trims them
     fn remember(&mut self, version: Vec<u8>) {
         self.versions.push_back(version);
         let start = look_from(self.versions.len(), |k| self.versions[k].len(), self.options);
@@ -1179,18 +1223,35 @@ struct Entry {
 }
 
 impl Window {
-    /// The versions `window` (oldest first) counted, as if pushed one by one.
-    fn of(window: &[&[u8]]) -> Self {
-        let mut prints = Self { now: 0, slots: vec![Entry::default(); 64], shift: 64 - 6, used: 0 };
+    /// The versions `window` (oldest first) counted, as if pushed one by one; [`Full`] where the
+    /// table cannot be held (32-bit targets: 2^24 distinct fingerprints, 268 MB of text, asked for
+    /// 2 GiB and panicked; C22).
+    fn of_held(window: &[&[u8]]) -> Result<Self, Full> {
+        let mut prints = Self { now: 0, slots: Vec::new(), shift: 64 - 6, used: 0 };
+        prints.slots.room_for(64)?;
+        #[allow(clippy::disallowed_methods)] // within the room just made
+        prints.slots.resize(64, Entry::default());
         let mut last = Vec::new();
         for v in window {
             // Versions whose cuts cannot be held (32-bit targets) and those after are not
             // counted: picks only weigh what is.
             let Some(cuts) = all_cuts_held(v).ok() else { break };
-            prints.step(&last, &cuts);
+            prints.step_held(&last, &cuts)?;
             last = cuts;
         }
-        prints
+        Ok(prints)
+    }
+
+    /// [`Window::of_held`] where it is held (the tests).
+    #[cfg(test)]
+    fn of(window: &[&[u8]]) -> Self {
+        Self::of_held(window).expect("held")
+    }
+
+    /// [`Window::step_held`] where it is held (the tests).
+    #[cfg(test)]
+    fn step(&mut self, removed: &[Cut], added: &[Cut]) {
+        self.step_held(removed, added).expect("held");
     }
 
     /// The slot of `f`, or the free one it would take.
@@ -1215,8 +1276,9 @@ impl Window {
         e.since != 0 && ((e.count > 0 && stamp >= e.since) || (stamp < e.died && e.died - stamp <= Past::BITS && e.past >> (e.died - stamp - 1) & 1 == 1))
     }
 
-    /// The next version: of the latest's cuts, `removed` gone and `added` come.
-    fn step(&mut self, removed: &[Cut], added: &[Cut]) {
+    /// The next version: of the latest's cuts, `removed` gone and `added` come; [`Full`] where the
+    /// table cannot be held (it is then not whole: dropped).
+    fn step_held(&mut self, removed: &[Cut], added: &[Cut]) -> Result<(), Full> {
         let now = self.now + 1;
         self.now = now;
         for &(_, f) in removed {
@@ -1234,7 +1296,7 @@ impl Window {
             let mut at = self.slot(f);
             if self.slots[at].since == 0 {
                 if (self.used + 1) * 2 > self.slots.len() {
-                    self.rebuild();
+                    self.rebuild()?;
                     at = self.slot(f);
                 }
                 self.slots[at] = Entry { print: f, ..Entry::default() };
@@ -1246,21 +1308,26 @@ impl Window {
             }
             e.count += 1;
         }
+        Ok(())
     }
 
     /// The table again without the fingerprints no kept version holds, with room for as many
     /// again as it keeps.
-    fn rebuild(&mut self) {
+    fn rebuild(&mut self) -> Result<(), Full> {
         let now = self.now;
-        let kept: Vec<Entry> = self.slots.iter().filter(|e| e.since != 0 && (e.count > 0 || now - e.died < Past::BITS && e.past != 0)).copied().collect();
+        let kept: Vec<Entry> = crate::grow::collected(self.slots.iter().filter(|e| e.since != 0 && (e.count > 0 || now - e.died < Past::BITS && e.past != 0)).copied())?;
         let size = (kept.len() * 4).next_power_of_two().max(64);
-        self.slots = vec![Entry::default(); size];
+        let mut slots = crate::grow::with_room(size)?;
+        #[allow(clippy::disallowed_methods)] // within the room just made
+        slots.resize(size, Entry::default());
+        self.slots = slots;
         self.shift = 64 - size.trailing_zeros();
         self.used = kept.len();
         for e in kept {
             let at = self.slot(e.print);
             self.slots[at] = e;
         }
+        Ok(())
     }
 }
 
@@ -1299,23 +1366,30 @@ impl Places {
         self.slots[self.slot(f)].1.checked_sub(1)
     }
 
-    /// Keeps `place` for `f` unless it has one.
-    fn insert(&mut self, f: u64, place: usize) {
+    /// Keeps `place` for `f` unless it has one; [`Full`] where it cannot be held (32-bit
+    /// targets: a crafted stretch of 2^25 distinct fingerprints doubled the slots past 2 GiB).
+    fn insert(&mut self, f: u64, place: usize) -> Result<(), Full> {
         if (self.taken.len() + 1) * 2 > self.slots.len() {
             let size = (self.slots.len() * 2).max(64);
-            let old = core::mem::replace(&mut self.slots, vec![(0, 0); size]);
+            let mut slots = crate::grow::with_room(size)?;
+            #[allow(clippy::disallowed_methods)] // within the room just made
+            slots.resize(size, (0, 0));
+            let old = core::mem::replace(&mut self.slots, slots);
             let taken = core::mem::take(&mut self.taken);
+            self.taken.room_for(taken.len())?;
             for was in taken {
                 let at = self.slot(old[was].0);
                 self.slots[at] = old[was];
+                #[allow(clippy::disallowed_methods)] // within the room just made
                 self.taken.push(at);
             }
         }
         let at = self.slot(f);
         if self.slots[at].1 == 0 {
             self.slots[at] = (f, place + 1);
-            self.taken.push(at);
+            self.taken.grown(at)?;
         }
+        Ok(())
     }
 }
 
@@ -1418,10 +1492,10 @@ fn changed_cuts_held(before: &[u8], new: &[u8]) -> Result<(Vec<Cut>, Vec<Cut>), 
             cuts_in(new, ni, ne, &mut new_cuts)?;
             cuts_in(before, nj, oe, &mut old_cuts)?;
             for &(x, f) in &old_cuts[o0..] {
-                old_at.insert(f, x);
+                old_at.insert(f, x)?;
             }
             for &(q, f) in &new_cuts[n0..] {
-                new_at.insert(f, q);
+                new_at.insert(f, q)?;
             }
             let from_new = new_cuts[n0..].iter().find_map(|&(q, f)| {
                 q.checked_add_signed(ahead).into_iter().chain(old_at.get(f)).find_map(|x| matched(q, x).map(|run| (q, x, run)))
@@ -1460,6 +1534,7 @@ const SMALL_TRY: usize = 4096;
 /// The smallest delta of small `new` against the version before, each other distinct version of
 /// `wanted` alone, the version before with those the fingerprints picked (`others`), or all of
 /// them joined.
+#[allow(clippy::disallowed_methods)] // one a version of the window
 fn small(versions: &[Option<Cow<'_, [u8]>>], wanted: &[usize], others: &[usize], new: &[u8], options: Options) -> Vec<u8> {
     let n = versions.len();
     let data = |k: usize| versions[k].as_deref().expect("rebuilt");
@@ -1500,6 +1575,7 @@ fn small(versions: &[Option<Cow<'_, [u8]>>], wanted: &[usize], others: &[usize],
 }
 
 /// The versions `backs` back (increasing) joined, nearest first.
+#[allow(clippy::disallowed_methods)] // exactly the picked versions, held, copied
 fn join(versions: &[Option<Cow<'_, [u8]>>], backs: &[usize], n: usize) -> Vec<u8> {
     let parts: Vec<&[u8]> = backs.iter().map(|&b| versions[n - b].as_deref().expect("rebuilt")).collect();
     let mut joined = crate::encode::vec_for(parts.iter().map(|p| p.len()).sum());
@@ -1519,6 +1595,7 @@ fn encode_joined(versions: &[Option<Cow<'_, [u8]>>], backs: &[usize], new: &[u8]
 
 /// The layer's header naming the versions `backs` back (increasing), then `inner`: one byte for
 /// a single version 2-33 back, else the general header.
+#[allow(clippy::disallowed_methods)] // a header of the versions named and the inner delta held
 fn layered(backs: &[usize], inner: &[u8]) -> Vec<u8> {
     if let [back @ 2..=33] = *backs {
         return [&[ref_byte(back)][..], inner].concat();
@@ -1845,6 +1922,142 @@ mod tests {
         let mut chain = Chain::new(Options::level(2).threads(1));
         let delta = chain.push(&data);
         assert_eq!(crate::decode(&[] as &[u8], &delta).map(|d| d.len()), Ok(data.len()));
+    }
+
+    /// `len` bytes with a cut at every byte, their fingerprints distinct: each byte the first from
+    /// a pseudo-random one after which the gear hash is a cut.
+    fn cut_every_byte(len: usize) -> Vec<u8> {
+        let (mut hash, mut x) = (0u64, 0x2545_f491_4f6c_dd1du64);
+        let mut data = Vec::with_capacity(len);
+        while data.len() < len {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let mut b = x.to_le_bytes()[0];
+            while !is_cut(step(hash, b)) {
+                b = b.wrapping_add(1);
+            }
+            hash = step(hash, b);
+            data.push(b);
+        }
+        data
+    }
+
+    /// Crafted data cuts at every byte, with distinct fingerprints.
+    #[test]
+    fn crafted_data_cuts_at_every_byte() {
+        let data = cut_every_byte(4096);
+        let cuts = all_cuts(&data);
+        assert!(cuts.len() >= 4096 - 64, "{} cuts", cuts.len());
+        let mut prints: Vec<u64> = cuts.iter().map(|&(_, f)| f).collect();
+        prints.sort_unstable();
+        prints.dedup();
+        assert!(prints.len() * 100 >= cuts.len() * 99, "{} distinct of {}", prints.len(), cuts.len());
+    }
+
+    /// A version with more cuts than `picks` takes picks none, and the delta reads back; with room
+    /// for them, the same picks as before (C22).
+    #[test]
+    fn versions_past_the_most_cuts_pick_none() {
+        let (a, b) = (text(1, 1_500), text(2, 1_500));
+        let new = [&a[..10_000], &b[..10_000], &a[10_000..20_000]].concat();
+        let window: [&[u8]; 3] = [&a, &b, &[b'x'; 100]];
+        let picked = |most| picks_within(&window, window[2], &new, DEFAULT_HISTORY_REFS, most).others;
+        assert_eq!(picked(MOST_CUTS), picks(&window, window[2], &new, DEFAULT_HISTORY_REFS).others);
+        assert_ne!(picked(MOST_CUTS), []);
+        assert_eq!(picked(100), []);
+        let mut chain = Chain::new(Options::level(2).threads(1));
+        let mut reader = Chain::new(Options::level(2).threads(1));
+        for v in [&a[..], &b[..], &[b'x'; 100][..], &new[..]] {
+            let delta = chain.push(v);
+            assert_eq!(reader.read(&delta, crate::DecodeOptions::default()).as_deref(), Ok(v));
+        }
+    }
+
+    /// Every growth of a `Chain`'s counts (`Window`) and of the cuts' places (`Places`) failed in
+    /// turn, as on 32-bit targets out of room: `Full` (or fewer versions counted), never other
+    /// counts or cuts; in a chain's pushes the counts are dropped, made again later, and every
+    /// delta reads back (C22).
+    #[cfg(feature = "std")]
+    #[test]
+    fn failed_count_growths_give_chain_deltas_that_read_back() {
+        use crate::grow::faults;
+        let crafted = cut_every_byte(3_000);
+        let versions = [text(1, 2_000), crafted.clone(), [&crafted[..], &text(2, 1_000)[..]].concat(), text(1, 2_000)];
+        let options = Options::level(1).threads(1);
+        let push_all = || {
+            let mut chain = Chain::new(options);
+            versions.iter().map(|v| chain.push(v)).collect::<Vec<_>>()
+        };
+        // The counts and the places alone: each growth failed in turn is `Full`, never other
+        // counts or cuts.
+        let window: [&[u8]; 2] = [&versions[1], &versions[2]];
+        faults::fail(usize::MAX);
+        let counts = Window::of_held(&window).map(|w| w.used);
+        let (growths, _) = faults::seen();
+        for k in 0..growths {
+            faults::fail(k);
+            // A version whose cuts cannot be held is not counted, nor those after it.
+            let got = Window::of_held(&window).map(|w| w.used);
+            assert!(got == Err(Full) || got.is_ok_and(|used| counts.is_ok_and(|all| used < all)), "growth {k}: {got:?}");
+        }
+        faults::fail(usize::MAX);
+        let cuts = changed_cuts_held(&versions[1], &versions[2]);
+        let (growths, _) = faults::seen();
+        for k in 0..growths {
+            faults::fail(k);
+            assert_eq!(changed_cuts_held(&versions[1], &versions[2]), Err(Full), "growth {k}");
+        }
+        faults::fail(usize::MAX);
+        assert_eq!((Window::of_held(&window).map(|w| w.used), changed_cuts_held(&versions[1], &versions[2])), (counts, cuts));
+        // A chain's pushes, growths spread over them.
+        let clean = push_all();
+        let (growths, _) = faults::seen();
+        for k in (0..growths).step_by(growths.div_ceil(60)) {
+            faults::fail(k);
+            let deltas = push_all();
+            faults::fail(usize::MAX);
+            let mut reader = Chain::new(options);
+            for (delta, v) in deltas.iter().zip(&versions) {
+                assert_eq!(reader.read(delta, crate::DecodeOptions::default()).as_deref(), Ok(&v[..]), "growth {k}");
+            }
+        }
+        assert_eq!(push_all(), clean);
+    }
+
+    /// One push of 17 MB of crafted data, a cut at every byte with distinct fingerprints, to a
+    /// `Chain`: its counts (32 bytes a slot, 4 slots a fingerprint) cannot be held on 32-bit
+    /// targets and it is coded without them (they asked for 2 GiB and panicked with "capacity
+    /// overflow"; C22). Run alone (`--ignored`).
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    #[ignore = "17 MB of crafted data, 2 GiB asked for before: run alone"]
+    fn counts_past_what_a_vec_holds_are_not_made() {
+        let data = cut_every_byte((1 << 24) + (1 << 20));
+        let mut chain = Chain::new(Options::level(1).threads(1));
+        let first = chain.push(&data);
+        let second = chain.push(&data[1 << 20..]);
+        let mut reader = Chain::new(Options::level(1).threads(1));
+        assert_eq!(reader.read(&first, crate::DecodeOptions::default()).map(|d| d.len()), Ok(data.len()));
+        assert_eq!(reader.read(&second, crate::DecodeOptions::default()).as_deref(), Ok(&data[1 << 20..]));
+    }
+
+    /// A history's new version of 140 MB of crafted data, a cut at every byte: its fingerprints'
+    /// tables (64 bytes a cut in all) cannot be held on 32-bit targets and it is coded without
+    /// picks (they asked for more than the address space before; C22). Run alone (`--ignored`).
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    #[ignore = "140 MB of crafted data, 4 GiB asked for before: run alone"]
+    fn picks_past_what_the_address_space_holds_are_not_made() {
+        let new = cut_every_byte(140 << 20);
+        let history = [Version::Data(&new[..4096]), Version::Data(&new[4096..8192])];
+        let delta = encode(&history, &new, Options::level(1).threads(1)).expect("encoded");
+        let mut out = Output::plain(Vec::new());
+        crate::DecodeOptions::default()
+            .run(|lim| decode_into(&history, &delta, lim, &mut out, &mut Spare::default()))
+            .expect("decoded");
+        assert_eq!(out.buf.len(), new.len());
+        assert_eq!(out.buf[..], new[..]);
     }
 
     #[test]
