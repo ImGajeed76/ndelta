@@ -202,6 +202,7 @@ pub(crate) fn maps(base: &[u8], new: &[u8]) -> Option<Maps> {
             .map(|k| {
                 let s = pool.utf8(data, k)?;
                 let next = u32::try_from(strings.len()).ok()?;
+                #[allow(clippy::disallowed_methods)] // encoder: one an entry of a class file's pool (at most 65,535)
                 Some(*strings.entry(s).or_insert(next))
             })
             .collect()
@@ -215,6 +216,7 @@ pub(crate) fn maps(base: &[u8], new: &[u8]) -> Option<Maps> {
     for (k, key) in kn.iter().enumerate() {
         if let Some(key) = key {
             #[allow(clippy::cast_possible_truncation)]
+            #[allow(clippy::disallowed_methods)] // encoder: one an entry of a class file's pool (at most 65,535)
             index.entry(key.as_slice()).or_insert(k as u32);
         }
     }

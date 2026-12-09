@@ -466,7 +466,7 @@ pub(super) fn rebuild_stream(
         (None, these, None)
     };
     if kind == Kind::ZlibFollowed {
-        return source.and_then(|source| zlib_following(plain, these, source, (max_out, threads))).ok_or(Error::Corrupt);
+        return source.ok_or(Error::Corrupt).and_then(|source| zlib_following(plain, these, source, (max_out, threads)));
     }
     let follow = match source {
         Some((ref p, tokens)) => Some(correct::Base::from_packed(p, tokens).ok_or(Error::Corrupt)?),
@@ -484,17 +484,20 @@ pub(super) fn rebuild_stream(
 
 /// The stream zlib's deflate writes for `plain` with the settings in `these`, following the
 /// base stream `source` (its plain text and packed tokens) but at the exceptions in `these`.
-fn zlib_following(plain: &[u8], these: &[u8], (base_plain, tokens): (alloc::borrow::Cow<'_, [u8]>, Vec<u32>), (max_out, threads): (usize, usize)) -> Option<Vec<u8>> {
-    let settings = ndelta_deflate::zlib::Settings::from_bytes(*these.first_chunk::<2>()?)?;
+fn zlib_following(plain: &[u8], these: &[u8], (base_plain, tokens): (alloc::borrow::Cow<'_, [u8]>, Vec<u32>), (max_out, threads): (usize, usize)) -> Result<Vec<u8>, Error> {
     let mut pos = 2;
-    let count = usize::try_from(read_varint_at(these, &mut pos).ok()?).ok()?;
     // Each exception takes a byte at least.
-    if count > these.len() {
-        return None;
-    }
+    let count = these.get(2..).and_then(|_| read_varint_at(these, &mut pos).ok()).and_then(|c| usize::try_from(c).ok()).filter(|&c| c <= these.len()).ok_or(Error::Corrupt)?;
     // Within what a `Vec` holds (32-bit targets: 512 MiB of corrections declared 2^29
-    // exceptions, 2 GiB, and panicked; council round 14 sweep).
-    let mut exceptions = crate::held(count).ok()?;
+    // exceptions, 2 GiB, and panicked; council round 14 sweep), else too large (it was refused as
+    // corrupt; C23, found by the fault injection reaching `held`).
+    let exceptions = crate::held(count)?;
+    following_exceptions(plain, these, (base_plain, tokens), (max_out, threads), (pos, count, exceptions)).ok_or(Error::Corrupt)
+}
+
+/// [`zlib_following`] after the exceptions' count at `pos`, with their room.
+fn following_exceptions(plain: &[u8], these: &[u8], (base_plain, tokens): (alloc::borrow::Cow<'_, [u8]>, Vec<u32>), (max_out, threads): (usize, usize), (mut pos, count, mut exceptions): (usize, usize, Vec<u32>)) -> Option<Vec<u8>> {
+    let settings = ndelta_deflate::zlib::Settings::from_bytes(*these.first_chunk::<2>()?)?;
     let mut at = 0u32;
     for _ in 0..count {
         let gap = u32::try_from(read_varint_at(these, &mut pos).ok()?).ok()?;
@@ -596,7 +599,7 @@ mod tests {
         let mut these = alloc::vec![0u8; (512 << 20) + 16];
         these[..2].copy_from_slice(&ndelta_deflate::zlib::Settings::default().to_bytes());
         these[2..7].copy_from_slice(&[0x80, 0x80, 0x80, 0x80, 0x02]);
-        assert!(zlib_following(&[], &these, (alloc::borrow::Cow::Borrowed(&[]), Vec::new()), (usize::MAX, 1)).is_none());
+        assert_eq!(zlib_following(&[], &these, (alloc::borrow::Cow::Borrowed(&[]), Vec::new()), (usize::MAX, 1)), Err(Error::TooLarge));
     }
 }
 

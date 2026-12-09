@@ -731,6 +731,7 @@ pub(super) fn encode_with(
 /// Research: the literals and words per literal-context value and the rank codes of `items`,
 /// as a JSON line (`research/tools/dict/gen_word_tables.py` reads them).
 #[cfg(ndelta_research)]
+#[allow(clippy::disallowed_methods)] // research builds only: one count a context (2^16 at most)
 fn dump_words(items: &[Item]) {
     let mut lits = std::collections::BTreeMap::<u16, u64>::new();
     let mut words = std::collections::BTreeMap::<u16, [u64; crate::dict::FORMS]>::new();

@@ -33,6 +33,7 @@ pub(super) fn append_plain(out: &mut Vec<u8>, plain: Vec<u8>, total: usize) {
     if plain.len() > out.len() {
         let mut whole = plain;
         if make_room(&mut whole, out.len(), total) {
+            #[allow(clippy::disallowed_methods)] // within the room `make_room` made just before
             whole.splice(0..0, out.iter().copied());
             *out = whole;
         }

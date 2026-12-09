@@ -3,12 +3,14 @@
 //! at once and the largest single allocation, counted by this test's allocator (the second stands
 //! in for 32-bit targets on 64-bit ones). Slopes: inputs of a unit repeated 16, 128 and 1,024
 //! times, whose memory must grow no faster than they do (an oracle for amplification that needs
-//! no large input; the encoder's is `encoder_memory.rs`). Council round 16, Neon §3.4: there was
-//! none for the decoder, and a font base transformed to 600 times its bytes (H2).
+//! no large input; the encoder's is `encoder_memory.rs`). And time: 8 times the input in no more
+//! than 24 times the time. Council round 16, Neon §3.4, Opus O3: there was none for the decoder,
+//! and a font base transformed to 600 times its bytes (H2), a DEX base's remap took time quadratic
+//! in it (H1).
 
 #![cfg(feature = "std")]
 // The units need their layers' features: without them, the measures are not used.
-#![cfg_attr(not(feature = "fonts"), allow(dead_code))]
+#![cfg_attr(not(all(feature = "fonts", feature = "jvm")), allow(dead_code))]
 #![allow(clippy::unwrap_used, clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -170,4 +172,79 @@ fn font_bases_transform_within_the_cap() {
             (base, delta)
         },
     });
+}
+
+/// The time decoding `make(units)` takes at 16 and 128 units (the best of three, no memory
+/// limit) grows at most 24 times for 8 times the input, or stays under 20 ms: work quadratic in
+/// the input shows from small ones (64 times), whatever the result.
+fn time_linear(label: &str, make: fn(usize) -> (Vec<u8>, Vec<u8>)) {
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let best = |units: usize| {
+        let (base, delta) = make(units);
+        (0..3)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                let _ = ndelta::decode(&base[..], &delta);
+                t.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    let (small, large) = (best(16), best(128));
+    assert!(
+        large <= small * 24 || large < std::time::Duration::from_millis(20),
+        "{label}: {small:?} at 16 units, {large:?} at 128"
+    );
+}
+
+/// A DEX of its header and one class whose class data lists `n` methods, each with a code item 4
+/// bytes after the one before, each `units` code units long: overlapping code items, as no real
+/// DEX has.
+#[cfg(feature = "jvm")]
+fn overlapping_code_items(n: usize, units: usize) -> Vec<u8> {
+    let put = |d: &mut [u8], at: usize, v: usize| d[at..at + 4].copy_from_slice(&(v as u32).to_le_bytes());
+    let mut d = vec![0u8; 0x90];
+    d[..8].copy_from_slice(b"dex\n035\0");
+    put(&mut d, 0x60, 1);
+    put(&mut d, 0x64, 0x70);
+    put(&mut d, 0x70 + 24, 0x90);
+    let code = 0x90 + 8 + 8 * n;
+    d.extend_from_slice(&[0, 0]);
+    let mut v = n;
+    while v >= 0x80 {
+        d.push((v as u8 & 0x7f) | 0x80);
+        v >>= 7;
+    }
+    d.push(v as u8);
+    d.push(0);
+    for i in 0..n {
+        d.extend_from_slice(&[u8::from(i > 0), 1]);
+        // The code offset in 5 bytes (a ULEB128 not minimal).
+        let v = code + 4 * i;
+        d.extend((0..5).map(|k| (v >> (7 * k) & 0x7f) as u8 | if k < 4 { 0x80 } else { 0 }));
+    }
+    d.resize(code, 0);
+    d.resize(code + 4 * n + 16 + 2 * units, 0);
+    for at in (code..d.len() - 3).step_by(4) {
+        put(&mut d, at, units);
+    }
+    d
+}
+
+/// A filter-10 delta (FORMAT.md, DEX filter) with maps of empty tables against such a base: the
+/// decoder remaps the base first.
+#[cfg(feature = "jvm")]
+fn dex_delta() -> Vec<u8> {
+    let mut delta = vec![0x20, 10, 6, 0, 0, 0, 0, 0, 0];
+    delta.extend(ndelta::encode_with(&b""[..], b"x", ndelta::Options::level(0)));
+    delta
+}
+
+/// The decoder's DEX remap takes time linear in the base whatever its code items, class data
+/// or type lists overlap (a few-MB base with a filter-10 delta of a few bytes took minutes, with
+/// a memory limit too; council round 16, Neon H1, Opus M1).
+#[cfg(feature = "jvm")]
+#[test]
+fn dex_remaps_take_time_linear_in_the_base() {
+    time_linear("overlapping code items", |units| (overlapping_code_items(64 * units, 128 * units), dex_delta()));
 }

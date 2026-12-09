@@ -1485,6 +1485,55 @@ mod tests {
         assert!(found.is_empty() && base_streams.is_empty(), "{} streams, PNG flag {}", found.len(), scan.png);
     }
 
+    /// Every growth of a decode failed in turn, as on a 32-bit target out of room: on this thread
+    /// (the count reservations of `crate::room` and `held` too) and, a growth at a time, on each
+    /// worker the decode starts. Each decode gives its data back or `TooLarge`, never other output,
+    /// another error or a panic (council round 16, Opus O2: the reservations and the workers were
+    /// not reached). A zip of texts, data coded in segments, a text at level 5.
+    #[cfg(feature = "std")]
+    #[test]
+    fn failed_growths_anywhere_give_the_data_or_too_large() {
+        use crate::grow::faults;
+        let (t1, t2) = (text(1, 300_000), text(2, 300_000));
+        let mut t1b = t1.clone();
+        t1b.splice(1000..1000, *b"inserted words ");
+        let zips = (
+            [zip_entry_zlib(b"a.txt", &t1), zip_entry_zlib(b"b.txt", &t2)].concat(),
+            [zip_entry_zlib(b"a.txt", &t1b), zip_entry_zlib(b"b.txt", &t2)].concat(),
+        );
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let noise: Vec<u8> = (0..(3usize << 20))
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x.to_le_bytes()[0]
+            })
+            .collect();
+        let mut changed = noise.clone();
+        changed.splice(1 << 20..1 << 20, noise[..5000].iter().copied());
+        let cases = [(zips.0, zips.1, crate::Options::level(3)), (noise, changed, crate::Options::level(1).threads(2)), (t1, t1b, crate::Options::level(5))];
+        let four = crate::DecodeOptions::default().threads(4);
+        for (case, (base, new, options)) in cases.into_iter().enumerate() {
+            let delta = crate::encode_with(&base[..], &new, options);
+            faults::fail(usize::MAX);
+            assert_eq!(crate::decode_with(&base[..], &delta, four).as_ref(), Ok(&new));
+            // (Data coded in segments grows on the workers only.)
+            let (seen, _) = faults::seen();
+            for k in 0..seen {
+                faults::fail(k);
+                let r = crate::decode_with(&base[..], &delta, four);
+                faults::fail(usize::MAX);
+                assert!(r.as_ref() == Ok(&new) || r == Err(crate::Error::TooLarge), "case {case}: growth {k} of {seen}: {:?}", r.map(|d| d.len()));
+            }
+            for k in 0..32 {
+                faults::fail_workers(k);
+                let r = crate::decode_with(&base[..], &delta, four);
+                faults::fail_workers(usize::MAX);
+                assert!(r.as_ref() == Ok(&new) || r == Err(crate::Error::TooLarge), "case {case}: growth {k} of each worker: {:?}", r.map(|d| d.len()));
+            }
+        }
+    }
 }
 
 /// Research (`ndelta_knobs`): each rebuilt piece's model inputs as the encoder priced them (printed in

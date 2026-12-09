@@ -112,6 +112,7 @@ pub(crate) mod work {
     static COUNTS: std::sync::Mutex<BTreeMap<String, u64>> = std::sync::Mutex::new(BTreeMap::new());
 
     /// Adds `values` to the counters `<layout>.<name>`.
+    #[allow(clippy::disallowed_methods)] // knobs builds only: one count a name of the research's counters
     pub(crate) fn add(layout: &str, values: &[(&str, u64)]) {
         if super::get("DSTAT", 0) == 0 {
             return;

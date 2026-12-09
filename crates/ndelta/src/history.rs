@@ -859,6 +859,10 @@ pub(crate) fn encode(history: &[Version], new: &[u8], options: Options) -> Resul
 /// 4 GiB with a cut a byte panicked; council round 16, Neon M4).
 const MOST_CUTS: usize = if isize::MAX.unsigned_abs() / 64 < u32::MAX as usize { isize::MAX.unsigned_abs() / 64 } else { u32::MAX as usize };
 
+// The largest of those tables, a cut's place and fingerprint a cut (16 bytes where `u64` is 8-byte
+// aligned: wasm32, arm32), doubled, within what a `Vec` holds on every target.
+const _: () = assert!(MOST_CUTS.saturating_mul(2 * size_of::<(usize, u64)>()) <= isize::MAX.unsigned_abs());
+
 /// Whether `data` has at most `most` cuts: counted only where it is longer (a cut a byte at
 /// most), and on 32-bit targets (and in the tests) only: on 64-bit ones a version past 4 GiB has
 /// none counted (`false`).

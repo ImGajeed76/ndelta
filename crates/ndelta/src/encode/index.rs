@@ -751,6 +751,7 @@ impl<const LEN: usize, const TAG_MIN: usize> Index<LEN, TAG_MIN> {
         #[allow(clippy::cast_possible_truncation)]
         let sorted: Sorted = crate::parallel(threads, threads, |t| {
             let mut out = held.get(t).map(|h| core::mem::take(&mut *h.lock())).unwrap_or_default();
+            #[allow(clippy::disallowed_methods)] // `parts`: the threads, a power of two at most
             out.resize_with(parts, Vec::new);
             for part in &mut out {
                 part.clear();

@@ -1209,6 +1209,8 @@ pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
 /// the delta has produced instead.
 #[cfg_attr(not(feature = "base64"), allow(dead_code))]
 pub(crate) fn room<T>(len: usize) -> Result<Vec<T>, Error> {
+    #[cfg(all(test, feature = "std"))]
+    grow::faults::check()?;
     let mut v = Vec::new();
     v.try_reserve_exact(len).map_err(|_| Error::TooLarge)?;
     Ok(v)

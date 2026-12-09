@@ -134,7 +134,11 @@ pub(crate) fn collected<T>(values: impl IntoIterator<Item = T>) -> Result<Vec<T>
 }
 
 /// Fault injection for the unit tests: the `k`-th growth on this thread after [`faults::fail`]
-/// fails as on a 32-bit target out of room (one growth, then they succeed again).
+/// fails as on a 32-bit target out of room (one growth, then they succeed again); with
+/// [`faults::fail_workers`], the `k`-th on each worker thread this one starts ([`crate::parallel`],
+/// [`crate::run_all`]). Growths are [`Grow`]'s, [`with_room`], [`collected`], [`map_room`] and
+/// the count reservations of [`crate::room`] and [`crate::held`] (council round 16, Opus O2: those
+/// and the workers' were not reached).
 #[cfg(all(test, feature = "std"))]
 pub(crate) mod faults {
     use super::Full;
@@ -143,6 +147,19 @@ pub(crate) mod faults {
     std::thread_local! {
         /// Growths before the one that fails (`usize::MAX`: none), and those seen since.
         static LEFT: Cell<(usize, usize)> = const { Cell::new((usize::MAX, 0)) };
+        /// The growth that fails on each worker this thread starts (`usize::MAX`: none).
+        static WORKERS: Cell<usize> = const { Cell::new(usize::MAX) };
+    }
+
+    /// Fails the `k`-th growth on each worker thread this one starts from now on (`usize::MAX`:
+    /// none).
+    pub(crate) fn fail_workers(k: usize) {
+        WORKERS.with(|w| w.set(k));
+    }
+
+    /// What a worker this thread starts is to fail ([`fail_workers`]): taken before it starts.
+    pub(crate) fn for_workers() -> usize {
+        WORKERS.with(Cell::get)
     }
 
     /// Fails the `k`-th growth from now on this thread (0: the next).
@@ -167,7 +184,7 @@ pub(crate) mod faults {
         r
     }
 
-    pub(super) fn check() -> Result<(), Full> {
+    pub(crate) fn check() -> Result<(), Full> {
         LEFT.with(|l| {
             let (left, seen) = l.get();
             match left {

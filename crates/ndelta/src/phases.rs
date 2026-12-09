@@ -176,6 +176,7 @@ mod imp {
             let now = read(state.fd);
             let Some((path, start, key)) = state.stack.pop() else { return };
             let spent = now.saturating_sub(start);
+            #[allow(clippy::disallowed_methods)] // knobs builds only: one total a path of phases (a few, a few deep)
             let t = state.totals.entry(path).or_default();
             t.calls += 1;
             t.instructions += spent;

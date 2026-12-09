@@ -388,10 +388,12 @@ impl<'a> Anchors<'a> {
             self.at(b + f, n + f, 1);
         }
         if let (Some(bo), Some(no)) = (u32_at(base, b + 24).filter(|&d| d != 0), u32_at(new, n + 24).filter(|&d| d != 0)) {
+            #[allow(clippy::disallowed_methods)] // encoder: one a class definition of the base (32 bytes each)
             let e = self.seen.entry([bo, no, 0]).or_insert(0);
             *e = e.saturating_add(1);
         }
         if let (Some(pb), Some(pn)) = (u32_at(base, b + 20).filter(|&d| d != 0), u32_at(new, n + 20).filter(|&d| d != 0)) {
+            #[allow(clippy::disallowed_methods)] // encoder: one a class definition of the base (32 bytes each)
             let e = self.seen.entry([pb, pn, 1]).or_insert(0);
             *e = e.saturating_add(1);
         }
@@ -493,6 +495,7 @@ impl<'a> Anchors<'a> {
 fn index<K: Ord>(keys: impl Iterator<Item = K>) -> BTreeMap<K, u32> {
     let mut map = BTreeMap::new();
     for (i, k) in keys.enumerate() {
+        #[allow(clippy::disallowed_methods)] // encoder: one a key of a table held (`tables_held`)
         map.entry(k).or_insert(i as u32);
     }
     map

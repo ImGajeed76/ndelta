@@ -751,6 +751,8 @@ fn run_indexed(count: usize, threads: usize, job: &(dyn Fn(usize) + Sync)) {
     // The decode threads asked for, as in the thread that starts these.
     let asked = crate::asked();
     let workers = Workers::here();
+    #[cfg(test)]
+    let faults = crate::grow::faults::for_workers();
     let work = || {
         let _working = workers.enter();
         let _scope = crate::ThreadsScope::new(asked);
@@ -767,7 +769,13 @@ fn run_indexed(count: usize, threads: usize, job: &(dyn Fn(usize) + Sync)) {
         // (the indices are taken as they come: the same results).
         let mut started = Vec::new();
         for _ in 1..threads.min(count) {
-            let Ok(thread) = std::thread::Builder::new().spawn_scoped(scope, work) else { break };
+            let Ok(thread) = std::thread::Builder::new().spawn_scoped(scope, move || {
+                #[cfg(test)]
+                crate::grow::faults::fail(faults);
+                work();
+            }) else {
+                break;
+            };
             #[allow(clippy::disallowed_methods)] // one a thread started: at most the threads asked for
             started.push(thread);
         }
@@ -808,11 +816,15 @@ pub(crate) fn run_all<R: Send, F: FnOnce() -> R + Send>(jobs: Vec<F>) -> Vec<R> 
 fn run_each(count: usize, job: &(dyn Fn(usize) + Sync)) {
     let asked = crate::asked();
     let others = Workers::here();
+    #[cfg(test)]
+    let faults = crate::grow::faults::for_workers();
     std::thread::scope(|scope| {
         let (mut started, mut here) = (Vec::new(), count - 1);
         for k in 0..count - 1 {
             let others = &others;
             let spawned = std::thread::Builder::new().spawn_scoped(scope, move || {
+                #[cfg(test)]
+                crate::grow::faults::fail(faults);
                 let _working = others.enter();
                 let _scope = crate::ThreadsScope::new(asked);
                 job(k);

@@ -30,4 +30,19 @@ disallowed-methods = [
     { path = "std::collections::hash::map::HashMap::insert", reason = "input-driven room goes through crate::grow::map_room; bounded growth says why in an #[allow]" },
     { path = "std::collections::hash::map::HashMap::reserve", reason = "input-driven room goes through crate::grow::map_room; bounded room says why in an #[allow]" },
     { path = "std::collections::hash::set::HashSet::insert", reason = "input-driven growth goes through crate::grow; bounded growth says why in an #[allow]" },
+    # C23 (council round 16, Opus O1, Neon §3.3): the other forms that grow by a count or an
+    # iterator, refused alike: `resize_with`, `splice`, `unzip` (two collections), an entry inserted
+    # through a map's `Entry`, and `VecDeque`'s room and resize.
+    { path = "alloc::vec::Vec::resize_with", reason = "input-driven growth goes through crate::grow; bounded growth says why in an #[allow]" },
+    { path = "alloc::vec::Vec::splice", reason = "input-driven growth goes through crate::grow; bounded growth says why in an #[allow]" },
+    { path = "core::iter::Iterator::unzip", reason = "collections an input decides grow through crate::grow; bounded ones say why in an #[allow]" },
+    { path = "alloc::collections::btree::map::Entry::or_insert", reason = "one entry an input element: bounded growth says why in an #[allow]" },
+    { path = "alloc::collections::btree::map::Entry::or_insert_with", reason = "one entry an input element: bounded growth says why in an #[allow]" },
+    { path = "alloc::collections::btree::map::Entry::or_default", reason = "one entry an input element: bounded growth says why in an #[allow]" },
+    { path = "std::collections::hash::map::Entry::or_insert", reason = "input-driven room goes through crate::grow::map_room; bounded growth says why in an #[allow]" },
+    { path = "std::collections::hash::map::Entry::or_insert_with", reason = "input-driven room goes through crate::grow::map_room; bounded growth says why in an #[allow]" },
+    { path = "std::collections::hash::map::Entry::or_default", reason = "input-driven room goes through crate::grow::map_room; bounded growth says why in an #[allow]" },
+    { path = "alloc::collections::VecDeque::with_capacity", reason = "input-driven room goes through crate::grow; bounded room says why in an #[allow]" },
+    { path = "alloc::collections::VecDeque::reserve", reason = "input-driven room goes through crate::grow; bounded room says why in an #[allow]" },
+    { path = "alloc::collections::VecDeque::resize", reason = "input-driven growth goes through crate::grow; bounded growth says why in an #[allow]" },
 ]

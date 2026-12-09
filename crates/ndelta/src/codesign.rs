@@ -433,6 +433,7 @@ impl<'t> Signing<'t> {
             }
             #[allow(clippy::disallowed_methods)] // at most a page (64 KiB)
             carry.extend_from_slice(&data[..r.end - at]);
+            #[allow(clippy::disallowed_methods)] // one a page of the tables' (4 KiB at least each) of the output
             self.hashes.lock().entry(k).or_insert_with(|| ndelta_sha256::sha256(carry));
         }
         self.hash_inside(at, data, true);

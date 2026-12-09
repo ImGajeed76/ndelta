@@ -1374,6 +1374,7 @@ impl<'a> Shared<'a> {
             }
             coded
         });
+        #[allow(clippy::disallowed_methods)] // encoder: one a segment coded (`new / segment`), held
         let (mut codings, mut timed): (Vec<_>, Vec<_>) = codings.into_iter().unzip();
         let mut segments = codings.split_off(1);
         let joined = codings.remove(0);
@@ -1405,6 +1406,7 @@ impl<'a> Shared<'a> {
     /// parallel. If their codings are small on average, consecutive segments are joined into
     /// groups of `1 << shift` and coded again from the same parse; returns the codings, the
     /// shift and the cursor each coding starts from.
+    #[allow(clippy::disallowed_methods)] // encoder: one a segment or a group of them coded (`count`, `groups`), held
     pub(crate) fn encode_segments(
         &self,
         new: &[u8],
