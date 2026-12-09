@@ -97,16 +97,17 @@ fn write_header(out: &mut Vec<u8>, new_len: usize, manifest: &[Expanded], scan: 
 }
 
 /// Filter 5 in front of a container delta: the maps of `pairs`, whose base streams (at `ranges`
-/// in `base_plain`) are remapped in place.
+/// in `base_plain`) are remapped in place; none where a DEX's remap walks past its bound (a
+/// crafted DEX: no container layer).
 #[allow(clippy::disallowed_methods)] // encoder: a few bytes a stream, and its maps (smaller than its plain text held)
 fn write_remaps(
     out: &mut Vec<u8>,
     pairs: &[(usize, Maps)],
     base_plain: &mut [u8],
     ranges: &[core::ops::Range<usize>],
-) {
+) -> Option<()> {
     if pairs.is_empty() {
-        return;
+        return Some(());
     }
     out.push(crate::filter::FILTER_BYTE);
     write_varint(out, crate::filter::CONTAINER_REMAPS);
@@ -116,7 +117,11 @@ fn write_remaps(
     for (k, maps) in pairs {
         let range = ranges[*k].clone();
         let remapped = maps.remap(&base_plain[range.clone()]);
-        base_plain[range].copy_from_slice(&remapped);
+        let to = &mut base_plain[range];
+        if remapped.len() != to.len() {
+            return None;
+        }
+        to.copy_from_slice(&remapped);
         table.clear();
         maps.write(&mut table);
         write_varint(out, (k - last) as u64);
@@ -125,6 +130,7 @@ fn write_remaps(
         out.extend_from_slice(&table);
         last = k + 1;
     }
+    Some(())
 }
 
 /// A container delta of `new` against `base`, if `new` holds deflate streams worth
@@ -249,7 +255,7 @@ fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, b
         if options.jvm_maps() { jvm_pairs((&base_plains, &base_names), (&plains, &names), threads) } else { Vec::new() }
     };
     let mut out = Vec::new();
-    write_remaps(&mut out, &pairs, &mut base_plain, &ranges);
+    write_remaps(&mut out, &pairs, &mut base_plain, &ranges).ok_or(Failed::Png(false))?;
     if least.zip(budget).is_some_and(|(least, budget)| cannot_pay(least, layer, budget, new.len())) {
         return Err(Failed::Png(scan.png));
     }

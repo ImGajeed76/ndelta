@@ -582,10 +582,11 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
         && let Some((maps, remapped)) = dex::maps(base, new)
             .filter(|maps| !maps.is_identity())
             .map(|maps| {
-                let remapped = dex::remap(base, &maps);
+                let remapped = dex::remapped(base, &maps);
                 (maps, remapped)
             })
-            .filter(|(_, remapped)| remapped != base)
+            // Empty where the remap walks past its bound (a crafted DEX).
+            .filter(|(_, remapped)| remapped.len() == base.len() && remapped != base)
     {
         let mut table = Vec::new();
         dex::write_maps(&maps, &mut table);

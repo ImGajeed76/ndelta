@@ -94,9 +94,10 @@ impl Maps {
         }
     }
 
+    /// `base` remapped; empty where a DEX's walks pass their bound ([`crate::dex::remapped`]).
     pub(super) fn remap(&self, base: &[u8]) -> Vec<u8> {
         match self {
-            Self::Dex(maps) => crate::dex::remap(base, maps),
+            Self::Dex(maps) => crate::dex::remapped(base, maps),
             Self::Class(maps) => crate::jclass::remap(base, maps),
         }
     }
