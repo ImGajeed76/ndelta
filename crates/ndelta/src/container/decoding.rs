@@ -255,6 +255,10 @@ fn decode_body(
         return Err(Error::UnsupportedVersion);
     }
     let followed: Vec<usize> = pieces.iter().filter_map(|p| followed_stream(p.1, &body[p.3.clone()])).collect();
+    let plain = pieces.iter().filter(|p| followed_stream(p.1, &body[p.3.clone()]).is_some()).fold(0usize, |s, p| s.saturating_add(p.2.len()));
+    if !follows_within((&followed, plain), &|k| places.get(k).map_or(0, |p| p.1.saturating_add(p.3)), base.len()) {
+        return Err(Error::TooLarge);
+    }
     let (base_plain, ranges) = followed_plains(base_plain, ranges, &followed, remaps);
     let base_places = if followed.is_empty() { Vec::new() } else { own_places(&places, &ranges, &base_plain, remaps) };
     // What the body does not hold, the raw parts and the PNG chunks' framing (12 bytes a chunk),

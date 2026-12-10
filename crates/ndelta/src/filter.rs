@@ -182,16 +182,25 @@ fn macho_segments(data: &[u8]) -> Option<(usize, Vec<(usize, usize)>)> {
 /// back as relative ones.
 #[allow(clippy::cast_possible_truncation)]
 pub(crate) fn arm64(data: &mut [u8], forward: bool) {
-    for (start, end) in code_ranges(data) {
-        let start = start.next_multiple_of(4);
-        for pc in (start..end.saturating_sub(3)).step_by(4) {
+    // Each word once, rewritten as many times as ranges hold it (a field rewritten keeps its
+    // instruction, so `c` times is `c` times its step): 65,535 program headers of one segment
+    // walked the data once each (C24 sweep). By where the words the ranges hold start and end.
+    // Each a position and 1 at a start, 0 at an end (ends first where they meet).
+    #[allow(clippy::disallowed_methods)] // two a range: 65,535 ELF program headers or 4,096 Mach-O commands at most
+    let mut ends: Vec<u64> = code_ranges(data).into_iter().flat_map(|(start, end)| [(start.next_multiple_of(4) as u64) << 1 | 1, (end.saturating_sub(3).max(start.next_multiple_of(4)) as u64) << 1]).collect();
+    ends.sort_unstable();
+    let mut held = 0u32;
+    for k in 0..ends.len() {
+        held = if ends[k] & 1 == 1 { held + 1 } else { held - 1 };
+        let (start, end, c) = ((ends[k] >> 1) as usize, ends.get(k + 1).map_or(0, |e| (e >> 1) as usize), held);
+        for pc in (start..end).step_by(4) {
             let Some(v) = u32_at(data, pc) else { break };
             let w = if v >> 26 == 0x25 {
-                let here = (pc >> 2) as u32;
+                let here = ((pc >> 2) as u32).wrapping_mul(c);
                 let imm = if forward { v.wrapping_add(here) } else { v.wrapping_sub(here) };
                 (v & 0xfc00_0000) | (imm & 0x03ff_ffff)
             } else if v & 0x9f00_0000 == 0x9000_0000 {
-                let page = (pc >> PAGE_BITS) as u32;
+                let page = ((pc >> PAGE_BITS) as u32).wrapping_mul(c);
                 let imm = ((v >> 29) & 3) | (((v >> 5) & 0x7ffff) << 2);
                 let imm = if forward { imm.wrapping_add(page) } else { imm.wrapping_sub(page) };
                 (v & 0x9f00_001f) | ((imm & 3) << 29) | (((imm >> 2) & 0x7ffff) << 5)
@@ -3268,6 +3277,81 @@ mod tests {
 
     /// The ARM64 code bit: only on the ELF table filters, without Go's table, and it comes back
     /// exactly with the tables.
+    /// An `AArch64` ELF of BL and ADRP words whose `count` program headers (of `entsize` bytes:
+    /// 0, all one) name executable segments from each header's offset field on.
+    #[cfg(feature = "std")]
+    fn arm64_elf(words: usize, count: usize, entsize: usize, starts: &[u64]) -> Vec<u8> {
+        let mut d = vec![0u8; 0x40];
+        d[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        d[0x12] = 183;
+        d[0x20..0x28].copy_from_slice(&0x40u64.to_le_bytes());
+        d[0x36] = entsize as u8;
+        d[0x38..0x3a].copy_from_slice(&(count as u16).to_le_bytes());
+        for k in 0..count.max(1) {
+            let mut h = [0u8; 56];
+            h[..8].copy_from_slice(&[1, 0, 0, 0, 5, 0, 0, 0]);
+            h[8..16].copy_from_slice(&starts[k % starts.len()].to_le_bytes());
+            h[32..40].copy_from_slice(&(1u64 << 40).to_le_bytes());
+            if entsize > 0 || k == 0 {
+                d.extend_from_slice(&h);
+            }
+        }
+        for k in 0..words {
+            d.extend_from_slice(&(if k % 2 == 0 { 0x9400_0000u32 | k as u32 } else { 0x9000_0000 | (k as u32) << 5 }).to_le_bytes());
+        }
+        d
+    }
+
+    /// The ARM64 filter rewrites each word once, by how many of the code ranges hold it, as
+    /// many passes over each range would (65,535 program headers naming one segment walked the
+    /// data once each, a pass a header; C24 sweep): the same bytes, in time linear in the data.
+    #[cfg(feature = "std")]
+    #[test]
+    fn arm64_words_held_by_many_ranges_are_rewritten_once() {
+        // Many passes, one a range (as before).
+        let passes = |d: &mut Vec<u8>, forward: bool| {
+            for (start, end) in code_ranges(d) {
+                for pc in (start.next_multiple_of(4)..end.saturating_sub(3)).step_by(4) {
+                    let v = u32_at(&d[..], pc).unwrap();
+                    let w = if v >> 26 == 0x25 {
+                        let imm = if forward { v.wrapping_add((pc >> 2) as u32) } else { v.wrapping_sub((pc >> 2) as u32) };
+                        (v & 0xfc00_0000) | (imm & 0x03ff_ffff)
+                    } else if v & 0x9f00_0000 == 0x9000_0000 {
+                        let imm = ((v >> 29) & 3) | (((v >> 5) & 0x7ffff) << 2);
+                        let page = (pc >> PAGE_BITS) as u32;
+                        let imm = if forward { imm.wrapping_add(page) } else { imm.wrapping_sub(page) };
+                        (v & 0x9f00_001f) | ((imm & 3) << 29) | (((imm >> 2) & 0x7ffff) << 5)
+                    } else {
+                        continue;
+                    };
+                    d[pc..pc + 4].copy_from_slice(&w.to_le_bytes());
+                }
+            }
+        };
+        for (count, entsize, starts) in [(1, 56, &[0u64][..]), (3, 0, &[0]), (5, 56, &[0x203, 0x40, 0x1001, 0x2000, 0x40])] {
+            let plain = arm64_elf(4096, count, entsize, starts);
+            for forward in [true, false] {
+                let (mut once, mut many) = (plain.clone(), plain.clone());
+                arm64(&mut once, forward);
+                passes(&mut many, forward);
+                assert!(once == many, "{count} headers of {entsize} bytes, forward {forward}");
+            }
+            let mut back = plain.clone();
+            arm64(&mut back, true);
+            arm64(&mut back, false);
+            assert_eq!(back, plain);
+        }
+        let time = |count: usize| {
+            let mut d = arm64_elf(1 << 14, count, 0, &[0]);
+            let start = std::time::Instant::now();
+            arm64(&mut d, true);
+            start.elapsed()
+        };
+        let (one, many) = ((0..3).map(|_| time(1)).min().unwrap(), (0..3).map(|_| time(65_535)).min().unwrap());
+        // 65,535 passes took 10^9 steps (seconds); one, and sorting where they start and end, ms.
+        assert!(many.as_nanos() <= 8 * one.as_nanos() + 50_000_000, "{one:?} for one header, {many:?} for 65,535");
+    }
+
     #[test]
     fn arm64_code_with_tables() {
         for (filter, ok) in [

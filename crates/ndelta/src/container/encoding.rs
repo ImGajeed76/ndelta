@@ -167,6 +167,7 @@ enum Failed {
 
 /// [`encode`], with skipped base streams if `skips`.
 #[allow(clippy::disallowed_methods)] // encoder: one entry a stream found (each some bytes of the data), the body within `BODY_MOST` (checked above), the corrections no larger than their streams
+#[allow(clippy::too_many_lines)]
 fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, bool), budget: Option<(usize, u64)>) -> Result<(Vec<u8>, u64, bool), Failed> {
     let _phase = crate::phases::enter("pass", crate::phases::key(&[], &[u64::from(png), u64::from(skips)]));
     // Rebuilding an xz stream means compressing it again at the xz tools' slow presets: at
@@ -206,10 +207,14 @@ fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, b
     // `held`: what the body holds where every room is given (shorter: one was not).
     let (mut raw_from, mut held) = (0, new.len());
     let mut plain_ranges = Vec::new();
-    let (mut new_names, mut works) = (Vec::new(), Vec::new());
+    let (mut new_names, mut works, mut followed, mut followed_plain) = (Vec::new(), Vec::new(), Vec::new(), 0);
     for (&k, these) in changed.iter().zip(analysed) {
         let Some((kind, these, work)) = these else { continue };
         works.push(work);
+        if let Some(b) = followed_stream(kind, &these) {
+            followed.push(b);
+            followed_plain += found[k].plain.len();
+        }
         scan.zlib |= matches!(kind, Kind::Zlib | Kind::ZlibPng | Kind::ZlibFollowed);
         scan.correct |= kind.corrected();
         scan.follow |= matches!(kind, Kind::Followed | Kind::FollowedPng);
@@ -228,7 +233,7 @@ fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, b
         raw_from = s.start + s.len;
     }
     drop(found);
-    if manifest.is_empty() {
+    if manifest.is_empty() || !follows_within((&followed, followed_plain), &|k| base_streams.get(k).map_or(0, |s| s.len.saturating_add(s.plain.len())), base.len()) {
         return Err(Failed::Png(false));
     }
     append(&mut body, &new[raw_from..], BODY_MOST);

@@ -180,6 +180,7 @@ mod imp {
             let t = state.totals.entry(path).or_default();
             t.calls += 1;
             t.instructions += spent;
+            #[allow(clippy::disallowed_methods)] // knobs builds only: one key a call of a phase
             if key != 0 && !t.keys.insert(key) {
                 t.repeats += 1;
                 t.repeated += spent;

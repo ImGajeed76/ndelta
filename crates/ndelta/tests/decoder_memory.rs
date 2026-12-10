@@ -248,3 +248,115 @@ fn dex_delta() -> Vec<u8> {
 fn dex_remaps_take_time_linear_in_the_base() {
     time_linear("overlapping code items", |units| (overlapping_code_items(64 * units, 128 * units), dex_delta()));
 }
+
+/// A container delta (FORMAT.md, container format) of new data `new_len` bytes long with the
+/// scan flags `flags` and the pieces `(kind, plain text, own bytes)`, after no raw bytes.
+#[cfg(feature = "containers")]
+fn container_delta(flags: u64, new_len: usize, pieces: &[(u64, Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+    let varint = |out: &mut Vec<u8>, mut v: u64| {
+        while v >= 0x80 {
+            out.push((v & 0x7f) as u8 | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    };
+    let mut body = Vec::new();
+    for (_, p, _) in pieces {
+        body.extend_from_slice(p);
+    }
+    for (_, _, e) in pieces {
+        body.extend_from_slice(e);
+    }
+    let mut delta = vec![0x40];
+    for v in [flags, new_len as u64, pieces.len() as u64] {
+        varint(&mut delta, v);
+    }
+    for (kind, p, e) in pieces {
+        for v in [0, *kind, p.len() as u64, e.len() as u64] {
+            varint(&mut delta, v);
+        }
+    }
+    delta.extend_from_slice(&ndelta::encode_with(&b""[..], &body, ndelta::Options::level(1).check(false)));
+    delta
+}
+
+/// 36 KiB of byte pairs summing to 254 (a sync point of GNU gzip's `--rsyncable` at every other
+/// byte), none of the pairs of pairs repeating: deflate finds no match in it.
+#[cfg(feature = "containers")]
+fn rsync_pairs() -> Vec<u8> {
+    let steps: Vec<usize> = (1..255).filter(|d| d % 3 != 0 && d % 5 != 0 && d % 17 != 0).collect();
+    let mut a = 0;
+    (0..18_432)
+        .flat_map(|k| {
+            a = (a + steps[k / 255]) % 255;
+            [a as u8, 254 - a as u8]
+        })
+        .collect()
+}
+
+/// Plain text whose bytes sum to a GNU gzip `--rsyncable` sync point at every other byte (pairs
+/// summing to 254, none repeating within 32 KiB), as a zlib stream piece of those settings: written
+/// on several threads, each block's coding was planned, chosen and copied in tables, 50 times the
+/// plain text (a 37 KiB delta asked for 50 GiB; council round 17, Neon H2). In linear memory now,
+/// whatever the output limit leaves of it.
+#[cfg(feature = "containers")]
+#[test]
+fn rsyncable_streams_of_tiny_blocks_rebuild_in_linear_memory() {
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let plain = rsync_pairs().repeat(32);
+    let delta = container_delta(8, plain.len() * 4, &[(3, plain, vec![0x04, 0x6a])]);
+    for threads in [1, 4] {
+        let (_, peak, _) = measured(|| ndelta::decode_with(&b""[..], &delta, ndelta::DecodeOptions::new().threads(threads)));
+        assert!(peak <= 64 * delta.len() + (32 << 20), "{threads} threads: {peak} bytes held for a delta of {}", delta.len());
+    }
+}
+
+/// `units` gzip headers each followed by a stored block of 10 bytes holding the next header, the
+/// last cut short: each candidate's stream runs through all those after it and fails.
+#[cfg(feature = "containers")]
+fn chained_headers(units: usize) -> Vec<u8> {
+    [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0xf5, 0xff].repeat(units)
+}
+
+/// The container scan of a base whose candidates are no stream takes time linear in it: each
+/// inflated the rest of the base again from the next candidate (chained stored blocks: minutes for
+/// a megabyte, with a memory limit too; council round 17, Neon M1), and gzip headers naming a file
+/// without its NUL were each searched to the end.
+#[cfg(feature = "containers")]
+#[test]
+fn container_scans_take_time_linear_in_the_base() {
+    time_linear("gzip headers chained by stored blocks", |units| (chained_headers(256 * units), container_delta(8, 100, &[(3, vec![1; 64], vec![0x04, 0x6a])])));
+    time_linear("gzip headers naming a file without a NUL", |units| ([0x1f, 0x8b, 8, 8].repeat(1024 * units), container_delta(8, 100, &[(3, vec![1; 64], vec![0x04, 0x6a])])));
+}
+
+/// A gzip member of `len` bytes of text (deflated as zlib does at its default level).
+#[cfg(feature = "containers")]
+fn gzip_text(len: usize) -> Vec<u8> {
+    let mut x = 0x2545_f491_4f6c_dd1du64;
+    let text: Vec<u8> = (0..len)
+        .map(|k| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            if k % 4 == 0 { b' ' } else { b'a' + (x % 26) as u8 }
+        })
+        .collect();
+    let mut gz = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3];
+    gz.extend(ndelta_deflate::zlib::deflate(&text, ndelta_deflate::zlib::Settings::default()));
+    gz.extend_from_slice(&[0; 8]);
+    gz
+}
+
+/// Pieces of a container delta each following the same base stream (zlib's deflate following
+/// it, a few bytes a piece) rebuild in time linear in the base and the delta: each inflated and
+/// indexed the base stream again (a 500 KB delta against a real base took hours; council round
+/// 17, Opus M1).
+#[cfg(feature = "containers")]
+#[test]
+fn pieces_following_one_base_stream_take_time_linear_in_them() {
+    time_linear("pieces following one stream", |units| {
+        let settings = ndelta_deflate::zlib::Settings::default().to_bytes();
+        let pieces: Vec<(u64, Vec<u8>, Vec<u8>)> = (0..4 * units).map(|_| (10, b"x".to_vec(), vec![0, settings[0], settings[1], 0])).collect();
+        (gzip_text(units << 14), container_delta(8, 1 << 30, &pieces))
+    });
+}

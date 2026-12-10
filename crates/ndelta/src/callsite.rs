@@ -277,6 +277,7 @@ pub(crate) fn plan(base: &[u8], new: &[u8]) -> Option<Plan> {
     // Inserted one by one: collecting sorts them first, with a sort of its own (code size).
     let mut known = alloc::collections::BTreeSet::new();
     for &(s, e) in &base_tables {
+        #[allow(clippy::disallowed_methods)] // encoder: one a call-site table of the base, tables apart and in order
         known.insert(&base[s..e]);
     }
     // The new rows grow by doubling: past half of what a `Vec` holds (32-bit targets) not

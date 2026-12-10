@@ -221,6 +221,7 @@ pub(crate) fn new_slot_bytes(base: &[u8], new: &[u8], tables: &[Table]) -> usize
     let mut known = alloc::collections::BTreeSet::new();
     for t in self::tables(base) {
         for h in base[t.slot_bytes()].chunks(32) {
+            #[allow(clippy::disallowed_methods)] // encoder: one a 32-byte slot of the base's tables (64 at most, apart)
             known.insert(h);
         }
     }

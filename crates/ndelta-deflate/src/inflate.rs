@@ -126,6 +126,21 @@ pub fn inflate_sized(data: &[u8], limit: usize, size: usize) -> Result<Stream<'s
     Inflater::<false, false>::new(data, limit, Some(size)).run().map(|r| r.0)
 }
 
+/// Not part of the public API: for `ndelta`'s scan. As [`inflate_sized`] (`size`; `None`: as
+/// [`inflate`]), adding to `walked` the input bytes read and the plain bytes made, where it
+/// fails too (what a candidate that is no stream cost).
+///
+/// # Errors
+/// As [`inflate`].
+#[doc(hidden)]
+pub fn inflate_walked(data: &[u8], limit: usize, size: Option<usize>, walked: &mut usize) -> Result<Stream<'static>, Error> {
+    let mut inflater = Inflater::<false, false>::new(data, limit, size);
+    let blocks = inflater.blocks();
+    *walked = walked.saturating_add(inflater.bits.pos).saturating_add(inflater.len);
+    blocks?;
+    inflater.finish().map(|r| r.0)
+}
+
 /// As [`inflate`], recording blocks and tokens.
 ///
 /// # Errors
@@ -650,6 +665,14 @@ impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
     }
 
     fn run(mut self) -> Result<(Stream<'static>, Vec<u32>), Error> {
+        self.blocks()?;
+        self.finish()
+    }
+
+    /// The blocks, decoded (out of line: shared by [`inflate_walked`] and the inflate of the same
+    /// kind, not written twice).
+    #[inline(never)]
+    fn blocks(&mut self) -> Result<(), Error> {
         let mut tables: Option<Box<Tables>> = None;
         loop {
             self.bits.refill();
@@ -680,9 +703,13 @@ impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
                 put(&mut self.blocks, Block { last, coding, tokens: first_token..self.tokens.len(), plain: start..self.len })?;
             }
             if last {
-                break;
+                return Ok(());
             }
         }
+    }
+
+    /// The stream of the blocks decoded.
+    fn finish(mut self) -> Result<(Stream<'static>, Vec<u32>), Error> {
         let used = self.bits.used();
         let tail = (8 - used % 8) % 8;
         #[allow(clippy::cast_possible_truncation)]

@@ -45,4 +45,14 @@ disallowed-methods = [
     { path = "alloc::collections::VecDeque::with_capacity", reason = "input-driven room goes through crate::grow; bounded room says why in an #[allow]" },
     { path = "alloc::collections::VecDeque::reserve", reason = "input-driven room goes through crate::grow; bounded room says why in an #[allow]" },
     { path = "alloc::collections::VecDeque::resize", reason = "input-driven growth goes through crate::grow; bounded growth says why in an #[allow]" },
+    # C24 (council round 17, Neon §4.3, Opus2 §3.4): a set's entry, the maps' and sets' room by a
+    # count, strings' room and `VecDeque`'s exact room.
+    { path = "alloc::collections::BTreeSet::insert", reason = "one entry an input element: bounded growth says why in an #[allow]" },
+    { path = "std::collections::hash::map::HashMap::with_capacity", reason = "input-driven room goes through crate::grow::map_room; bounded room says why in an #[allow]" },
+    { path = "std::collections::hash::set::HashSet::with_capacity", reason = "input-driven room goes through crate::grow; bounded room says why in an #[allow]" },
+    { path = "std::collections::hash::set::HashSet::reserve", reason = "input-driven room goes through crate::grow; bounded room says why in an #[allow]" },
+    { path = "alloc::string::String::with_capacity", reason = "input-driven room goes through crate::grow; bounded room says why in an #[allow]" },
+    { path = "alloc::string::String::reserve", reason = "input-driven room goes through crate::grow; bounded room says why in an #[allow]" },
+    { path = "alloc::string::String::reserve_exact", reason = "input-driven room goes through crate::grow; bounded room says why in an #[allow]" },
+    { path = "alloc::collections::VecDeque::reserve_exact", reason = "input-driven room goes through crate::grow; bounded room says why in an #[allow]" },
 ]

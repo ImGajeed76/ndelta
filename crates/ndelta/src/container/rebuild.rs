@@ -398,9 +398,16 @@ pub(super) fn followed_plains(
     followed: &[usize],
     remaps: &[RemapTable<'_>],
 ) -> (Vec<u8>, Vec<core::ops::Range<usize>>) {
-    let mut kept: Vec<usize> = followed.iter().copied().filter(|&k| k < ranges.len() && remaps.iter().all(|r| r.0 != k)).collect();
+    let mut kept: Vec<usize> = followed.iter().copied().filter(|&k| k < ranges.len()).collect();
     crate::sort_indices(&mut kept);
     kept.dedup();
+    // Not the remapped ones, met in order (both ascend): each followed one was compared with every
+    // remap (pieces times remaps; C24 sweep).
+    let mut remapped = remaps.iter().map(|r| r.0).peekable();
+    kept.retain(|&k| {
+        while remapped.next_if(|&r| r < k).is_some() {}
+        remapped.peek() != Some(&k)
+    });
     if kept.iter().map(|&k| ranges[k].len()).sum::<usize>() > base_plain.len() / 2 {
         return (base_plain, ranges);
     }
@@ -415,6 +422,21 @@ pub(super) fn followed_plains(
     base_plain.truncate(to);
     base_plain.shrink_to_fit();
     (base_plain, moved)
+}
+
+/// Whether pieces following the base streams `followed` (an index each, `plain` their plain
+/// texts' length in all; `cost`: a stream's length and plain length) are rebuilt in work linear in the data: each
+/// piece inflates and indexes its stream, so pieces of a byte following one large stream took
+/// hours from a 500 KB delta against a real base (council round 17, Opus M1). Within following
+/// each stream once, twice the base and four times the pieces' plain texts more; the encoder
+/// writes no container past it, the decoder refuses one.
+pub(super) fn follows_within((followed, plain): (&[usize], usize), cost: &dyn Fn(usize) -> usize, base_len: usize) -> bool {
+    #[allow(clippy::disallowed_methods)] // a copy of the list held
+    let mut distinct = followed.to_vec();
+    crate::sort_indices(&mut distinct);
+    distinct.dedup();
+    let sum = |ks: &[usize]| ks.iter().fold(0usize, |s, &k| s.saturating_add(cost(k)));
+    sum(followed) <= sum(&distinct).saturating_add(base_len.saturating_mul(2)).saturating_add(plain.saturating_mul(4))
 }
 
 /// The base stream a stream of kind `kind` follows, by its rebuilding bytes `these`.
@@ -520,7 +542,7 @@ fn following_exceptions(plain: &[u8], these: &[u8], (base_plain, tokens): (alloc
         }
     }
     let width = crate::tune::get("FOLLOW_WIDTH", 2).saturating_mul(threads);
-    ndelta_deflate::zlib::deflate_following(plain, settings, (&following, &exceptions), (width, threads == 1, max_out), |n, f| crate::parallel(n, threads, f))
+    ndelta_deflate::zlib::deflate_following(plain, settings, (&following, &exceptions), (width, threads == 1 || tiny_blocks(plain, settings), max_out), |n, f| crate::parallel(n, threads, f))
 }
 
 /// The stream zlib writes for `plain` as `recipe` says, on `threads` threads: the pieces of a
@@ -540,10 +562,13 @@ fn zlib_rebuild_any(plain: &[u8], recipe: Recipe, (max_out, threads): (usize, us
         let steps = ndelta_deflate::zlib::chain_steps(plain, recipe.settings);
         count_deflate("zls", recipe.settings.level, usize::try_from(steps).unwrap_or(usize::MAX));
     }
-    if recipe.chunks.is_some() && threads > 1 {
+    // Pieces written whole and joined: at most 3.5 bytes a byte of plain text (stored blocks a
+    // few bytes long), past what a `Vec` holds on 32-bit targets from 620 MiB on, which panicked
+    // (council round 17, Neon H2): from an eighth of it on, on one thread below (the same bytes).
+    if recipe.chunks.is_some() && threads > 1 && plain.len() <= isize::MAX.unsigned_abs() / 8 {
         return Some(ndelta_deflate::zlib::deflate_recipe_with(plain, recipe, |n, f| crate::parallel(n, threads, f)));
     }
-    if recipe.chunks.is_none() && threads >= 2 && plain.len() >= PARALLEL_DEFLATE {
+    if recipe.chunks.is_none() && threads >= 2 && plain.len() >= PARALLEL_DEFLATE && !tiny_blocks(plain, recipe.settings) {
         // Four pieces a thread: pieces deflate at different speeds, and the last to finish
         // decided (a 1.7 GB tar: 10.6 -> 10.2 s with one a thread).
         let piece = plain.len().div_ceil(threads.saturating_mul(crate::tune::get("DEFLATE_PIECES", 4))).max(PARALLEL_DEFLATE / 2);
@@ -554,6 +579,29 @@ fn zlib_rebuild_any(plain: &[u8], recipe: Recipe, (max_out, threads): (usize, us
         }
     }
     ndelta_deflate::zlib::deflate_recipe_bounded(plain, recipe, max_out)
+}
+
+/// Whether GNU gzip's `--rsyncable` ends a block at more than one in 64 bytes of `plain`: written
+/// on several threads, each block's coding was planned and chosen in tables and copied, 50 times
+/// the plain text of data whose bytes sum to a sync point at every other byte (council round 17,
+/// Neon H2); on one thread (the same bytes) each is written as it is found. Real streams have one
+/// about every 4 KiB.
+fn tiny_blocks(plain: &[u8], s: ndelta_deflate::zlib::Settings) -> bool {
+    use ndelta_deflate::zlib::Tool;
+    let win = match s.tool {
+        Tool::GzipRsyncable => 4096,
+        Tool::GzipRsyncable8K => 8192,
+        _ => return false,
+    };
+    let (mut sum, mut syncs) = (0u64, 0usize);
+    for (p, &b) in plain.iter().enumerate() {
+        sum += u64::from(b);
+        if p >= win {
+            sum -= u64::from(plain[p - win]);
+            syncs += usize::from(sum.is_multiple_of(win as u64));
+        }
+    }
+    syncs > plain.len() / 64
 }
 
 /// A deflate stream rebuilt from its plain text and corrections (guessing from `base`), capped
@@ -606,6 +654,26 @@ mod tests {
 #[cfg(test)]
 mod threads_tests {
     use super::*;
+
+    /// The streams followed are kept apart from the remapped ones by search: in time about
+    /// linear in their counts (each followed one was compared with every remap: pieces times
+    /// remaps, 10^10 for a 1 MB delta; C24 sweep), and as before.
+    #[cfg(feature = "std")]
+    #[test]
+    fn followed_plains_take_time_linear_in_the_remaps() {
+        let time = |n: usize| {
+            let ranges: Vec<_> = (0..2 * n).map(|k| k..k + 1).collect();
+            let remaps: Vec<RemapTable<'_>> = (0..n).map(|k| (2 * k, CLASS_MAPS, &[][..])).collect();
+            let followed: Vec<usize> = (0..2 * n).collect();
+            let start = std::time::Instant::now();
+            let (plain, moved) = followed_plains(alloc::vec![7u8; 8 * n], ranges, &followed, &remaps);
+            let took = start.elapsed();
+            assert_eq!((plain.len(), moved[1].clone(), moved[2].clone()), (n, 0..1, 0..0));
+            took
+        };
+        let (small, large) = ((0..3).map(|_| time(2000)).min().expect("three"), (0..3).map(|_| time(16_000)).min().expect("three"));
+        assert!(large.as_nanos() <= 24 * small.as_nanos().max(1000), "{small:?} -> {large:?} for 8 times the streams");
+    }
 
     /// A zlib stream is rebuilt within `max_out` bytes on any number of threads, as on one: past
     /// it none, the same bytes within it (council round 16, Neon H3: on several threads the

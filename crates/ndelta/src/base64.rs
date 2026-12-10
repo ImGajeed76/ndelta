@@ -516,6 +516,7 @@ pub(crate) fn plan(base: &[u8], new: &[u8], share: usize) -> Option<Plan> {
     // Inserted one by one: collecting sorts them first, with a sort of its own (code size).
     let mut in_base = alloc::collections::BTreeSet::new();
     for r in &base_runs {
+        #[allow(clippy::disallowed_methods)] // encoder: one a run of the base, runs apart
         in_base.insert(&base[r.start..r.end]);
     }
     if !enough(encoded.iter().filter(|text| !in_base.contains(*text)).map(|text| text.len()).sum()) {

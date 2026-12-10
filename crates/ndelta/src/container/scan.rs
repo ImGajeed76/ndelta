@@ -106,26 +106,34 @@ fn u16_at(data: &[u8], i: usize) -> usize {
 }
 
 /// Where the deflate data of a gzip member or zip entry starting at `i` begins.
+#[cfg(any(test, kani))]
 pub(super) fn deflate_start(data: &[u8], i: usize) -> Option<usize> {
+    deflate_start_with(data, i, |p| Some(p + data.get(p..)?.iter().position(|&b| b == 0)?))
+}
+
+/// [`deflate_start`], a gzip header's name and comment ending at the NUL `nul(p)` finds at or
+/// after `p` (a scan's [`Nuls`]: many headers without one were each searched to the data's end,
+/// in time quadratic in the data; council round 17, Neon M1).
+pub(super) fn deflate_start_with(data: &[u8], i: usize, mut nul: impl FnMut(usize) -> Option<usize>) -> Option<usize> {
     let rest = &data[i..];
     if rest.len() >= 18 && rest[..3] == [0x1f, 0x8b, 8] {
         let flags = rest[3];
         if flags & 0xe0 != 0 {
             return None;
         }
-        let mut p = 10;
+        let mut p = i + 10;
         if flags & 4 != 0 {
-            p += 2 + u16_at(rest, p);
+            p += 2 + u16_at(rest, 10);
         }
         for name in [8u8, 16] {
             if flags & name != 0 {
-                p += rest.get(p..)?.iter().position(|&b| b == 0)? + 1;
+                p = nul(p)? + 1;
             }
         }
         if flags & 2 != 0 {
             p += 2;
         }
-        return (p < rest.len()).then_some(i + p);
+        return (p < data.len()).then_some(p);
     }
     if rest.len() >= 30 && rest[..4] == *b"PK\x03\x04" && u16_at(rest, 8) == 8 {
         let p = 30 + u16_at(rest, 26) + u16_at(rest, 28);
@@ -191,11 +199,14 @@ impl<'a> Signatures<'a> {
 /// Inflates the raw deflate stream at the start of `data`: the bytes it takes and its plain
 /// text, if it is a complete stream of at most `limit` bytes of plain text (`stated`: what it is
 /// said to hold, a hint for the room to make); `over` set where it holds more.
+#[cfg(test)]
 pub(super) fn inflate(data: &[u8], limit: usize, stated: Option<usize>, over: &mut bool) -> Option<(usize, Vec<u8>)> {
-    let s = match stated {
-        Some(size) => ndelta_deflate::inflate::inflate_sized(data, limit, size),
-        None => ndelta_deflate::inflate::inflate(data, limit),
-    }
+    inflate_walked(data, limit, stated, (over, &mut 0))
+}
+
+/// [`inflate`], adding to `walked` what it read and made, a stream or not.
+pub(super) fn inflate_walked(data: &[u8], limit: usize, stated: Option<usize>, (over, walked): (&mut bool, &mut usize)) -> Option<(usize, Vec<u8>)> {
+    let s = ndelta_deflate::inflate::inflate_walked(data, limit, stated, walked)
     .map_err(|e| *over |= e == ndelta_deflate::Error::Limit)
     .ok()?;
     let mut plain = s.plain.into_owned();
@@ -265,6 +276,9 @@ pub(super) fn streams_within(data: &[u8], scan: Scan, threads: usize, known: Opt
     }
     let idat = Idat::new(if scan.png { data } else { &[] }).ok_or(Error::TooLarge)?;
     let mut ahead = found_ahead(data, scan, threads, known, skips, &idat);
+    let mut nuls = Nuls::default();
+    // What the candidates not taken read and inflated: past [`most_walked`] too large.
+    let mut walked = 0usize;
     let mut joined = Joined::NEW;
     let mut found = Vec::new();
     let mut total = 0;
@@ -288,14 +302,29 @@ pub(super) fn streams_within(data: &[u8], scan: Scan, threads: usize, known: Opt
         }
         let cap = if budget == usize::MAX { budget } else { (budget - used) / 3 };
         let mut over = false;
-        let stream = match ahead.get_mut(k).filter(|a| a.0 == i).and_then(|a| a.1.take()) {
-            Some(stream) => stream.filter(|s| s.0.plain.len() <= left),
-            None => stream_at(data, i, scan, (stream_max, left, cap), known, (&idat, Some(&mut joined)), &mut over),
+        // A result found ahead as one found here (what it made at most `left`: the same), else
+        // found here.
+        let mut cost = 0;
+        let stream = if let Some((stream, w)) = ahead.get_mut(k).filter(|a| a.0 == i).and_then(|a| a.1.take()).filter(|(s, w)| s.as_ref().map_or(*w, |s| s.0.plain.len()) <= left) {
+            cost = w;
+            stream
+        } else {
+            nuls.forget_before(i);
+            let start = deflate_start_with(data, i, |p| nuls.at_or_after(data, p));
+            stream_at(data, i, scan, (stream_max, left, cap), known, (&idat, Some(&mut joined)), (start, &mut cost, &mut over))
         };
         if over {
             return Err(Error::TooLarge);
         }
         let Some((stream, end)) = stream else {
+            // Inflated again at the next candidate inside it, overlapping ones (a gzip header
+            // whose stored block holds the next header, down to a failing end) walked each
+            // other's data: time quadratic in it, minutes with a memory limit too (council round
+            // 17, Neon M1).
+            walked = walked.saturating_add(cost);
+            if walked > most_walked(data) {
+                return Err(Error::TooLarge);
+            }
             i += 1;
             continue;
         };
@@ -311,13 +340,20 @@ pub(super) fn streams_within(data: &[u8], scan: Scan, threads: usize, known: Opt
     Ok(found)
 }
 
+/// What the candidates a scan of `data` does not take may read and inflate in all: as much as one
+/// of them inflating all the data at deflate's highest ratio (1,032 plain bytes a byte), and
+/// that again.
+fn most_walked(data: &[u8]) -> usize {
+    data.len().saturating_mul(2 * 1033)
+}
+
 /// Signatures (where) and the stream found at each (what [`stream_at`] gives with all the
-/// plain text allowed left; `None`: not tried).
-type Ahead = Vec<(usize, Option<Option<(Stream, usize)>>)>;
+/// plain text allowed left) with what it read and made (`None`: not tried).
+type Ahead = Vec<(usize, Option<(Option<(Stream, usize)>, usize)>)>;
 
 /// What [`found_ahead`]'s three lists (the streams found in their slots, each a lock and an
 /// entry at most, the streams, the entries) hold a signature tried.
-const AHEAD_BYTES: usize = 3 * (size_of::<(usize, Option<Option<(Stream, usize)>>)>() + 8);
+const AHEAD_BYTES: usize = 3 * (size_of::<(usize, Option<(Option<(Stream, usize)>, usize)>)>() + 16);
 
 /// The most signatures [`found_ahead`] tries: its lists hold at most what one `Vec` holds.
 const MOST_AHEAD: usize = isize::MAX.unsigned_abs() / AHEAD_BYTES;
@@ -335,22 +371,21 @@ fn found_ahead(data: &[u8], scan: Scan, threads: usize, known: Option<Known<'_>>
         return Vec::new();
     }
     let mut at = Vec::new();
-    let mut signatures = Signatures::new(data, scan);
-    let mut from = 0;
+    let mut candidates = Candidates::new(data, scan);
     let mut skip = Skips::new(skips);
     // Ahead results only save time: their lists hold at most 4 times the data (160 MB of zstd
     // signatures held 6.8 GB without a memory limit, 170 bytes a signature; C19).
     let most = MOST_AHEAD.min(data.len() / AHEAD_BYTES * 4);
-    while let Some(next) = signatures.at_or_after(from) {
+    while let Some(next) = candidates.next() {
         if let Some(end) = skip.over(next) {
-            from = end;
+            candidates.from = end;
             continue;
         }
         // Not a PNG stream whose chain joins later chunks: the scan below takes those in order
         // through one `Joined`, so converging heads share their tail instead of walking it per
         // head on parallel threads.
         let chained = || idat.find(next).is_some_and(|k| idat.chunks[k].next != NO_CHUNK);
-        if may_start(data, next, scan) && !(scan.png && data[next..].starts_with(b"IDAT") && chained()) {
+        if !(scan.png && data[next..].starts_with(b"IDAT") && chained()) {
             // The streams found ahead, their slots and the entries below, at most `most`: past
             // that none are found ahead (on 32-bit targets 160 MB of zstd signatures asked for
             // more than a `Vec` holds and panicked, council round 14, Neon L5); the scan below
@@ -358,28 +393,31 @@ fn found_ahead(data: &[u8], scan: Scan, threads: usize, known: Option<Known<'_>>
             if at.len() == most {
                 return Vec::new();
             }
+            // With its deflate data's start, found in order (its NULs searched once).
             #[allow(clippy::disallowed_methods)] // at most `MOST_AHEAD`
-            at.push(next);
+            at.push((next, candidates.start(next)));
         }
-        from = next + 1;
     }
     if at.len() < 2 {
         return Vec::new();
     }
     let (stream_max, max_plain) = limits(scan);
-    let held = core::sync::atomic::AtomicUsize::new(0);
+    // Nor once those that are none walked as much as a scan does ([`most_walked`]).
+    let (held, walked) = (core::sync::atomic::AtomicUsize::new(0), core::sync::atomic::AtomicUsize::new(0));
     let found = crate::parallel(at.len(), threads, |k| {
-        if held.load(core::sync::atomic::Ordering::Relaxed) >= max_plain {
+        if held.load(core::sync::atomic::Ordering::Relaxed) >= max_plain || walked.load(core::sync::atomic::Ordering::Relaxed) > most_walked(data) {
             return None;
         }
-        let stream = stream_at(data, at[k], scan, (stream_max, max_plain, usize::MAX), known, (idat, None), &mut false);
-        if let Some((s, _)) = &stream {
-            held.fetch_add(s.plain.len(), core::sync::atomic::Ordering::Relaxed);
-        }
-        Some(stream)
+        let mut cost = 0;
+        let stream = stream_at(data, at[k].0, scan, (stream_max, max_plain, usize::MAX), known, (idat, None), (at[k].1, &mut cost, &mut false));
+        match &stream {
+            Some((s, _)) => held.fetch_add(s.plain.len(), core::sync::atomic::Ordering::Relaxed),
+            None => walked.fetch_add(cost, core::sync::atomic::Ordering::Relaxed),
+        };
+        Some((stream, cost))
     });
     #[allow(clippy::disallowed_methods)] // at most `MOST_AHEAD`
-    at.into_iter().zip(found).collect()
+    at.into_iter().map(|a| a.0).zip(found).collect()
 }
 
 /// Ranges a scan passes over, met in order.
@@ -403,7 +441,13 @@ impl<'a> Skips<'a> {
 
 /// Whether a stream may start at the signature at `i`: [`stream_at`]'s tests before it
 /// inflates (a PNG's first IDAT chunk starts with the zlib header).
+#[cfg(test)]
 pub(super) fn may_start(data: &[u8], i: usize, scan: Scan) -> bool {
+    may_start_with(data, i, scan, |p| Some(p + data.get(p..)?.iter().position(|&b| b == 0)?))
+}
+
+/// [`may_start`], a gzip header's NULs found by `nul` ([`deflate_start_with`]).
+fn may_start_with(data: &[u8], i: usize, scan: Scan, nul: impl FnMut(usize) -> Option<usize>) -> bool {
     let rest = &data[i..];
     if (scan.xz && rest.starts_with(XZ_MAGIC)) || (scan.zstd && rest.starts_with(ZSTD_MAGIC)) {
         return true;
@@ -416,7 +460,7 @@ pub(super) fn may_start(data: &[u8], i: usize, scan: Scan) -> bool {
     if scan.pdf && rest.starts_with(b"stream") {
         return pdf_zlib_start(data, i).is_some();
     }
-    deflate_start(data, i).is_some()
+    deflate_start_with(data, i, nul).is_some()
 }
 
 /// The candidates of `data` in order (scan flag 256): the signatures where a stream may start
@@ -427,7 +471,7 @@ pub(super) struct Candidates<'a> {
     data: &'a [u8],
     scan: Scan,
     signatures: Signatures<'a>,
-    from: usize,
+    pub(super) from: usize,
     nuls: Nuls,
 }
 
@@ -436,29 +480,11 @@ impl<'a> Candidates<'a> {
         Self { data, scan, signatures: Signatures::new(data, scan), from: 0, nuls: Nuls::default() }
     }
 
-    /// Whether the gzip header at `i` ends before the data does ([`deflate_start`]).
-    fn gzip(&mut self, i: usize) -> bool {
-        let rest = &self.data[i..];
-        if rest.len() < 18 || rest[3] & 0xe0 != 0 {
-            return false;
-        }
-        let flags = rest[3];
-        let mut p = i + 10;
-        if flags & 4 != 0 {
-            p += 2 + u16_at(rest, 10);
-        }
-        for name in [8u8, 16] {
-            if flags & name != 0 {
-                let Some(nul) = self.nuls.at_or_after(self.data, p) else {
-                    return false;
-                };
-                p = nul + 1;
-            }
-        }
-        if flags & 2 != 0 {
-            p += 2;
-        }
-        p < self.data.len()
+    /// Where the deflate data of the gzip member or zip entry at the candidate `i` begins
+    /// ([`deflate_start`]).
+    pub(super) fn start(&mut self, i: usize) -> Option<usize> {
+        let (data, nuls) = (self.data, &mut self.nuls);
+        deflate_start_with(data, i, |p| nuls.at_or_after(data, p))
     }
 }
 
@@ -470,7 +496,8 @@ impl Iterator for Candidates<'_> {
             let i = self.signatures.at_or_after(self.from)?;
             self.from = i + 1;
             self.nuls.forget_before(i);
-            let candidate = if self.data[i..].starts_with(&[0x1f, 0x8b, 8]) { self.gzip(i) } else { may_start(self.data, i, self.scan) };
+            let (data, nuls) = (self.data, &mut self.nuls);
+            let candidate = may_start_with(data, i, self.scan, |p| nuls.at_or_after(data, p));
             if candidate {
                 return Some(i);
             }
@@ -681,7 +708,7 @@ fn stream_at(
     (stream_max, left, cap): (usize, usize, usize),
     known: Option<Known<'_>>,
     (idat, joined): (&Idat, Option<&mut Joined>),
-    over: &mut bool,
+    (start, walked, over): (Option<usize>, &mut usize, &mut bool),
 ) -> Option<(Stream, usize)> {
     let other = |len, plain, kind| (Stream { start: i, len, plain, kind, name: None, pdf: false, scanned: i..i + len }, i + len);
     let mut hit = false;
@@ -693,15 +720,15 @@ fn stream_at(
         (zstd_inflate(&data[i..], most.min(cap), &mut hit).map(|(len, plain)| other(len, plain, Kind::Zstd)), most)
     } else if scan.png && data[i..].starts_with(b"IDAT") {
         let most = stream_max.min(left);
-        (png_stream_at(data, i, most.min(cap), idat, joined, &mut hit), most)
+        (png_stream_at(data, i, most.min(cap), idat, joined, (&mut hit, walked)), most)
     } else {
         let pdf = scan.pdf && data[i..].starts_with(b"stream");
-        let start = if pdf { pdf_zlib_start(data, i) } else { deflate_start(data, i) }?;
+        let start = if pdf { pdf_zlib_start(data, i) } else { start }?;
         let (limit, stated) = stream_limit(data, i, pdf, scan, stream_max);
         let most = limit.min(left);
         let found = match known.and_then(|known| known(&data[start..], most)) {
             Some(found) => Some(found),
-            None => inflate(&data[start..], most.min(cap), stated, &mut hit),
+            None => inflate_walked(&data[start..], most.min(cap), stated, (&mut hit, walked)),
         };
         let name = data[i..].starts_with(b"PK\x03\x04").then(|| i + 30..i + 30 + u16_at(data, i + 26));
         let found = found.filter(|f| f.0 >= MIN_STREAM).map(|(len, plain)| (Stream { start, len, plain, kind: Kind::Deflate, name, pdf, scanned: i..start + len }, start + len));
@@ -714,6 +741,40 @@ fn stream_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `units` gzip headers each followed by a stored block of 10 bytes holding the next header,
+    /// the last cut short: each candidate's stream runs through all after it and fails.
+    fn chained_headers(units: usize) -> Vec<u8> {
+        let unit = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0xf5, 0xff];
+        unit.repeat(units)
+    }
+
+    /// Candidates that are no stream, inflated again from each overlapping one, take at most
+    /// [`most_walked`] in all, on any number of threads, else the scan is too large (each
+    /// inflated the rest of the data again: minutes for a megabyte, with a memory limit too;
+    /// council round 17, Neon M1); a few such are as before.
+    #[test]
+    fn candidates_walking_each_other_are_too_large() {
+        for threads in [1, 4] {
+            assert_eq!(streams_within(&chained_headers(16), Scan::default(), threads, None, &[], usize::MAX).map(|s| s.len()), Ok(0));
+            assert_eq!(streams_within(&chained_headers(1 << 13), Scan::default(), threads, None, &[], usize::MAX).map(|s| s.len()), Err(Error::TooLarge), "{threads} threads");
+        }
+    }
+
+    /// Gzip headers naming a file without a NUL to end it are searched once along a scan (each
+    /// was searched to the data's end: quadratic; council round 17, Neon M1): their starts as
+    /// before.
+    #[test]
+    fn gzip_names_are_searched_once_along_a_scan() {
+        let mut d = [0x1f, 0x8b, 8, 8].repeat(64);
+        d.extend_from_slice(b"name\0rest of the data");
+        let mut nuls = Nuls::default();
+        for i in (0..256).step_by(4) {
+            nuls.forget_before(i);
+            assert_eq!(deflate_start_with(&d, i, |p| nuls.at_or_after(&d, p)), deflate_start(&d, i), "{i}");
+        }
+        assert_eq!(nuls.found.len(), 1);
+    }
 
     /// The NULs before a candidate are not held once it is reached: the search for a gzip
     /// header's name starts there (a base of NULs before a named gzip member held 8 bytes a NUL

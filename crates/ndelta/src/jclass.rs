@@ -467,9 +467,12 @@ impl Remap<'_> {
             let body = i + 6;
             let next = body.checked_add(len).filter(|&n| n <= end)?;
             self.put(i);
-            let kind = self.pool.utf8(self.base, name).unwrap_or_default().to_vec();
+            // Borrowed from the base: copied, any attribute could name one 65,535-byte entry (10,900
+            // bytes copied a byte of the class; C24 sweep).
+            let base = self.base;
+            let kind = self.pool.utf8(base, name).unwrap_or_default();
             // A malformed attribute is left as far as it goes.
-            let _ = self.attribute(&kind, body, next, depth);
+            let _ = self.attribute(kind, body, next, depth);
             i = next;
         }
         Some(i)
@@ -744,6 +747,41 @@ pub(crate) fn remap(base: &[u8], maps: &Maps) -> Vec<u8> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// A class whose `attributes` attributes all name one UTF-8 entry of `name` bytes.
+    fn named_attributes(name: usize, attributes: usize) -> Vec<u8> {
+        let mut c = vec![0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 0x34, 0, 2, 1];
+        c.extend_from_slice(&u16::try_from(name).unwrap().to_be_bytes());
+        c.extend(core::iter::repeat_n(b'x', name));
+        c.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        c.extend_from_slice(&u16::try_from(attributes).unwrap().to_be_bytes());
+        for _ in 0..attributes {
+            c.extend_from_slice(&[0, 1, 0, 0, 0, 0]);
+        }
+        c
+    }
+
+    /// An attribute's name is looked at where it is: each was copied, and every attribute of a
+    /// class (6 bytes) could name one entry of 65,535 bytes (10,900 bytes copied a byte; C24
+    /// sweep): the remap of such a class takes about the time of one with short names.
+    #[cfg(feature = "std")]
+    #[test]
+    fn attribute_names_are_not_copied() {
+        let maps = Maps(vec![None, Some(1)]);
+        let time = |name: usize| {
+            let class = named_attributes(name, 50_000);
+            (0..3)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    assert_eq!(remap(&class, &maps).len(), class.len());
+                    start.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        let (short, long) = (time(4), time(65_000));
+        assert!(long <= short * 8 + std::time::Duration::from_millis(3), "{short:?} for names of 4 bytes, {long:?} for 65,000");
+    }
 
     /// Class maps as `write_maps` writes them: no empty run, no run after one of its value, 0 at
     /// the slots that are no pool entry (index 0, after a long), and a change to some index;
