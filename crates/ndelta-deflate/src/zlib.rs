@@ -542,7 +542,7 @@ pub fn deflate_recipe_bounded(plain: &[u8], recipe: Recipe, max_out: usize) -> O
 /// If the settings are out of range, or where the stream cannot be held (past what a `Vec`
 /// holds, or memory: on 32-bit targets, a stream of 1-2 GiB grows by half past 1 GiB).
 #[must_use]
-#[allow(clippy::disallowed_methods)] // exactly the chunks' coded bytes, held
+#[allow(clippy::disallowed_methods)] // exactly the chunks' coded bytes, held: 3.5 bytes a plain byte at most (stored blocks); ndelta calls it below an eighth of what a `Vec` holds of plain text (C24, Neon H2)
 pub fn deflate_recipe_with<M>(plain: &[u8], recipe: Recipe, map: M) -> Vec<u8>
 where
     M: FnOnce(usize, &(dyn Fn(usize) -> Vec<u8> + Sync)) -> Vec<Vec<u8>>,

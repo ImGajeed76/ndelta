@@ -548,3 +548,138 @@ fn signatures_tried_ahead_hold_at_most_4_times_the_data() {
         assert!(peak <= 16 * new.len() + (32 << 20), "{units} units: {peak} bytes held for {} bytes", new.len());
     }
 }
+
+/// Writes the u32 `v` at `at`.
+#[cfg(feature = "jvm")]
+fn put32(d: &mut [u8], at: usize, v: usize) {
+    d[at..at + 4].copy_from_slice(&(v as u32).to_le_bytes());
+}
+
+/// [`dex`] with `n` strings, types, fields and methods ("nNNNNN").
+#[cfg(feature = "jvm")]
+fn dex_n(n: usize, classes: usize, extra: impl FnOnce(&mut Vec<u8>, usize)) -> Vec<u8> {
+    let (str_off, type_off) = (0x70, 0x70 + 4 * n);
+    let (proto_off, field_off) = (type_off + 4 * n, type_off + 4 * n + 12);
+    let (method_off, class_off) = (field_off + 8 * n, field_off + 16 * n);
+    let mut d = vec![0u8; class_off + 32 * classes];
+    d[..8].copy_from_slice(b"dex
+035 ");
+    for (k, (count, off)) in [(n, str_off), (n, type_off), (1, proto_off), (n, field_off), (n, method_off), (classes, class_off)].into_iter().enumerate() {
+        put32(&mut d, 0x38 + 8 * k, count);
+        put32(&mut d, 0x3c + 8 * k, off);
+    }
+    for i in 0..n {
+        let at = d.len();
+        put32(&mut d, str_off + 4 * i, at);
+        d.extend_from_slice(format!("n{i:05} ").as_bytes());
+        put32(&mut d, type_off + 4 * i, i);
+        d[field_off + 8 * i..field_off + 8 * i + 2].copy_from_slice(&(i as u16).to_le_bytes());
+        put32(&mut d, field_off + 8 * i + 4, i);
+        d[method_off + 8 * i..method_off + 8 * i + 2].copy_from_slice(&(i as u16).to_le_bytes());
+        put32(&mut d, method_off + 8 * i + 4, i);
+    }
+    d.resize(d.len().next_multiple_of(4), 0);
+    extra(&mut d, class_off);
+    d
+}
+
+/// `classes` base classes (of types 0, 1, ...) sharing one class data item of `methods` methods
+/// with code, each matched to a new class with one such method of its own: the base's methods
+/// were paired again for each class (council round 17, Neon H1).
+#[cfg(feature = "jvm")]
+fn dex_shared(classes: usize, methods: usize) -> (Vec<u8>, Vec<u8>) {
+    let base = dex_n(classes, classes, |d, class_off| {
+        let shared = d.len();
+        d.extend_from_slice(&[0, 0]);
+        let mut v = methods;
+        while v >= 0x80 {
+            d.push((v as u8 & 0x7f) | 0x80);
+            v >>= 7;
+        }
+        d.push(v as u8);
+        d.push(0);
+        for _ in 0..methods {
+            d.extend_from_slice(&[0, 1, 0x70]);
+        }
+        for c in 0..classes {
+            put32(d, class_off + 32 * c, c);
+            put32(d, class_off + 32 * c + 24, shared);
+        }
+    });
+    let new = dex_n(classes, classes, |d, class_off| {
+        for c in 0..classes {
+            put32(d, class_off + 32 * c, c);
+            let own = d.len();
+            d.extend_from_slice(&[0, 0, 1, 0, 0, 1, 0x70]);
+            put32(d, class_off + 32 * c + 24, own);
+        }
+    });
+    (base, new)
+}
+
+/// Base classes sharing one class data item, each new one with its own: in linear memory (each
+/// shared item's methods were paired again for every class: 16 GB from a 1.1 MB pair; council
+/// round 17, Neon H1).
+#[cfg(feature = "jvm")]
+#[test]
+fn dex_class_data_shared_by_classes_encodes_in_linear_memory() {
+    linear(&Unit {
+        label: "DEX class data shared by classes",
+        make: |units| dex_shared(4 * units, 32 * units),
+        encode: |b, n| ndelta::encode_with(b, n, ndelta::Options::level(1).threads(1)),
+    });
+}
+
+/// `ids` string IDs naming one string of `len` bytes, in the base and the new file.
+#[cfg(feature = "jvm")]
+fn dex_repeated_strings(ids: usize, len: usize, salt: u8) -> Vec<u8> {
+    dex(1, |d, _| {
+        let long = d.len();
+        d.extend_from_slice(&[0x80, 1]);
+        d.extend(std::iter::repeat_n(b'x', len));
+        d.push(0);
+        // Bytes the two files do not share.
+        let mut x = 0x9e37_79b9_7f4a_7c15u64 ^ u64::from(salt);
+        d.extend((0..4096).map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        }));
+        // The string table moved past the data, as many entries as `ids`, each naming it.
+        let table = d.len();
+        for _ in 0..ids {
+            d.extend_from_slice(&(long as u32).to_le_bytes());
+        }
+        put32(d, 0x38, ids);
+        put32(d, 0x3c, table);
+    })
+}
+
+/// The time an encode of `make(units)` takes at 32 and 256 units (the best of three) grows at most
+/// 24 times for 8 times the inputs, or stays under 20 ms: work quadratic in them shows from small
+/// ones (64 times). Not ignored: the units are a few milliseconds.
+fn encode_time_linear(label: &str, make: fn(usize) -> (Vec<u8>, Vec<u8>)) {
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let best = |units: usize| {
+        let (base, new) = make(units);
+        (0..3)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                std::hint::black_box(ndelta::encode_with(&base[..], &new, ndelta::Options::level(1).threads(1)));
+                t.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    let (small, large) = (best(32), best(256));
+    assert!(large <= small * 24 || large < std::time::Duration::from_millis(20), "{label}: {small:?} at 32 units, {large:?} at 256");
+}
+
+/// String IDs repeating one string's offset: the DEX key maps compared it once an ID (council
+/// round 17, Neon M2, Opus2 M2); in time linear in the files.
+#[cfg(feature = "jvm")]
+#[test]
+fn dex_repeated_string_ids_encode_in_time_linear() {
+    encode_time_linear("DEX string IDs of one string", |units| (dex_repeated_strings(256 * units, 256 * units, 0), dex_repeated_strings(256 * units, 256 * units, 1)));
+}

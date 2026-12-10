@@ -276,7 +276,7 @@ struct Planned {
 /// the last position, which the end writes (whether the block is full is not asked then). GNU
 /// gzip's blocks also end where `gzip_stop` says, counting the plain bytes up to one past the
 /// symbol, and with `--rsyncable` after the symbol that holds a sync point.
-#[allow(clippy::disallowed_methods)] // one a planned block, a token at most (the tokens held, 6 bytes each)
+#[allow(clippy::disallowed_methods)] // one a planned block, a token at most (the tokens held, 6 bytes each): a block holds 2^(mem_level+6)-1 symbols but at gzip's ends and --rsyncable sync points, and ndelta writes streams with more than one a 64 bytes in one pass (C24: a block of 24 bytes a token was 4 times the tokens)
 fn plan(plain: &[u8], s: Settings, tokens: &[Token]) -> Vec<Planned> {
     let mut out = Vec::with_capacity(tokens.len() / ((1usize << (s.mem_level + 6)) - 1) + 1);
     out.extend(Plan::new(plain, s, tokens));
@@ -422,7 +422,7 @@ const GROUPS: usize = 64;
 /// groups joined where they share a byte. `serial` (the caller has one thread): one group,
 /// whose blocks are chosen and written in one pass (in groups each block's symbols are counted
 /// and its trees built twice: a third of the time of writing a 32 MB tar's stream).
-#[allow(clippy::disallowed_methods)] // one choice a planned block (`per` a group, its room made first), 64 group starts at most, the output within the room of its size counted (`bit`)
+#[allow(clippy::disallowed_methods)] // one choice a planned block (`per` a group, its room made first; `choices` from the groups' own, whose sum `plan` bounds), 64 group starts at most, the output within the room of its size counted (`bit`), at most 3.5 bytes a plain byte (stored blocks)
 pub(super) fn write<'a, M>(plain: &[u8], s: Settings, tokens: &[Token], (serial, max_out): (bool, usize), map: &M) -> Vec<u8>
 where
     M: Fn(usize, &(dyn Fn(usize) -> Piece<'a> + Sync)) -> Vec<Piece<'a>>,

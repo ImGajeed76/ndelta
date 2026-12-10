@@ -340,11 +340,11 @@ pub(super) fn streams_within(data: &[u8], scan: Scan, threads: usize, known: Opt
     Ok(found)
 }
 
-/// What the candidates a scan of `data` does not take may read and inflate in all: as much as one
-/// of them inflating all the data at deflate's highest ratio (1,032 plain bytes a byte), and
-/// that again.
+/// What the candidates a scan of `data` does not take may read and inflate in all: 16 bytes a byte
+/// of it and 4 MiB (a stream cut short, or past what is left, inflates to its end first; real
+/// data has few such, and they fail early).
 fn most_walked(data: &[u8]) -> usize {
-    data.len().saturating_mul(2 * 1033)
+    data.len().saturating_mul(16).saturating_add(4 << 20)
 }
 
 /// Signatures (where) and the stream found at each (what [`stream_at`] gives with all the
