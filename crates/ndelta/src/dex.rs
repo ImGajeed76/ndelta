@@ -146,29 +146,34 @@ impl<'a> Keys<'a> {
                 let off = usize::try_from(off_u32).ok()?;
                 let (_, start) = uleb(data, off)?;
                 let tail = data.get(start..)?;
-                let len = tail.iter().position(|&b| b == 0)?;
-                scanned = scanned.saturating_add(len.saturating_add(1));
-                if scanned > scan_budget {
-                    return None;
-                }
-                let s = &tail[..len];
+                let s = &tail[..tail.iter().position(|&b| b == 0)?];
                 #[allow(clippy::cast_possible_truncation)]
                 #[allow(clippy::disallowed_methods)] // one a string of the base read (an entry of 4 bytes of it each)
                 str_cache.insert(off_u32, strings.len() as u32);
                 s
             };
+            // Every ID its string's bytes, a repeated offset's too: the maps compare them once an
+            // ID (n IDs of one n-byte string cost n^2; council round 17, Neon M2, Opus2 M2).
+            scanned = scanned.saturating_add(s.len() + 1);
+            if scanned > scan_budget {
+                return None;
+            }
             #[allow(clippy::disallowed_methods)] // within its room: `counts[STRING]`
             strings.push(s);
         }
         let types = (0..t.counts[TYPE])
             .map(|i| u32_at(data, t.entry(TYPE, i)))
             .collect::<Option<Vec<_>>>()?;
+        // Each proto its list's bytes from the budget too: the maps compare them whole as they
+        // are interned (overlapping lists of the new file cost n^2; council round 17, Neon M2).
         let protos = (0..t.counts[PROTO])
             .map(|i| {
                 let e = t.entry(PROTO, i);
                 let off_u32 = u32_at(data, e + 8)?;
                 let off = usize::try_from(off_u32).ok()?;
-                Some((u32_at(data, e + 4)?, off_u32, type_list(data, off)?))
+                let list = type_list(data, off)?;
+                scanned = scanned.saturating_add(list.len());
+                (scanned <= scan_budget).then_some((u32_at(data, e + 4)?, off_u32, list))
             })
             .collect::<Option<Vec<_>>>()?;
         let triple = |space: usize, i: usize| {
@@ -247,9 +252,10 @@ impl Offsets {
     /// in the low) to its new one, the one most often paired with it where there are several
     /// (items shared by several others, as debug info): a run starts at each anchor whose shift
     /// differs from the one before.
+    /// Its lists grow fallibly: `None` where they cannot be held (32-bit targets: 16 bytes an
+    /// offset kept on i686 against 12 an anchor; council round 17, Neon M3).
     #[allow(clippy::cast_possible_truncation)]
-    #[allow(clippy::disallowed_methods)] // encoder: one an anchor found: a step of `Anchors::left` each
-    fn from_anchors(mut anchors: Vec<(u64, u32)>) -> Self {
+    fn from_anchors(mut anchors: Vec<(u64, u32)>) -> Option<Self> {
         anchors.sort_unstable_by_key(|&(a, _)| a);
         let mut kept: Vec<(u64, u64)> = Vec::new();
         for same in anchors.chunk_by(|a, b| a.0 == b.0) {
@@ -260,7 +266,7 @@ impl Offsets {
                         *last = (same[0].0, count);
                     }
                 }
-                _ => kept.push((same[0].0, count)),
+                _ => kept.grown((same[0].0, count)).ok()?,
             }
         }
         let mut runs = Vec::new();
@@ -268,10 +274,10 @@ impl Offsets {
         for (b, n) in kept.into_iter().map(|(a, _)| ((a >> 32) as u32, a as u32)) {
             if n.wrapping_sub(b) != shift {
                 shift = n.wrapping_sub(b);
-                runs.push((b, shift));
+                runs.grown((b, shift)).ok()?;
             }
         }
-        Self(runs, Cell::new(0))
+        Some(Self(runs, Cell::new(0)))
     }
 
     /// Rewrites the u32 offset at `at` in `out` (read in `base`; 0, no item, stays).
@@ -439,7 +445,9 @@ impl<'a> Anchors<'a> {
                     class_methods(base, bo, &mut self.left, |m, code, _, _| full |= base_methods.grown((m, code)).is_err());
                     cached_bo = Some(bo);
                 }
-                if full || self.left.is_none() {
+                // The base's methods paired: a step each, for every class sharing them too (they were
+                // paired again for free: classes x methods; council round 17, Neon H1).
+                if full || !self.spend(base_methods.len() as u64) {
                     self.left = None;
                     break;
                 }
@@ -598,8 +606,10 @@ pub(crate) fn maps(base: &[u8], new: &[u8]) -> Option<Maps> {
         }
     }
     anchors.finish(&maps);
-    maps.1 = Offsets::from_anchors(anchors.found);
-    anchors.left.map(|_| maps)
+    // None where the steps are spent (they were mapped anyway; council round 17, Neon M3).
+    anchors.left?;
+    maps.1 = Offsets::from_anchors(anchors.found)?;
+    Some(maps)
 }
 
 /// Appends the maps: per table a varint count of runs, then per run a varint length and a
@@ -1704,6 +1714,100 @@ mod tests {
             assert_eq!(remapped(&d, &m), remap(&d, &m), "shape {shape}");
             assert_eq!(remap_from(&table, &d, crate::Lim::none(usize::MAX)).as_deref(), Ok(&remap(&d, &m)[..]), "shape {shape}");
         }
+    }
+
+    /// Base classes sharing one class data item of `m` methods (all method 0, with code), each
+    /// matched to a new class of its own with that one method: the base's methods were paired
+    /// again for each class without a step taken (`m * classes` pairs, two offsets found each:
+    /// a 1.1 MB pair asked for 16 GB; council round 17, Neon H1). Past a step a byte of the two
+    /// files there are no maps; two classes have them.
+    #[test]
+    fn base_methods_paired_again_take_their_steps() {
+        for (classes, m, mapped) in [(2usize, 3u64, true), (200, 2000, false)] {
+            let (mut base, class_off) = small_dex(40, classes);
+            let (mut new, new_off) = small_dex(40, classes);
+            let shared = base.len();
+            base.extend_from_slice(&[0, 0]);
+            write_varint(&mut base, m);
+            base.push(0);
+            for _ in 0..m {
+                base.extend_from_slice(&[0, 1, 0x70]);
+            }
+            for c in 0..classes {
+                put(&mut base, class_off + 32 * c, c);
+                put(&mut base, class_off + 32 * c + 24, shared);
+                put(&mut new, new_off + 32 * c, c);
+                let own = new.len();
+                new.extend_from_slice(&[0, 0, 1, 0, 0, 1, 0x70]);
+                put(&mut new, new_off + 32 * c + 24, own);
+            }
+            assert_eq!(maps(&base, &new).is_some(), mapped, "{classes} classes of {m} methods");
+        }
+    }
+
+    /// String IDs repeating one offset take their string's bytes each from the scan's budget,
+    /// as distinct ones do: compared in the maps once an ID, `n` IDs of one `n`-byte string cost
+    /// n^2 (a 2.5 MB pair 20 s; council round 17, Neon M2, Opus2 M2). Past 4 bytes a byte of the
+    /// file there are no maps; a few such IDs have them.
+    #[test]
+    fn repeated_string_ids_take_their_bytes_from_the_budget() {
+        for (ids, mapped) in [(4, true), (4000, false)] {
+            let (n, len) = (40 + ids, 1000);
+            let (mut d, _) = small_dex(n, 1);
+            let long = d.len();
+            d.push(0x80);
+            d.push(0x01);
+            d.extend(core::iter::repeat_n(b'x', len));
+            d.push(0);
+            for i in 40..n {
+                put(&mut d, 0x70 + 4 * i, long);
+            }
+            let mut new = d.clone();
+            new.extend_from_slice(&[0; 4]);
+            assert_eq!(maps(&d, &new).is_some(), mapped, "{ids} IDs");
+        }
+    }
+
+    /// The new file's protos with type lists of their own, overlapping (4 bytes apart in a run
+    /// of one count), take their lists' bytes from a budget as the base's do: each was compared
+    /// whole as it was interned (20,000 protos of 400 KB lists in 720 KB: 8 * 10^9 bytes; council
+    /// round 17, Neon M2, Opus2 M2). Past 4 bytes a byte there are no maps.
+    #[test]
+    fn new_type_lists_take_their_bytes_from_a_budget() {
+        for (protos, mapped) in [(4, true), (2000, false)] {
+            let (base, _) = small_dex(40, 1);
+            let (mut new, _) = small_dex(40, 1);
+            // The new file's protos: a table of its own, each naming a list 4 bytes after the last.
+            let table = new.len();
+            new.resize(table + 12 * protos, 0);
+            put(&mut new, 0x48, protos);
+            put(&mut new, 0x4c, table);
+            let run = new.len();
+            let count = 2 * protos;
+            new.resize(run + 4 * protos + 4 + 2 * count, 0);
+            for at in (run..new.len() - 3).step_by(4) {
+                put(&mut new, at, count);
+            }
+            for i in 0..protos {
+                put(&mut new, table + 12 * i + 8, run + 4 * i);
+            }
+            assert_eq!(maps(&base, &new).is_some(), mapped, "{protos} protos");
+        }
+    }
+
+    /// No offsets are mapped where the anchors' steps are spent (there are no maps then: the
+    /// map's lists, 16 bytes an offset on i686 against the found ones' 12, were made anyway and
+    /// grew infallibly; council round 17, Neon M3), and the map's lists grow fallibly.
+    #[cfg(feature = "std")]
+    #[test]
+    fn offsets_are_mapped_only_with_steps_left_and_fallibly() {
+        use crate::grow::faults;
+        let found = alloc::vec![(1u64 << 32 | 2, 1), (3u64 << 32 | 5, 1)];
+        assert_eq!(Offsets::from_anchors(found.clone()).map(|o| o.0), Some(alloc::vec![(1, 1), (3, 2)]));
+        faults::fail(0);
+        let refused = Offsets::from_anchors(found).is_none();
+        faults::fail(usize::MAX);
+        assert!(refused);
     }
 
     /// The anchors' growths (offsets found, methods and entries keyed) are fallible: failing any

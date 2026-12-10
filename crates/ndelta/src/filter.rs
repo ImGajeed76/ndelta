@@ -1036,9 +1036,14 @@ impl Relocated {
         let addr = usize::try_from(field(0)).ok()?;
         let k = self.sections.partition_point(|s| s.0 <= addr).checked_sub(1)?;
         let (start, offset, size) = self.sections[k];
-        let at = offset + (addr - start);
-        let end = at.checked_add(8)?;
-        (addr - start <= size.checked_sub(8)? && at >= self.last && (end <= self.headers.0 || at >= self.headers.1))
+        // Within the section first, whose offset and size the data holds: then the word's offset
+        // cannot overflow (an address near 2^64 did in overflow-checked builds; council round 17,
+        // Opus2 L1).
+        if addr - start > size.checked_sub(8)? {
+            return None;
+        }
+        let (at, end) = (offset + (addr - start), offset + (addr - start) + 8);
+        (at >= self.last && (end <= self.headers.0 || at >= self.headers.1))
             .then(|| {
                 self.last = end;
                 at
@@ -1169,7 +1174,7 @@ fn unwind_tables(data: &(impl Bytes + ?Sized)) -> Option<Unwind> {
 
 /// Whether `data` is an ELF64 file with enough unwind table entries for the unwind filter.
 fn has_unwind(data: &[u8]) -> bool {
-    unwind_tables(data).is_some_and(|u| u.entries >= UNWIND_MIN_ENTRIES && frames_hold(u.frames))
+    unwind_tables(data).is_some_and(|u| u.entries >= UNWIND_MIN_ENTRIES && unwind_holds(u))
 }
 
 /// Rewrites the unwind tables of an ELF64 file ([`unwind_tables`]) so that functions that only
@@ -2132,6 +2137,14 @@ const fn frames_hold(frames: (usize, usize)) -> bool {
     frames.1 - frames.0 <= isize::MAX.unsigned_abs() / 2
 }
 
+/// Whether [`unwind_in`]'s tables for `u` fit in what a `Vec` holds: [`frames_hold`], and its
+/// keys of `.eh_frame_hdr`'s table, 8 bytes an entry doubled as they grow (on 32-bit targets a
+/// table past 1 GiB was not counted, and its keys aborted the in-place filter; council round 17,
+/// Opus2 M3).
+const fn unwind_holds(u: Unwind) -> bool {
+    frames_hold(u.frames) && u.entries <= isize::MAX.unsigned_abs() / 16
+}
+
 /// [`frames_hold`] of a Mach-O image's `__eh_frame`, if it has one.
 fn macho_frames_hold(m: &MachoUnwind) -> bool {
     m.frames.is_none_or(|f| frames_hold((f.0, f.1)))
@@ -2210,7 +2223,7 @@ impl Choice {
         let holds = data.len() <= TABLES_HELD
             || match table_filter(self.filter) {
                 MACHO_TABLES => macho_unwind_tables(data).is_none_or(|m| macho_frames_hold(&m) && info_holds(&data[m.info.0..m.info.1], !forward)),
-                ELF_TABLES => unwind_tables(data).is_none_or(|u| frames_hold(u.frames)),
+                ELF_TABLES => unwind_tables(data).is_none_or(unwind_holds),
                 PE_UNWIND => pdata_range(data).is_none_or(|(s, e)| pdata_holds(e - s)),
                 _ => true,
             };
@@ -2433,6 +2446,28 @@ pub(crate) fn write(choice: Choice, out: &mut Vec<u8>) {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
 mod tests {
+    /// An `.eh_frame_hdr` table past what its keys hold, 16 bytes an entry as they grow, does not
+    /// hold (council round 17, Opus2 M3: only `.eh_frame` was counted).
+    #[test]
+    fn unwind_tables_past_what_their_keys_hold_do_not_hold() {
+        let most = isize::MAX.unsigned_abs() / 16;
+        let u = |entries| Unwind { table: 0, entries, table_addr: 0, frames: (0, 8), frames_addr: 0 };
+        assert!(unwind_holds(u(most)) && !unwind_holds(u(most + 1)));
+    }
+
+    /// A RELA entry's address near 2^64 is no word, in overflow-checked builds too (it panicked
+    /// adding it to its section's offset; council round 17, Opus2 L1).
+    #[test]
+    fn relocations_near_2_64_are_no_word() {
+        let mut words = Relocated { kind: 8, sections: alloc::vec![(0, 16, 64)], headers: (0, 0), last: 0 };
+        let mut entry = [0u8; 24];
+        entry[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+        entry[8] = 8;
+        assert_eq!(words.word(&entry), None);
+        entry[..8].copy_from_slice(&8u64.to_le_bytes());
+        assert_eq!(words.word(&entry), Some(24));
+    }
+
     use super::*;
 
     struct Rng(u64);

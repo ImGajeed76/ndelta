@@ -1486,8 +1486,9 @@ fn all_cuts(data: &[u8]) -> Vec<Cut> {
 
 /// All cuts of `data`, increasing; [`Full`] where they cannot be held ([`cuts_in`]).
 fn all_cuts_held(data: &[u8]) -> Result<Vec<Cut>, Full> {
-    #[allow(clippy::disallowed_methods)] // a sixteenth of the data
-    let mut out = Vec::with_capacity(data.len() / 16 + 1);
+    // Fallibly: 16 bytes a cut on wasm32/arm32, past what a `Vec` holds from 2 GiB of data on
+    // (council round 17, Neon L1).
+    let mut out = crate::grow::with_room(data.len() / 16 + 1)?;
     cuts_in(data, 0, data.len(), &mut out)?;
     Ok(out)
 }
@@ -1653,6 +1654,18 @@ fn layered(backs: &[usize], inner: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
 mod tests {
+    /// The cuts' first room is made fallibly (council round 17, Neon L1: `with_capacity`, past what
+    /// a `Vec` holds on wasm32/arm32 from 2 GiB of data on).
+    #[cfg(feature = "std")]
+    #[test]
+    fn the_cuts_first_room_is_fallible() {
+        crate::grow::faults::fail(0);
+        // No cuts: the room is the only growth.
+        let cuts = all_cuts_held(b"");
+        crate::grow::faults::fail(usize::MAX);
+        assert!(cuts.is_err());
+    }
+
     /// Versions joined past what a `Vec` holds are too large (32-bit targets: two of 1.1 GiB
     /// grew the join to 2.2 GiB and panicked with "capacity overflow"; council round 14 sweep).
     /// 2.2 GiB of address space: run alone (`--ignored`).
