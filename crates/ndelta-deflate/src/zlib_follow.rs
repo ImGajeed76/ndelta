@@ -449,6 +449,7 @@ fn follow_part<'a, const COUNT: bool>(plain: &'a [u8], s: Settings, base: &Follo
     let (mut from, mut own_from) = (start, start);
     // No join is tried before this position (a change, or an exception, is not passed yet).
     let mut try_from = start;
+    let mut compared = Compared::default();
     loop {
         let at = part.runner.origin + part.runner.strstart;
         if at >= stop {
@@ -469,7 +470,7 @@ fn follow_part<'a, const COUNT: bool>(plain: &'a [u8], s: Settings, base: &Follo
                 let agreed = at - common_back(&plain[..at], &base.plain[..q], w);
                 let next = if check.is_some() { None } else { next_exception.peek().copied() };
                 let made = part.tokens.len();
-                let (end, next_try, wrong) = follow(plain, base, j, (at, agreed, stop), &mut part.tokens, check.as_mut(), next);
+                let (end, next_try, wrong) = follow(plain, base, j, (at, agreed, stop), &mut part.tokens, (check.as_mut(), next), &mut compared);
                 part.note(at, made);
                 if let Some(y) = wrong {
                     #[allow(clippy::cast_possible_truncation)]
@@ -503,11 +504,16 @@ fn follow_part<'a, const COUNT: bool>(plain: &'a [u8], s: Settings, base: &Follo
 /// where it has been (from `agreed`) or from the same bytes as the base's, and they are the
 /// stream's (`check`) or the next exception (`exception`) is not reached, up to the end of the
 /// last copy: where they end, where a join may next be tried, and the exception if one
-/// stopped them.
+/// stopped them. What is compared ahead is kept in `compared` for the next join on the same
+/// diagonal.
 #[allow(clippy::disallowed_methods)] // a part's tokens, fresh copies and exceptions: one part of a stream held at most
-fn follow(plain: &[u8], base: &Following<'_>, first: usize, (at, agreed, stop): (usize, usize, usize), tokens: &mut Vec<Token>, mut check: Option<&mut Check<'_>>, exception: Option<usize>) -> (usize, usize, Option<usize>) {
+fn follow(plain: &[u8], base: &Following<'_>, first: usize, (at, agreed, stop): (usize, usize, usize), tokens: &mut Vec<Token>, (mut check, exception): (Option<&mut Check<'_>>, Option<usize>), compared: &mut Compared) -> (usize, usize, Option<usize>) {
     let base_at = base.starts[first] as usize;
     let (text, end) = (base.plain, plain.len());
+    let diagonal = base_at.wrapping_sub(at);
+    if compared.diagonal != diagonal || compared.from > at || compared.same < at {
+        *compared = Compared { diagonal, from: at, same: at, differs: usize::MAX };
+    }
     let start = tokens.len();
     // plain[at..same] is text[base_at..base_at + same - at].
     let mut same = at;
@@ -524,7 +530,7 @@ fn follow(plain: &[u8], base: &Following<'_>, first: usize, (at, agreed, stop): 
         while same < need && !differs {
             let from = base_at + same - at;
             let len = CHUNK.min(end - same).min(text.len() - from);
-            let m = common(&plain[same..same + len], &text[from..from + len]);
+            let m = compared.common(plain, text, (same, from, len));
             same += m;
             differs = m < len || len == 0;
         }
@@ -570,6 +576,39 @@ fn follow(plain: &[u8], base: &Following<'_>, first: usize, (at, agreed, stop): 
         None => pos,
     };
     (last.1, next_try.max(last.1), wrong)
+}
+
+/// What [`follow`] compared of `plain` and the base's text on one diagonal (the base's position
+/// less the plain's): from `from` the same to `same` and, if found, differing at `differs`.
+/// Each follow compared a chunk ahead again from where it joined: with a join tried at each byte
+/// (an exception at each), 4,096 bytes compared a byte (C25, sweep W158).
+#[derive(Default)]
+struct Compared {
+    diagonal: usize,
+    from: usize,
+    same: usize,
+    differs: usize,
+}
+
+impl Compared {
+    /// The bytes of `plain` from `at` (`len` of them) the same as the base's `text` from
+    /// `base_at`, as `common` counts them, from what is known first.
+    #[inline(never)]
+    fn common(&mut self, plain: &[u8], text: &[u8], (at, base_at, len): (usize, usize, usize)) -> usize {
+        if self.differs < at + len {
+            return self.differs - at;
+        }
+        // The same from `from` to `same`, which is `at` or past it.
+        let known = self.same.min(at + len);
+        #[cfg(test)]
+        tests::COMPARED.fetch_add(at + len - known, core::sync::atomic::Ordering::Relaxed);
+        let m = known - at + common(&plain[known..at + len], &text[base_at + known - at..base_at + len]);
+        if m < len {
+            self.differs = at + m;
+        }
+        self.same = self.same.max(at + m);
+        m
+    }
 }
 
 /// The size of the pieces of a text of `len` bytes.
@@ -705,4 +744,46 @@ where
     let followed = follow_in_windows::<false, _>(plain, s, base, (None, exceptions), width, &map)?;
     let out = write(plain, s, &followed.tokens, (serial, max_out), &map);
     (out.len() <= max_out).then_some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use crate::inflate::inflate_packed;
+    use crate::zlib::{Strategy, Tool, deflate};
+
+    /// Bytes [`follow`] compares (with its memo, those it does not know yet).
+    pub(super) static COMPARED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+    /// Joins tried at each token, each stopped at once (an exception there, as a decoder's delta
+    /// may name), compare each byte about once: each compared a chunk of 4,096 bytes ahead again
+    /// (C25, sweep W158). What each gives is as without what the others compared.
+    #[test]
+    fn joins_tried_at_each_token_compare_each_byte_about_once() {
+        let mut r = 0x9e37_79b9_7f4a_7c15u64;
+        let mut text = Vec::new();
+        while text.len() < 200_000 {
+            r ^= r << 13;
+            r ^= r >> 7;
+            r ^= r << 17;
+            text.extend_from_slice(["lorem ", "ipsum ", "dolor ", "sit ", "amet, ", "elit "][(r % 6) as usize].as_bytes());
+        }
+        let s = Settings { level: 6, mem_level: 8, window_bits: 15, strategy: Strategy::Default, tool: Tool::Zlib };
+        let base = Following::new(&text, inflate_packed(&deflate(&text, s), 1 << 23).expect("own stream")).expect("its tokens");
+        COMPARED.store(0, core::sync::atomic::Ordering::Relaxed);
+        let mut shared = Compared::default();
+        for j in AGREE..base.starts.len() - 1 {
+            let at = base.starts[j] as usize;
+            let mut tokens = Vec::new();
+            let memo = &mut shared;
+            let got = follow(&text, &base, j, (at, 0, text.len()), &mut tokens, (None, Some(at)), memo);
+            let mut alone = Compared::default();
+            let before = COMPARED.load(core::sync::atomic::Ordering::Relaxed);
+            assert_eq!(got, follow(&text, &base, j, (at, 0, text.len()), &mut Vec::new(), (None, Some(at)), &mut alone), "{at}");
+            COMPARED.store(before, core::sync::atomic::Ordering::Relaxed);
+        }
+        let compared = COMPARED.load(core::sync::atomic::Ordering::Relaxed);
+        assert!(compared <= 2 * text.len(), "{compared} bytes compared for {}", text.len());
+    }
 }

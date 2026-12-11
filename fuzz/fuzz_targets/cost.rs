@@ -5,7 +5,8 @@
 //! fixed allowance) at one of two steps: work quadratic in the input grows 64 times at both. The shapes are where many
 //! records, pieces or signatures point at the same data and each was processed again (council
 //! rounds 16 and 17: DEX anchors and key maps, overlapping candidates of the container scan,
-//! gzip names without their NUL, ARM64 code ranges named many times), up to about 256 KB; each is
+//! gzip names without their NUL, ARM64 code ranges named many times; C25: zstd raw blocks holding the
+//! next frame, words of one key, PE `FuncInfo`s naming one map), up to about 256 KB; each is
 //! also decoded as the base of a container delta (its scan). A ratio, not a count a byte: the
 //! fuzzing build's instrumentation multiplies the counts (about 25 times), not their growth.
 //! Calibration: no real pair's work grew past it (C24 report).
@@ -103,7 +104,7 @@ fn pe(infos: usize, entries: usize) -> Vec<u8> {
 }
 
 /// The shapes [`shape`] makes.
-const KINDS: u8 = 7;
+const KINDS: u8 = 9;
 
 /// A pair of one of the shapes at about `size` bytes, `a` and `b` its two free parameters.
 fn shape(kind: u8, size: usize, a: usize, b: usize) -> (Vec<u8>, Vec<u8>) {
@@ -213,6 +214,29 @@ fn shape(kind: u8, size: usize, a: usize, b: usize) -> (Vec<u8>, Vec<u8>) {
                 new[k] ^= 1;
             }
             (d, new)
+        }
+        // zstd frames each with a raw block holding the next frame's header, whose next block it
+        // is, the last cut short (C25).
+        7 => {
+            let unit = [0x28, 0xb5, 0x2f, 0xfd, 0, 0, 6 << 3, 0, 0];
+            let base = unit.repeat((size / unit.len()).max(1));
+            let mut new = base.clone();
+            new.extend_from_slice(&[a as u8, b as u8]);
+            (base, new)
+        }
+        // Text of distinct words with the same first and last eight bytes and length (C25).
+        8 => {
+            let words = |step: usize| {
+                let mut text = Vec::new();
+                for k in 0..size / 21 {
+                    let m = (k * step) % (size / 42).max(1);
+                    text.extend_from_slice(b"aaaaaaaa");
+                    text.extend([m / 17_576, m / 676 % 26, m / 26 % 26, m % 26].map(|d| b'a' + d as u8));
+                    text.extend_from_slice(b"zzzzzzzz ");
+                }
+                text
+            };
+            (words(1 + a % 7), words(1 + b % 5))
         }
         // A PE image whose `FuncInfo`s all name one IP-to-state map (C25).
         _ => {

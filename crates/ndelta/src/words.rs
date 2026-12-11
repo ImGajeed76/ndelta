@@ -97,6 +97,21 @@ fn key(text: &[u8], s: usize, e: usize) -> u64 {
     (h ^ h >> 29) | 1 << 63
 }
 
+/// The key [`Table`] files the word `text[s..e]` of key `k` ([`key`]) under: a word of more than
+/// 16 bytes with its other bytes mixed in. Words of one [`key`] (their first and last eight bytes
+/// and length) were compared with each other on every lookup, time quadratic in them (C25, sweep
+/// W145). Its value moves a word in the table only.
+#[inline]
+fn whole(text: &[u8], (s, e): (usize, usize), k: u64) -> u64 {
+    if e - s <= 16 { k } else { whole_long(text, (s, e), k) }
+}
+
+/// [`whole`] of a word of more than 16 bytes (out of line: few are).
+#[inline(never)]
+fn whole_long(text: &[u8], (s, e): (usize, usize), k: u64) -> u64 {
+    (s + 8..e - 8).step_by(8).fold(k, |h, at| (h ^ load(text, at)).wrapping_mul(HASH_MUL).rotate_left(29) | 1 << 63)
+}
+
 #[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "sse2"))))]
 const ONES: u64 = u64::MAX / 255;
 #[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "sse2"))))]
@@ -468,7 +483,7 @@ impl<'a> Dict<'a> {
             base,
             #[inline(always)]
             |at, end| {
-                let k = key(base, at, end);
+                let k = whole(base, (at, end), key(base, at, end));
                 let index = match table.find(base, base, (at, end), k) {
                     Ok(index) => {
                         table.entries[index].count += 1;
@@ -586,7 +601,7 @@ impl<'a> Dict<'a> {
     /// The entry of the word `text[s..e]`, if the base has it.
     #[inline]
     fn entry(&self, text: &[u8], s: usize, e: usize) -> Option<&Entry> {
-        self.table.find(self.base, text, (s, e), key(text, s, e)).ok().map(|k| &self.table.entries[k])
+        self.table.find(self.base, text, (s, e), whole(text, (s, e), key(text, s, e))).ok().map(|k| &self.table.entries[k])
     }
 
     /// `text` with the dictionary's words replaced by their codes and code bytes escaped.
@@ -860,7 +875,7 @@ fn fresh_words(dict: &Dict<'_>, new: &[u8]) -> (usize, usize) {
         let k = key(new, s, e);
         let (a, b) = probes(prev, mixed(k));
         let seen = filter[(a >> 6) as usize] & (1 << (a & 63)) != 0 && filter[(b >> 6) as usize] & (1 << (b & 63)) != 0;
-        if !seen && dict.table.find(base, new, (s, e), k).is_ok_and(|k| dict.table.entries[k].code_len > 0) {
+        if !seen && dict.table.find(base, new, (s, e), whole(new, (s, e), k)).is_ok_and(|k| dict.table.entries[k].code_len > 0) {
             fresh += 1;
         }
         prev = mixed(k);
@@ -979,6 +994,38 @@ mod tests {
         }
         table
     };
+
+    /// `n` distinct words of 20 bytes with the same first and last eight bytes, each twice.
+    fn alike_words(n: usize) -> Vec<u8> {
+        let mut text = Vec::new();
+        for k in 0..2 * n {
+            let m = k % n;
+            text.extend_from_slice(b"aaaaaaaa");
+            #[allow(clippy::cast_possible_truncation)]
+            text.extend([m / 17_576, m / 676 % 26, m / 26 % 26, m % 26].map(|d| b'a' + d as u8));
+            text.extend_from_slice(b"zzzzzzzz ");
+        }
+        text
+    }
+
+    /// Words of one [`key`] are filed apart ([`whole`]): their dictionary in time linear in them
+    /// (each lookup compared the word with all before of its key: 32,768 such took seconds; C25,
+    /// sweep W145), each word its own entry.
+    #[test]
+    fn words_of_one_key_are_found_in_linear_time() {
+        let text = alike_words(64);
+        let (dict, _) = Dict::new(&text).unwrap();
+        assert_eq!(dict.table.entries.len(), 64);
+        assert!(dict.table.entries.iter().all(|e| e.count == 2));
+        let time = |n: usize| {
+            let text = alike_words(n);
+            let start = std::time::Instant::now();
+            let _ = Dict::within(&text, usize::MAX);
+            start.elapsed()
+        };
+        let (one, eight) = ((0..3).map(|_| time(4096)).min().unwrap(), (0..3).map(|_| time(32_768)).min().unwrap());
+        assert!(eight.as_nanos() <= 8 * one.as_nanos() + 20_000_000, "{one:?} for 4,096 words, {eight:?} for 32,768");
+    }
 
     #[test]
     fn masks_agree() {

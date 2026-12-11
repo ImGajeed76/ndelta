@@ -714,10 +714,10 @@ fn stream_at(
     let mut hit = false;
     let (found, most) = if scan.xz && data[i..].starts_with(XZ_MAGIC) {
         let most = MAX_XZ_PLAIN.min(left);
-        (xz_inflate(&data[i..], most.min(cap), &mut hit).map(|(len, plain)| other(len, plain, Kind::Xz)), most)
+        (xz_inflate(&data[i..], most.min(cap), (&mut hit, walked)).map(|(len, plain)| other(len, plain, Kind::Xz)), most)
     } else if scan.zstd && data[i..].starts_with(ZSTD_MAGIC) {
         let most = MAX_XZ_PLAIN.min(left);
-        (zstd_inflate(&data[i..], most.min(cap), &mut hit).map(|(len, plain)| other(len, plain, Kind::Zstd)), most)
+        (zstd_inflate(&data[i..], most.min(cap), (&mut hit, walked)).map(|(len, plain)| other(len, plain, Kind::Zstd)), most)
     } else if scan.png && data[i..].starts_with(b"IDAT") {
         let most = stream_max.min(left);
         (png_stream_at(data, i, most.min(cap), idat, joined, (&mut hit, walked)), most)
@@ -758,6 +758,46 @@ mod tests {
         for threads in [1, 4] {
             assert_eq!(streams_within(&chained_headers(16), Scan::default(), threads, None, &[], usize::MAX).map(|s| s.len()), Ok(0));
             assert_eq!(streams_within(&chained_headers(1 << 13), Scan::default(), threads, None, &[], usize::MAX).map(|s| s.len()), Err(Error::TooLarge), "{threads} threads");
+        }
+    }
+
+    /// `units` xz streams (`xz`) or zstd frames, each with an uncompressed chunk or raw block
+    /// holding the next one's headers, whose next chunk or block it is, the last cut short: each
+    /// candidate decodes all after it and fails.
+    fn chained_streams(units: usize, xz: bool) -> Vec<u8> {
+        let unit = if xz {
+            let mut unit = vec![0xfd, b'7', b'z', b'X', b'Z', 0, 0, 0];
+            unit.extend_from_slice(&crc32(&[&[0, 0]]).to_le_bytes());
+            let block = [2, 0, 0x21, 1, 0, 0, 0, 0];
+            unit.extend_from_slice(&block);
+            unit.extend_from_slice(&crc32(&[&block]).to_le_bytes());
+            unit.extend_from_slice(&[1, 0, 23]);
+            unit
+        } else {
+            vec![0x28, 0xb5, 0x2f, 0xfd, 0, 0, 6 << 3, 0, 0]
+        };
+        unit.repeat(units)
+    }
+
+    /// Failed xz and zstd candidates count what they decoded into the walk ([`most_walked`]), on
+    /// any number of threads: candidates inside another's uncompressed chunks or raw blocks
+    /// decoded the rest each, time quadratic in it (C25, sweep W168); a few such are as before.
+    #[test]
+    fn xz_and_zstd_candidates_walking_each_other_are_too_large() {
+        for xz in [true, false] {
+            let scan = Scan { xz, zstd: !xz, ..Scan::default() };
+            for threads in [1, 4] {
+                assert_eq!(streams_within(&chained_streams(16, xz), scan, threads, None, &[], usize::MAX).map(|s| s.len()), Ok(0));
+                assert_eq!(streams_within(&chained_streams(1 << 13, xz), scan, threads, None, &[], usize::MAX).map(|s| s.len()), Err(Error::TooLarge), "xz {xz}, {threads} threads");
+            }
+            let time = |units: usize| {
+                let data = chained_streams(units, xz);
+                let start = std::time::Instant::now();
+                let _ = streams_within(&data, scan, 1, None, &[], usize::MAX);
+                start.elapsed()
+            };
+            let (one, eight) = ((0..3).map(|_| time(1 << 10)).min().expect("three runs"), (0..3).map(|_| time(1 << 13)).min().expect("three runs"));
+            assert!(eight.as_nanos() <= 8 * one.as_nanos() + 20_000_000, "xz {xz}: {one:?} for 1,024 units, {eight:?} for 8,192");
         }
     }
 

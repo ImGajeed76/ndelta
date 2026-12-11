@@ -5,28 +5,42 @@ use super::*;
 
 /// Decodes the xz stream at the start of `data`: the bytes it takes and its plain text, if it
 /// is a complete stream of at most `limit` bytes of plain text; `over` set where it holds more.
+/// What it decoded where it is none is added to `walked` (C25, sweep W168: candidates inside an
+/// uncompressed chunk decoded the rest again each, time quadratic in it).
 #[cfg(feature = "xz")]
-pub(super) fn xz_inflate(data: &[u8], limit: usize, over: &mut bool) -> Option<(usize, Vec<u8>)> {
-    ndelta_xz::decode_within(data, limit, over)
+pub(super) fn xz_inflate(data: &[u8], limit: usize, (over, walked): (&mut bool, &mut usize)) -> Option<(usize, Vec<u8>)> {
+    let mut plain = Vec::new();
+    let len = ndelta_xz::decode_into(data, limit, over, &mut plain);
+    walked_on(len, plain, walked)
 }
 
 #[cfg(not(feature = "xz"))]
-pub(super) fn xz_inflate(_: &[u8], _: usize, _: &mut bool) -> Option<(usize, Vec<u8>)> {
+pub(super) fn xz_inflate(_: &[u8], _: usize, _: (&mut bool, &mut usize)) -> Option<(usize, Vec<u8>)> {
     None
 }
 
 /// Decodes the zstd frame at the start of `data`: the bytes it takes and its content, if it is
-/// a complete frame of at most `limit` bytes of content; `over` set where it holds more.
+/// a complete frame of at most `limit` bytes of content; `over` set where it holds more. What it
+/// decoded where it is none is added to `walked` (as [`xz_inflate`]: raw blocks).
 #[cfg(feature = "zstd")]
-pub(super) fn zstd_inflate(data: &[u8], limit: usize, over: &mut bool) -> Option<(usize, Vec<u8>)> {
+pub(super) fn zstd_inflate(data: &[u8], limit: usize, (over, walked): (&mut bool, &mut usize)) -> Option<(usize, Vec<u8>)> {
     let mut plain = Vec::new();
-    let len = ndelta_zstd::decode_frame(data, limit, &mut plain).map_err(|e| *over |= e == ndelta_zstd::Error::TooLarge).ok()?;
-    Some((len, plain))
+    let len = ndelta_zstd::decode_frame(data, limit, &mut plain).map_err(|e| *over |= e == ndelta_zstd::Error::TooLarge).ok();
+    walked_on(len, plain, walked)
 }
 
 #[cfg(not(feature = "zstd"))]
-pub(super) fn zstd_inflate(_: &[u8], _: usize, _: &mut bool) -> Option<(usize, Vec<u8>)> {
+pub(super) fn zstd_inflate(_: &[u8], _: usize, _: (&mut bool, &mut usize)) -> Option<(usize, Vec<u8>)> {
     None
+}
+
+/// The stream of `len` bytes decoded to `plain`, or none, `plain`'s length then added to `walked`.
+#[cfg(any(feature = "xz", feature = "zstd"))]
+fn walked_on(len: Option<usize>, plain: Vec<u8>, walked: &mut usize) -> Option<(usize, Vec<u8>)> {
+    if len.is_none() {
+        *walked = walked.saturating_add(plain.len());
+    }
+    Some((len?, plain))
 }
 
 /// The libzstd releases whose frames are rebuilt, by the byte that names them.

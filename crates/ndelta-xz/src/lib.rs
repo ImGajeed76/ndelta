@@ -198,8 +198,18 @@ pub fn decode(data: &[u8], limit: usize) -> Option<(usize, Vec<u8>)> {
 /// As [`decode`], setting `over` where the stream's contents run past `limit` (an LZMA2 chunk
 /// would take them past it), not where they are otherwise invalid.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn decode_within(data: &[u8], limit: usize, over: &mut bool) -> Option<(usize, Vec<u8>)> {
+    let mut out = Vec::new();
+    Some((decode_into(data, limit, over, &mut out)?, out))
+}
+
+/// [`decode_within`] into `out` (empty), which holds what was decoded where the stream is none
+/// (a scan counts it: a candidate that is no stream was decoded again from each one inside it).
+#[doc(hidden)]
+#[must_use]
+#[inline(never)]
+#[allow(clippy::too_many_lines)]
+pub fn decode_into(data: &[u8], limit: usize, over: &mut bool, out: &mut Vec<u8>) -> Option<usize> {
     let header = data.get(..12)?;
     if header[..6] != HEADER_MAGIC || header[6] != 0 || header[7] > 0x0f {
         return None;
@@ -209,7 +219,6 @@ pub fn decode_within(data: &[u8], limit: usize, over: &mut bool) -> Option<(usiz
     }
     let check = header[7];
     let check_len = check_size(check);
-    let mut out = Vec::new();
     let mut at = 12;
     let mut blocks = 0u64;
     loop {
@@ -248,7 +257,7 @@ pub fn decode_within(data: &[u8], limit: usize, over: &mut bool) -> Option<(usiz
         }
         at += header_len;
         let start = out.len();
-        let used = decode::Lzma2Decoder::new().decode(data.get(at..)?, &mut out, limit, over)?;
+        let used = decode::Lzma2Decoder::new().decode(data.get(at..)?, out, limit, over)?;
         if compressed_size.is_some_and(|c| c != used as u64)
             || uncompressed_size.is_some_and(|u| u != (out.len() - start) as u64)
         {
@@ -306,7 +315,7 @@ pub fn decode_within(data: &[u8], limit: usize, over: &mut bool) -> Option<(usiz
     {
         return None;
     }
-    Some((at + 12, out))
+    Some(at + 12)
 }
 
 /// The bytes the LZMA2 data at `start` of `data` takes and the bytes it decodes to, from its
