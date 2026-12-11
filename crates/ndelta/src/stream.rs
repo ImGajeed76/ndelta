@@ -1247,8 +1247,8 @@ fn decode_filtered(
     let (segment, parts, read) = crate::segment_entries(base.len(), &inner[used..], size);
     // Where its tables hold, the caller's base filtered or the process aborted, never left part
     // filtered (it was refused part rewritten; council round 16, Opus L1), as `decode_one_mut`.
-    choice.holds(base, true).map_err(invalid)?;
     let scratch = lim.take(choice.scratch(base, lim)).map_err(invalid)?;
+    choice.holds(base, 0, true).map_err(invalid)?;
     choice.apply_held(base, 0, true);
     drop(scratch);
     let filtered = crate::Filtered::new(base, |base| choice.apply_held(base, 0, false), lim);

@@ -246,11 +246,11 @@ pub(crate) fn decode_one_mut(base: &mut [u8], delta: &[u8], lim: Lim<'_>) -> Res
         if filter::in_place(choice.filter) && inner.first().is_some_and(|&b| is_core(b)) {
             #[cfg(ndelta_knobs)]
             let base_len = base.len();
-            // Where its tables hold (C20 sweep N3): then it is not left part rewritten.
-            choice.holds(base, true)?;
             // The filter's scratch, held while the base is filtered: it is undone (and its scratch
             // made again) once the inner delta is decoded.
             let held = lim.hold(choice.scratch(base, lim))?;
+            // Where its tables hold (C20 sweep N3): then it is not left part rewritten.
+            choice.holds(base, 0, true)?;
             choice.apply_held(base, 0, true);
             let filtered = Filtered::new(base, |base| choice.apply_held(base, 0, false), held.lim(lim.out));
             let out = decode_one(&filtered, inner, filtered.lim(lim.out));

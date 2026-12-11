@@ -490,7 +490,6 @@ pub(crate) struct PeLayout {
     sections: Vec<PeSection>,
     pdata: (usize, usize),
     fixed: Vec<(usize, usize)>,
-    #[cfg_attr(not(feature = "std"), allow(dead_code))] // streamed undoing (std) only
     span: (usize, usize),
 }
 
@@ -502,6 +501,14 @@ impl PeLayout {
         let at = s.raw + (rva - s.address) as usize;
         let end = at.checked_add(len)?;
         (end <= s.raw + s.raw_size && end <= self.pdata.1).then_some(at)
+    }
+
+    /// Whether the sections are few enough for the lookups [`PeLayout::at`] makes, each walking
+    /// them: a few for each entry of the exception table, their count times the entries' within
+    /// the span. Real images have tens of sections; 65,535 made each lookup walk them all (C25,
+    /// Opus2 M1).
+    fn few(&self) -> bool {
+        self.sections.len().saturating_mul((self.pdata.1 - self.pdata.0) / 12) <= self.span.1 - self.span.0
     }
 }
 
@@ -594,7 +601,7 @@ fn relative_nonzero(word: &mut [u8; 4], base: u32, forward: bool) {
 /// must be as it is unfiltered.
 pub(crate) fn pe_unwound(data: &mut [u8], forward: bool) -> Result<(), Full> {
     match pe_layout(data) {
-        Some(layout) => pe_unwind_in(data, 0, &layout, forward),
+        Some(layout) => pe_unwind_in(data, 0, &layout, (forward, false), usize::MAX).map(drop),
         None => Ok(()),
     }
 }
@@ -613,13 +620,22 @@ type PeInfo = (usize, u32, u32);
 struct Pieces(Vec<u64>, usize);
 
 impl Pieces {
-    /// The ranges of `keys` ([`Pieces::key`]), each once if `once`.
+    /// The ranges of `keys` ([`Pieces::key`]), each once if `once`, else each at most twice: a
+    /// third copy changes no answer (one equal to the range asked about is set aside, the other
+    /// overlaps it), and copies of one range made every query near it walk them all (records
+    /// at one file offset through many sections; C25, sweep W038).
     #[inline(never)]
     fn new(mut keys: Vec<u64>, once: bool) -> Self {
         sort_by_high(&mut keys);
-        if once {
-            keys.dedup();
+        let copies = 2 - usize::from(once);
+        let mut kept = 0;
+        for k in 0..keys.len() {
+            if kept < copies || keys[k] != keys[kept - copies] {
+                keys[kept] = keys[k];
+                kept += 1;
+            }
         }
+        keys.truncate(kept);
         #[allow(clippy::cast_possible_truncation)]
         let longest = keys.iter().map(|&k| k as u32 as usize).max().unwrap_or(0);
         Self(keys, longest)
@@ -653,12 +669,27 @@ impl Pieces {
 /// The scratch [`pe_unwind_in`] takes for each byte of the exception table, a record in 12: a
 /// key and its sort's copy (16 bytes, then 8 while the records are found), the record (32), its
 /// piece's key and that sort's copy (16), the `FuncInfo` it may name, its header's key and copy and
-/// its rewriting (24, 16 and 24 bytes): at most 104 bytes a record live at once.
-pub(crate) const PE_UNWIND_SCRATCH: usize = 9;
+/// its rewriting (24, 16 and 24 bytes): at most 104 bytes a record live at once. Only reading
+/// (`dry`), after the names (C25: 9 before): the record, its piece's key, its `FuncInfo` and
+/// header key (72 bytes), and room for that `FuncInfo`'s ranges, 20 keys of 8 bytes, and their
+/// sort's copy: 392 bytes.
+pub(crate) const PE_UNWIND_SCRATCH: usize = 33;
 
-/// [`pe_unwind`] on `data`, the file from offset `at` on, holding the span of `layout`.
+/// [`pe_unwind`] on `data`, the file from offset `at` on, holding the span of `layout`, the
+/// `FuncInfo`s rewriting at most `left` bytes (`usize::MAX`: any): false where they would rewrite
+/// more (the data left part rewritten) or, with a limit, where its sections are many for its
+/// exception table ([`PeLayout::few`]).
+///
+/// With `dry` (applying it, `forward`) the data is only read, before it is rewritten: too large
+/// where a `FuncInfo` would rewrite its header or maps where another's lie or any range another
+/// reads. Else each is rewritten once, as read then, the span at most in all. N `FuncInfo`s naming
+/// one region rewrote it N times (C25, Opus2 M1); real images hold each `FuncInfo`'s maps apart
+/// (their entries hold the addresses of its function).
 #[allow(clippy::cast_possible_truncation)]
-fn pe_unwind_in(data: &mut [u8], at: usize, layout: &PeLayout, forward: bool) -> Result<(), Full> {
+fn pe_unwind_in(data: &mut [u8], at: usize, layout: &PeLayout, (forward, dry): (bool, bool), mut left: usize) -> Result<bool, Full> {
+    if (dry || left < usize::MAX) && !layout.few() {
+        return Ok(false);
+    }
     let word = |data: &[u8], k: usize| k.checked_sub(at).and_then(|k| u32_at(data, k)).unwrap_or(0);
     // The unwind records by address, each for the first function naming it: file offset, end
     // of the unwind codes, 0 / 8 / 12 bytes of handler or chained entry, the function's start.
@@ -683,47 +714,65 @@ fn pe_unwind_in(data: &mut [u8], at: usize, layout: &PeLayout, forward: bool) ->
     }
     // The FuncInfos the records name (all that could be, protected), each rewritten for the
     // first record naming it (FuncInfos follow their records in address order).
-    // Room for every record's at once (not grown: [`PE_UNWIND_SCRATCH`]).
-    #[allow(clippy::disallowed_methods)] // as many as the records at most, and smaller
-    let mut named: Vec<(u32, usize, u32)> = Vec::with_capacity(records.len());
-    #[allow(clippy::disallowed_methods)] // within the room made
-    named.extend(records.iter().filter(|r| r.2 == 8).filter_map(|r| { let rva = word(data, r.1 + 4); Some((rva, layout.at(rva, 40)?, r.3)) }));
-    #[allow(clippy::disallowed_methods)] // as many as the records at most, and smaller
-    let headers = Pieces::new(named.iter().map(|n| Pieces::key((n.1, n.1 + 40))).collect(), true);
-    let mut last = 0;
-    #[allow(clippy::disallowed_methods)] // as many as the records at most, and smaller
-    let mut infos: Vec<PeInfo> = Vec::with_capacity(named.len());
-    #[allow(clippy::disallowed_methods)] // within the room made
-    infos.extend(named.iter().filter_map(|&(rva, fo, begin)| {
-        let first = rva > last && matches!(word(data, fo), 0x1993_0520..=0x1993_0522);
-        last = last.max(rva);
-        first.then_some((fo, rva, begin))
-    }));
+    let (headers, infos) = {
+        // Room for every record's at once (not grown: [`PE_UNWIND_SCRATCH`]).
+        #[allow(clippy::disallowed_methods)] // as many as the records at most, and smaller
+        let mut named: Vec<(u32, usize, u32)> = Vec::with_capacity(records.len());
+        #[allow(clippy::disallowed_methods)] // within the room made
+        named.extend(records.iter().filter(|r| r.2 == 8).filter_map(|r| { let rva = word(data, r.1 + 4); Some((rva, layout.at(rva, 40)?, r.3)) }));
+        #[allow(clippy::disallowed_methods)] // as many as the records at most, and smaller
+        let headers = Pieces::new(named.iter().map(|n| Pieces::key((n.1, n.1 + 40))).collect(), true);
+        let mut last = 0;
+        #[allow(clippy::disallowed_methods)] // as many as the records at most, and smaller
+        let mut infos: Vec<PeInfo> = Vec::with_capacity(named.len());
+        #[allow(clippy::disallowed_methods)] // within the room made
+        infos.extend(named.iter().filter_map(|&(rva, fo, begin)| {
+            let first = rva > last && matches!(word(data, fo), 0x1993_0520..=0x1993_0522);
+            last = last.max(rva);
+            first.then_some((fo, rva, begin))
+        }));
+        (headers, infos)
+    };
+    // With `dry`, the ranges of each FuncInfo (room for 20 each: the maps and the header), which
+    // must lie apart.
+    let mut ranges = with_room(if dry { infos.len().saturating_mul(20) } else { 0 })?;
+    let mut within = true;
     if forward {
         for &i in &infos {
-            pe_info(data, at, (layout, &pieces, &headers), i, true);
+            within &= pe_info(data, at, (layout, &pieces, &headers), i, (true, &mut left, dry.then_some(&mut ranges)));
         }
-        record_steps(data, at, layout, (&records, &pieces), true);
+        if !dry {
+            record_steps(data, at, layout, (&records, &pieces), true);
+        }
     } else {
         for &i in infos.iter().rev() {
-            pe_info(data, at, (layout, &pieces, &headers), i, false);
+            within &= pe_info(data, at, (layout, &pieces, &headers), i, (false, &mut left, None));
         }
     }
-    Ok(())
+    sort_by_high(&mut ranges);
+    let mut end = 0;
+    for k in ranges {
+        let start = (k >> 32) as usize;
+        within &= k != u64::MAX && start >= end;
+        end = start + (k as u32 as usize);
+    }
+    Ok(within)
 }
 
-/// The `FuncInfo` `info` of [`pe_unwind`] rewritten (`forward`), or back: its map offsets if its
-/// header overlaps no record, no other `FuncInfo` header the records name, nor the fixed ranges;
-/// then, if they lie apart from each other and from all of these, the maps' fields.
+/// The `FuncInfo` `info` of [`pe_unwind`] rewritten (`forward`), or back, taking the bytes it
+/// rewrites from `left`: its map offsets if its header overlaps no record, no other `FuncInfo`
+/// header the records name, nor the fixed ranges; then, if they lie apart from each other and
+/// from all of these, the maps' fields. False past `left`, the maps not rewritten. With `keys`,
+/// nothing is rewritten: the keys of the ranges it reads and may rewrite go there (room made).
 #[allow(clippy::cast_possible_truncation)]
-fn pe_info(data: &mut [u8], at: usize, (layout, records, headers): (&PeLayout, &Pieces, &Pieces), (fo, rva, begin): PeInfo, forward: bool) {
+fn pe_info(data: &mut [u8], at: usize, (layout, records, headers): (&PeLayout, &Pieces, &Pieces), (fo, rva, begin): PeInfo, (forward, left, keys): (bool, &mut usize, Option<&mut Vec<u64>>)) -> bool {
     let word = |data: &[u8], k: usize| k.checked_sub(at).and_then(|k| u32_at(data, k)).unwrap_or(0);
     let fields = |data: &mut [u8], range: (usize, usize), stride: usize, field: usize, base: u32| {
         relative_fields(&mut data[range.0 - at..range.1 - at], (stride, field), base, forward);
     };
     let header = (fo, fo + 40);
     if records.overlap(header, None) || headers.overlap(header, Some(header)) || !apart(&[header], &layout.fixed) {
-        return;
+        return true;
     }
     if !forward {
         fields(data, (fo + 8, fo + 32), 8, 0, rva);
@@ -750,14 +799,22 @@ fn pe_info(data: &mut [u8], at: usize, (layout, records, headers): (&PeLayout, &
     let mut ranges: Vec<(usize, usize)> = maps.iter().map(|m| (m.0, m.1)).collect();
     #[allow(clippy::disallowed_methods)] // 19 at most
     ranges.push(header);
-    if apart(&ranges, &layout.fixed) && !maps.iter().any(|m| records.overlap((m.0, m.1), None) || headers.overlap((m.0, m.1), None)) {
-        for &(start, end, size, field) in maps.iter().filter(|m| m.3 != usize::MAX) {
-            fields(data, (start, end), size, field, begin);
-        }
+    if let Some(keys) = keys {
+        #[allow(clippy::disallowed_methods)] // within the room made: 20 at most
+        keys.extend(ranges.iter().filter(|r| r.0 < r.1).map(|&r| Pieces::key(r)));
+        return true;
+    }
+    let rewritten = apart(&ranges, &layout.fixed) && !maps.iter().any(|m| records.overlap((m.0, m.1), None) || headers.overlap((m.0, m.1), None));
+    let maps = maps.iter().filter(|m| rewritten && m.3 != usize::MAX);
+    let Some(rest) = left.checked_sub(maps.clone().fold(24, |n, m| n + m.1 - m.0)) else { return false };
+    *left = rest;
+    for &(start, end, size, field) in maps {
+        fields(data, (start, end), size, field, begin);
     }
     if forward {
         fields(data, (fo + 8, fo + 32), 8, 0, rva);
     }
+    true
 }
 
 /// The u32 at `field` of each `stride`-byte entry of `entries` coded relative to `base`
@@ -791,9 +848,9 @@ fn record_steps(data: &mut [u8], at: usize, layout: &PeLayout, (records, pieces)
 }
 
 /// Whether `data` is an x86-64 PE image with enough unwind records with handlers for
-/// [`pe_unwind`].
+/// [`pe_unwind`], whose sections are few ([`PeLayout::few`]).
 fn has_pe_unwind(data: &[u8]) -> bool {
-    let Some(layout) = pe_layout(data).filter(|l| pdata_holds(l.pdata.1 - l.pdata.0)) else { return false };
+    let Some(layout) = pe_layout(data).filter(|l| pdata_holds(l.pdata.1 - l.pdata.0) && l.few()) else { return false };
     let mut handlers = 0;
     let mut last = None;
     for e in (layout.pdata.0..layout.pdata.1).step_by(12) {
@@ -2056,7 +2113,9 @@ impl Undo {
                 Table::PeUnwind => {
                     if let Some(layout) = &self.pe {
                         pdata_entries(&mut range[layout.pdata.0 - s..layout.pdata.1 - s], false);
-                        pe_unwind_in(range, s, layout, false)?;
+                        if !pe_unwind_in(range, s, layout, (false, false), layout.span.1 - layout.span.0)? {
+                            return Err(Error::TooLarge);
+                        }
                     }
                 }
             }
@@ -2199,9 +2258,9 @@ impl Choice {
     }
 
     /// [`Choice::applied`] in place where the tables were found to hold ([`choice`]'s
-    /// `has_*` checks, [`Choice::apply_limited`]), or undoing it: only memory the system no
-    /// longer gives can fail then, and that aborts, as it does anywhere (the caller's data must
-    /// not be left part rewritten).
+    /// `has_*` checks, [`Choice::holds`]), or undoing it: only memory the system no longer gives
+    /// can fail then, and that aborts, as it does anywhere (the caller's data must not be left
+    /// part rewritten).
     pub(crate) fn apply_held(self, data: &mut [u8], side: usize, forward: bool) {
         // The unit tests' failed growths stand for room past what a `Vec` holds, which `holds`
         // rules out: none here.
@@ -2215,28 +2274,57 @@ impl Choice {
     }
 
     /// [`Choice::applied`] reserving the filter's scratch memory from `lim` when a limit is set;
-    /// too large where its tables are more than a `Vec` holds ([`Choice::holds`]), or where a growth
-    /// fails after that (the data, a copy or the decoder's output, given up).
+    /// too large where its tables are more than a `Vec` holds or it is not apart
+    /// ([`Choice::holds`]), where undoing it the PE unwind data's `FuncInfos` rewrite more than its
+    /// span, or where a growth fails (the data, a copy or the decoder's output, given up).
     pub(crate) fn apply_limited(self, data: &mut [u8], side: usize, forward: bool, lim: crate::Lim<'_>) -> Result<(), Error> {
-        self.holds(data, forward)?;
         let _held = lim.take(self.scratch(data, lim))?;
+        self.holds(data, side, forward)?;
+        // Undone (the decoder's output), the PE unwind data's FuncInfos rewrite its span at most:
+        // they do where they lie apart, as the encoder found them (C25, Opus2 M1). As `apply`.
+        if !forward && table_filter(self.filter) == PE_UNWIND {
+            pe_tables(data, false);
+            if let Some(l) = pe_layout(&*data)
+                && !pe_unwind_in(data, 0, &l, (false, false), l.span.1 - l.span.0)?
+            {
+                return Err(Error::TooLarge);
+            }
+            if self.filter & GO_FUNCS != 0 {
+                go_funcs(data, self.go[side], false);
+            }
+            return Ok(());
+        }
         Ok(self.applied(data, side, forward)?)
     }
 
-    /// Too large where the tables applying (`forward`) or undoing the filter on `data` takes are
-    /// more than a `Vec` holds ([`info_holds`], [`frames_hold`], [`pdata_holds`]): asked before
-    /// the data is rewritten, so that it is not left part rewritten (the in-place decoder did not
-    /// ask; C20 sweep N3).
+    /// Too large where the tables applying (`forward`) or undoing the filter on `data` (`side` as
+    /// for [`Choice::applied`]) takes are more than a `Vec` holds ([`info_holds`], [`frames_hold`],
+    /// [`pdata_holds`]), or where applying it is not [`Choice::apart`]: asked before the data is
+    /// rewritten, with the filter's scratch held, so that it is not left part rewritten (the
+    /// in-place decoder did not ask; C20 sweep N3). The data is only read.
     #[inline(never)]
-    pub(crate) fn holds(self, data: &[u8], forward: bool) -> Result<(), Error> {
-        let holds = data.len() <= TABLES_HELD
-            || match table_filter(self.filter) {
-                MACHO_TABLES => macho_unwind_tables(data).is_none_or(|m| macho_frames_hold(&m) && info_holds(&data[m.info.0..m.info.1], !forward)),
-                ELF_TABLES => unwind_tables(data).is_none_or(unwind_holds),
-                PE_UNWIND => pdata_range(data).is_none_or(|(s, e)| pdata_holds(e - s)),
-                _ => true,
-            };
+    pub(crate) fn holds(self, data: &mut [u8], side: usize, forward: bool) -> Result<(), Error> {
+        let holds = match table_filter(self.filter) {
+            PE_UNWIND => pe_layout(&*data).is_none_or(|l| pdata_holds(l.pdata.1 - l.pdata.0) && (!forward || self.apart_in(data, &l, side))),
+            _ if data.len() <= TABLES_HELD => true,
+            MACHO_TABLES => macho_unwind_tables(&*data).is_none_or(|m| macho_frames_hold(&m) && info_holds(&data[m.info.0..m.info.1], !forward)),
+            ELF_TABLES => unwind_tables(&*data).is_none_or(unwind_holds),
+            _ => true,
+        };
         if holds { Ok(()) } else { Err(Error::TooLarge) }
+    }
+
+    /// Whether applying the filter to `data` (`side` as for [`Choice::applied`]) rewrites the PE
+    /// unwind data once at most ([`pe_unwind_in`] `dry`; C25), and Go's function table, rewritten
+    /// first, lies after it: its header after its span, where nothing that reads is changed. The
+    /// data is only read.
+    pub(crate) fn apart(self, data: &mut [u8], side: usize) -> bool {
+        table_filter(self.filter) != PE_UNWIND || pe_layout(&*data).is_none_or(|l| self.apart_in(data, &l, side))
+    }
+
+    /// [`Choice::apart`] of the PE unwind data of `layout`.
+    fn apart_in(self, data: &mut [u8], layout: &PeLayout, side: usize) -> bool {
+        (self.filter & GO_FUNCS == 0 || self.go[side] >= layout.span.1) && matches!(pe_unwind_in(data, 0, layout, (true, true), 0), Ok(true))
     }
 
     /// The scratch memory applying or undoing the filter on `data` takes, with a limit.
@@ -2252,12 +2340,12 @@ impl Choice {
         }
     }
 
-    /// `data` (`side` as for [`Choice::applied`]) with the filter applied.
-    pub(crate) fn filtered(self, data: &[u8], side: usize) -> Result<Vec<u8>, Full> {
+    /// `data` (`side` as for [`Choice::applied`]) with the filter applied, where it is apart
+    /// ([`Choice::apart`], as the decoder asks of the base) and its tables held.
+    pub(crate) fn filtered(self, data: &[u8], side: usize) -> Option<Vec<u8>> {
         #[allow(clippy::disallowed_methods)] // a copy of what is held
         let mut out = data.to_vec();
-        self.applied(&mut out, side, true)?;
-        Ok(out)
+        (self.apart(&mut out, side) && self.applied(&mut out, side, true).is_ok()).then_some(out)
     }
 }
 
@@ -3197,6 +3285,181 @@ mod tests {
         }
     }
 
+    /// A PE32+ image (one section without code, its addresses its file offsets) of `infos`
+    /// functions, each with an unwind record naming a C++ `FuncInfo` of its own, all of whose
+    /// IP-to-state maps are one map of `entries` entries (`shared`), or each its own part of it.
+    fn pe_shared_maps(infos: usize, entries: usize, shared: bool) -> Vec<u8> {
+        pe_sections(1, infos, entries, shared)
+    }
+
+    /// [`pe_shared_maps`] with `sections` sections, all but the last empty.
+    fn pe_sections(sections: usize, infos: usize, entries: usize, shared: bool) -> Vec<u8> {
+        let start = (0x148 + 40 * sections).next_multiple_of(0x400);
+        let mut out = vec![0u8; start];
+        put(&mut out, 0, b"MZ");
+        out[0x3c] = 0x40;
+        put(&mut out, 0x40, b"PE\0\0");
+        put(&mut out, 0x44, &0x8664u16.to_le_bytes());
+        put(&mut out, 0x46, &(sections as u16).to_le_bytes());
+        out[0x54] = 0xf0;
+        let header = 0x58;
+        put(&mut out, header, &0x20bu16.to_le_bytes());
+        out[header + 108] = 16;
+        let map = out.len() as u32;
+        for k in 0..entries as u32 {
+            out.extend_from_slice(&(0x1000 + 4 * k).to_le_bytes());
+            out.extend_from_slice(&k.to_le_bytes());
+        }
+        let per = (entries / infos) as u32;
+        let mut functions = Vec::new();
+        for k in 0..infos as u32 {
+            let record = out.len() as u32;
+            let info = record + 12;
+            out.extend_from_slice(&[1 | 1 << 3, 0, 0, 0]);
+            out.extend_from_slice(&0x2000u32.to_le_bytes());
+            out.extend_from_slice(&info.to_le_bytes());
+            let (ips, at) = if shared { (entries as u32, map) } else { (per, map + 8 * per * k) };
+            for v in [0x1993_0522, 0, 0, 0, 0, ips, at, 0, 0, 0] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            functions.push((0x1000 + 16 * k, 0x1000 + 16 * k + 8, record));
+        }
+        let pdata = out.len();
+        for (begin, end, record) in functions {
+            for v in [begin, end, record] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        put(&mut out, header + 112 + 24, &(pdata as u32).to_le_bytes());
+        let end = out.len();
+        put(&mut out, header + 116 + 24, &((end - pdata) as u32).to_le_bytes());
+        out.extend_from_slice(&[0; 64]);
+        let size = (out.len() - start) as u32;
+        for (k, v) in [size, start as u32, size, start as u32].iter().enumerate() {
+            put(&mut out, header + 0xf0 + 40 * (sections - 1) + 8 + 4 * k, &v.to_le_bytes());
+        }
+        out
+    }
+
+    /// [`pe_sections`] as the filter leaves its records and `FuncInfo` headers: the records'
+    /// words as steps, the map offsets relative to the `FuncInfo` (undone, the maps are found and
+    /// rewritten).
+    fn stepped(sections: usize, infos: usize, entries: usize, shared: bool) -> Vec<u8> {
+        let mut d = pe_sections(sections, infos, entries, shared);
+        let layout = pe_layout(&d[..]).unwrap();
+        let mut last = [0u32; 2];
+        for e in (layout.pdata.0..layout.pdata.1).step_by(12) {
+            let record = layout.at(u32_at(&d[..], e + 8).unwrap(), 12).unwrap();
+            let info = u32_at(&d[..], record + 8).unwrap();
+            let map = layout.at(info, 40).unwrap() + 24;
+            let offset = u32_at(&d[..], map).unwrap().wrapping_sub(info);
+            put(&mut d, map, &offset.to_le_bytes());
+            for (k, last) in last.iter_mut().enumerate() {
+                let w = u32_at(&d[..], record + 4 + 4 * k).unwrap();
+                put(&mut d, record + 4 + 4 * k, &w.wrapping_sub(*last).to_le_bytes());
+                *last = w;
+            }
+        }
+        d
+    }
+
+    /// The PE unwind data of `data` undone as the decoder's output is ([`Choice::apply_limited`],
+    /// [`Undo::advance`]): within what its span holds.
+    fn undone(data: &mut [u8]) -> bool {
+        let layout = pe_layout(&*data).unwrap();
+        pe_unwind_in(data, 0, &layout, (false, false), layout.span.1 - layout.span.0).unwrap()
+    }
+
+    /// `FuncInfo`s naming one map are not rewritten once each: the filter is not applied to them
+    /// by the encoder, is refused applied to a base (before it is rewritten) and undone on the decoder's output
+    /// past what the span holds, in time linear in the image (C25, Opus2 M1: n `FuncInfo`s
+    /// rewrote one map of n entries n times). Apart, each its own part of the map, they are.
+    #[test]
+    fn funcinfos_naming_one_map_are_refused_in_linear_time() {
+        let choice = Choice { filter: PE_UNWIND, go: [0; 2] };
+        let lim = crate::Lim::none(usize::MAX);
+        for (infos, entries) in [(64, 64), (256, 1024)] {
+            let apart = pe_shared_maps(infos, entries, false);
+            assert!(has_pe_unwind(&apart) && choice.holds(&mut apart.clone(), 0, true).is_ok());
+            let mut d = apart.clone();
+            assert_eq!(choice.apply_limited(&mut d, 0, true, lim), Ok(()));
+            assert_ne!(d, apart);
+            assert_eq!(choice.apply_limited(&mut d, 1, false, lim), Ok(()));
+            assert_eq!(d, apart);
+            let shared = pe_shared_maps(infos, entries, true);
+            assert_eq!(choice.holds(&mut shared.clone(), 0, true), Err(Error::TooLarge));
+            assert_eq!(choice.filtered(&shared, 1), None);
+            let mut d = shared.clone();
+            assert_eq!(choice.apply_limited(&mut d, 0, true, lim), Err(Error::TooLarge));
+            assert_eq!(d, shared, "refused before it is rewritten");
+            assert!(!undone(&mut stepped(1, infos, entries, true)));
+            assert!(undone(&mut stepped(1, infos, entries, false)));
+        }
+        let time = |units: usize| {
+            let shared = pe_shared_maps(128 * units, 8192 * units, true);
+            let mut back = stepped(1, 128 * units, 8192 * units, true);
+            let start = std::time::Instant::now();
+            let _ = choice.apply_limited(&mut shared.clone(), 1, true, lim);
+            let _ = undone(&mut back);
+            start.elapsed()
+        };
+        let (one, eight) = ((0..3).map(|_| time(1)).min().unwrap(), (0..3).map(|_| time(8)).min().unwrap());
+        // 1,024 FuncInfos rewrote a map of 65,536 entries each, both ways: 64 times the work of 1 unit.
+        assert!(eight.as_nanos() <= 8 * one.as_nanos() + 20_000_000, "{one:?} for 1 unit, {eight:?} for 8");
+    }
+
+    /// An image of many sections for its exception table is not filtered and is refused, in time
+    /// linear in it (C25, Opus2 M1: each lookup of a record or a map walked all 65,535 sections).
+    #[test]
+    fn pe_images_of_many_sections_for_their_entries_are_refused_in_linear_time() {
+        let choice = Choice { filter: PE_UNWIND, go: [0; 2] };
+        let lim = crate::Lim::none(usize::MAX);
+        let few = pe_sections(16, 64, 64, false);
+        assert!(has_pe_unwind(&few) && choice.holds(&mut few.clone(), 0, true).is_ok());
+        let many = pe_sections(4096, 512, 512, false);
+        assert!(!has_pe_unwind(&many));
+        assert_eq!(choice.holds(&mut many.clone(), 0, true), Err(Error::TooLarge));
+        assert!(!undone(&mut stepped(4096, 512, 512, false)));
+        let time = |units: usize| {
+            let image = pe_sections(1024 * units, 1024 * units, 1024 * units, false);
+            let (mut forward, mut back) = (image.clone(), stepped(1024 * units, 1024 * units, 1024 * units, false));
+            let start = std::time::Instant::now();
+            let _ = has_pe_unwind(&image);
+            let _ = choice.apply_limited(&mut forward, 1, true, lim);
+            let _ = undone(&mut back);
+            start.elapsed()
+        };
+        let (one, eight) = ((0..3).map(|_| time(1)).min().unwrap(), (0..3).map(|_| time(8)).min().unwrap());
+        // 8,192 records' lookups in 8,192 sections: 64 times the work of 1 unit.
+        assert!(eight.as_nanos() <= 8 * one.as_nanos() + 20_000_000, "{one:?} for 1 unit, {eight:?} for 8");
+    }
+
+    /// Pieces hold a range at most twice, with the same answers: copies made every query near
+    /// them walk them all (C25, sweep W038: records at one file offset through many sections).
+    #[test]
+    fn pieces_hold_a_range_at_most_twice() {
+        for copies in [1, 2, 3, 50] {
+            let keys = |n: usize| [(0x100, 0x10c)].repeat(n).into_iter().chain([(0x90, 0xa0), (0x200, 0x210)]).map(Pieces::key).collect::<Vec<_>>();
+            let pieces = Pieces::new(keys(copies), false);
+            assert_eq!(pieces.0.len(), 2 + copies.min(2));
+            for (range, own) in [((0x100, 0x10c), None), ((0x100, 0x10c), Some((0x100, 0x10c))), ((0x10c, 0x110), None), ((0xf0, 0x101), Some((0x100, 0x10c)))] {
+                let naive = keys(copies).into_iter().map(|k| ((k >> 32) as usize, (k >> 32) as usize + (k as u32 as usize))).filter(|&r| r.0 < range.1 && range.0 < r.1);
+                let mut set_aside = own;
+                let want = naive.into_iter().any(|r| set_aside.take_if(|o| *o == r).is_none());
+                assert_eq!(pieces.overlap(range, own), want, "{copies} copies, {range:?}");
+            }
+        }
+        let time = |n: usize| {
+            let pieces = Pieces::new([(0x100, 0x10c)].repeat(n).into_iter().chain([(0x10, 0x60)]).map(Pieces::key).collect(), false);
+            let start = std::time::Instant::now();
+            assert!((0..n).all(|k| !pieces.overlap((0x10c + k % 8, 0x120), None)));
+            start.elapsed()
+        };
+        let (one, eight) = ((0..3).map(|_| time(4096)).min().unwrap(), (0..3).map(|_| time(32_768)).min().unwrap());
+        // 32,768 queries each walking 32,768 copies: 64 times the work of 4,096.
+        assert!(eight.as_nanos() <= 8 * one.as_nanos() + 20_000_000, "{one:?} for 4,096, {eight:?} for 32,768");
+    }
+
     /// The Mach-O filter finds the tables, makes the FDEs of functions that only moved read
     /// the same (code addresses 0), and comes back.
     #[test]
@@ -3581,7 +3844,7 @@ mod tests {
     fn macho_bounds_follow_the_layout() {
         assert_eq!(FUNCTION_BYTES, if align_of::<u64>() == 4 { 48 } else { 64 });
         assert_eq!(TABLES_HELD, isize::MAX.unsigned_abs() / (FUNCTION_BYTES / 4));
-        assert_eq!(Choice { filter: MACHO_TABLES, go: [0; 2] }.holds(&[], true), Ok(()));
+        assert_eq!(Choice { filter: MACHO_TABLES, go: [0; 2] }.holds(&mut [], 0, true), Ok(()));
     }
 
     /// A growth refused while `decode_stream_mut` filters the caller's base in place leaves the

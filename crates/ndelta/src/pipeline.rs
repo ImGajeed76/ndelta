@@ -311,10 +311,10 @@ fn encode_rest(base: &[u8], new: &[u8], options: Options) -> Timed {
 }
 
 /// The delta through filter `choice` ([`with_filtered`]), or the plain one where its tables cannot
-/// be held (32-bit targets).
+/// be held (32-bit targets) or it is not apart ([`filter::Choice::filtered`]).
 fn filtered_delta(delta: (Timed, Option<(u64, usize)>), choice: filter::Choice, base: &[u8], new: &[u8], options: Options) -> Timed {
-    choice.filtered(base, 0).and_then(|b| Ok((b, choice.filtered(new, 1)?))).map_or_else(
-        |_| plain_delta(base, new, options),
+    choice.filtered(base, 0).and_then(|b| Some((b, choice.filtered(new, 1)?))).map_or_else(
+        || plain_delta(base, new, options),
         |(base, new)| with_filtered(delta, choice, encode_at_least_as_small_timed(&base, &new, options.tuned()), (base.len(), new.len(), options)),
     )
 }
@@ -380,7 +380,8 @@ fn encode_rest_mut(base: &mut [u8], new: &mut [u8], options: Options) -> Timed {
     }
     match unfiltered(base, new, options) {
         Unfiltered::Done(delta) => delta,
-        Unfiltered::Filter(choice, delta, priced) if filter::in_place(choice.filter) => {
+        // Where the filter is apart on both ([`filter::Choice::apart`]): it is then applied in place.
+        Unfiltered::Filter(choice, delta, priced) if filter::in_place(choice.filter) && choice.apart(base, 0) && choice.apart(new, 1) => {
             let lens = (base.len(), new.len(), options);
             choice.apply_held(base, 0, true);
             let base = InPlace::new(base, |base| choice.apply_held(base, 0, false));

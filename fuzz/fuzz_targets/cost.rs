@@ -60,9 +60,54 @@ fn dex(n: usize, classes: usize) -> (Vec<u8>, usize) {
     (d, class_off)
 }
 
+/// An x86-64 PE image (one section without code, its addresses its file offsets) of `infos`
+/// functions, each with an unwind record naming a C++ `FuncInfo` of its own, whose IP-to-state
+/// maps are all one map of `entries` entries.
+fn pe(infos: usize, entries: usize) -> Vec<u8> {
+    let mut d = vec![0u8; 0x400];
+    d[..2].copy_from_slice(b"MZ");
+    d[0x3c] = 0x40;
+    d[0x40..0x46].copy_from_slice(b"PE\0\0\x64\x86");
+    d[0x46] = 1;
+    d[0x54] = 0xf0;
+    d[0x58..0x5a].copy_from_slice(&0x20bu16.to_le_bytes());
+    d[0x58 + 108] = 16;
+    let map = d.len();
+    for k in 0..entries {
+        d.extend_from_slice(&(0x1000 + 4 * k as u32).to_le_bytes());
+        d.extend_from_slice(&(k as u32).to_le_bytes());
+    }
+    let first = d.len();
+    for _ in 0..infos {
+        let record = d.len();
+        d.extend_from_slice(&[9, 0, 0, 0, 0, 0x20, 0, 0]);
+        d.extend_from_slice(&((record + 12) as u32).to_le_bytes());
+        for v in [0x1993_0522, 0, 0, 0, 0, entries, map, 0, 0, 0] {
+            d.extend_from_slice(&(v as u32).to_le_bytes());
+        }
+    }
+    let pdata = d.len();
+    for k in 0..infos {
+        for v in [0x1000 + 16 * k, 0x1008 + 16 * k, first + 52 * k] {
+            d.extend_from_slice(&(v as u32).to_le_bytes());
+        }
+    }
+    put(&mut d, 0x58 + 136, pdata);
+    put(&mut d, 0x58 + 140, 12 * infos);
+    d.extend_from_slice(&[0; 64]);
+    let size = d.len() - 0x400;
+    for (k, v) in [size, 0x400, size, 0x400].into_iter().enumerate() {
+        put(&mut d, 0x148 + 8 + 4 * k, v);
+    }
+    d
+}
+
+/// The shapes [`shape`] makes.
+const KINDS: u8 = 7;
+
 /// A pair of one of the shapes at about `size` bytes, `a` and `b` its two free parameters.
 fn shape(kind: u8, size: usize, a: usize, b: usize) -> (Vec<u8>, Vec<u8>) {
-    match kind % 6 {
+    match kind % KINDS {
         // Base classes sharing one class data item of many methods, new ones each their own.
         0 => {
             let classes = (size / (64 + a % 64)).clamp(2, 60_000);
@@ -149,7 +194,7 @@ fn shape(kind: u8, size: usize, a: usize, b: usize) -> (Vec<u8>, Vec<u8>) {
         }
         // An AArch64 ELF whose program headers (of 0 bytes: one, named 65,535 times) all name
         // its code.
-        _ => {
+        5 => {
             let words = (size / 4).max(16);
             let mut d = vec![0u8; 0x40];
             d[..6].copy_from_slice(b"\x7fELF\x02\x01");
@@ -168,6 +213,14 @@ fn shape(kind: u8, size: usize, a: usize, b: usize) -> (Vec<u8>, Vec<u8>) {
                 new[k] ^= 1;
             }
             (d, new)
+        }
+        // A PE image whose `FuncInfo`s all name one IP-to-state map (C25).
+        _ => {
+            let infos = (size / (64 + a % 256)).clamp(64, 20_000);
+            let base = pe(infos, (size / 16).max(1));
+            let mut new = base.clone();
+            new[0x400 + b % (size / 16).max(1) * 8] ^= 1;
+            (base, new)
         }
     }
 }
@@ -198,6 +251,6 @@ fuzz_target!(|data: &[u8]| {
     let (tiny, small, large) = (work(size / 64), work(size / 8), work(size));
     for (k, what) in ["encode", "decode", "container scan"].into_iter().enumerate() {
         let grows = |a: u64, b: u64| b > 24 * a + ALLOWANCE;
-        assert!(!(grows(tiny[k], small[k]) && grows(small[k], large[k])), "{what} (kind {}, level {level}): {} instructions at {} bytes, {} at {}, {} at {size}", mode % 6, tiny[k], size / 64, small[k], size / 8, large[k]);
+        assert!(!(grows(tiny[k], small[k]) && grows(small[k], large[k])), "{what} (kind {}, level {level}): {} instructions at {} bytes, {} at {}, {} at {size}", mode % KINDS, tiny[k], size / 64, small[k], size / 8, large[k]);
     }
 });
