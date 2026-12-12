@@ -4,8 +4,7 @@
 use super::*;
 
 pub(super) fn read_usize(data: &[u8], pos: &mut usize) -> Result<usize, Error> {
-    let (value, used) = read_varint(data.get(*pos..).ok_or(Error::Truncated)?)?;
-    *pos += used;
+    let value = read_varint_at(data, pos)?;
     // Beyond the address space (32-bit targets): too large here.
     usize::try_from(value).map_err(|_| Error::TooLarge)
 }
@@ -254,8 +253,12 @@ fn decode_body(
     if pieces.iter().any(|p| reserved(p.1, &body[p.3.clone()], new_len)) {
         return Err(Error::UnsupportedVersion);
     }
-    let followed: Vec<usize> = pieces.iter().filter_map(|p| followed_stream(p.1, &body[p.3.clone()])).collect();
-    let plain = pieces.iter().filter(|p| followed_stream(p.1, &body[p.3.clone()]).is_some()).fold(0usize, |s, p| s.saturating_add(p.2.len()));
+    let mut plain = 0usize;
+    let followed: Vec<usize> = pieces.iter().filter_map(|p| {
+        let stream = followed_stream(p.1, &body[p.3.clone()])?;
+        plain = plain.saturating_add(p.2.len());
+        Some(stream)
+    }).collect();
     if !follows_within((&followed, plain), &|k| places.get(k).map_or(0, |p| p.1.saturating_add(p.3)), base.len()) {
         return Err(Error::TooLarge);
     }

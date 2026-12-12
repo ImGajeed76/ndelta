@@ -26,7 +26,7 @@ use alloc::vec::Vec;
 
 use super::par::{Piece, Rec, join, lazy, take, write};
 use super::{Deflater, MAX_MATCH, POS, Settings, common};
-use crate::inflate::{Block, COPY, Coding, STORED, Stream, Token};
+use crate::inflate::{Block, COPY, Coding, STORED, Stream, Token, packed_len};
 
 /// Plain bytes after a token's last that its steps may read (lazy matching's step one on
 /// reads `MAX_MATCH` from there; four-byte hashes three past a position).
@@ -71,17 +71,6 @@ pub struct Following<'b> {
 impl core::fmt::Debug for Following<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Following").finish_non_exhaustive()
-    }
-}
-
-/// The plain bytes of a packed token or stored block.
-const fn packed_len(v: u32) -> usize {
-    if v & COPY != 0 {
-        ((v >> 16) & 0x1ff) as usize
-    } else if v & STORED != 0 {
-        (v & 0xffff) as usize
-    } else {
-        1
     }
 }
 

@@ -23,7 +23,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::Error;
-use crate::inflate::{CL_ORDER, COPY, Coding, Header, STORED, Stream, Token, inflate_tokens, pack};
+use crate::inflate::{CL_ORDER, COPY, Coding, Header, STORED, Stream, Token, inflate_tokens, pack, packed_len};
 use crate::rc::{Decoder, Encoder, Number, Prob, Tree, prob};
 use crate::trees::{
     BASE_DIST, BASE_LENGTH, BitWriter, Blocks, EXTRA_DBITS, EXTRA_LBITS, LENGTH_CODE, STATIC_DCODE,
@@ -929,17 +929,6 @@ const KEY_AFTER: usize = 8;
 /// ... and that must be the same where it is followed from.
 const SAME_BEFORE: usize = 32;
 const SAME_AFTER: usize = 16;
-
-/// The plain bytes of a packed token or stored block.
-const fn packed_len(v: u32) -> usize {
-    if v & COPY != 0 {
-        ((v >> 16) & 0x1ff) as usize
-    } else if v & STORED != 0 {
-        (v & 0xffff) as usize
-    } else {
-        1
-    }
-}
 
 impl<'a> Base<'a> {
     /// The base stream inflated with its tokens (none if it is too large to follow, or a block's

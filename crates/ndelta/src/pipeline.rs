@@ -291,20 +291,7 @@ fn takes_layer(layered: (usize, Option<u64>), plain: (usize, Option<u64>), (base
 
 /// [`encode_inner`] without the call-site layer.
 fn encode_rest(base: &[u8], new: &[u8], options: Options) -> Timed {
-    #[cfg(feature = "fonts")]
-    if let Some(delta) = with_fonts(base, new, options) {
-        return (delta, None);
-    }
-    #[cfg(feature = "base64")]
-    if let Some(delta) = with_base64(base, new, options) {
-        return (delta, None);
-    }
-    #[cfg(feature = "words")]
-    if let Some(delta) = words::with_words(base, new, options) {
-        // Its modelled time only to the weighing of level 6 against level 5 (C1 research).
-        return if options.weighed != 0 { delta } else { (delta.0, None) };
-    }
-    match unfiltered(base, new, options) {
+    match choose_layer(base, new, options) {
         Unfiltered::Done(delta) => delta,
         Unfiltered::Filter(choice, delta, priced) => filtered_delta((delta, priced), choice, base, new, options),
     }
@@ -365,20 +352,7 @@ fn encode_inner_mut_at(base: &mut [u8], new: &mut [u8], options: Options) -> Tim
 
 /// [`encode_inner_mut`] without the call-site layer.
 fn encode_rest_mut(base: &mut [u8], new: &mut [u8], options: Options) -> Timed {
-    #[cfg(feature = "fonts")]
-    if let Some(delta) = with_fonts(base, new, options) {
-        return (delta, None);
-    }
-    #[cfg(feature = "base64")]
-    if let Some(delta) = with_base64(base, new, options) {
-        return (delta, None);
-    }
-    #[cfg(feature = "words")]
-    if let Some(delta) = words::with_words(base, new, options) {
-        // Its modelled time only to the weighing of level 6 against level 5 (C1 research).
-        return if options.weighed != 0 { delta } else { (delta.0, None) };
-    }
-    match unfiltered(base, new, options) {
+    match choose_layer(base, new, options) {
         Unfiltered::Done(delta) => delta,
         // Where the filter is apart on both ([`filter::Choice::apart`]): it is then applied in place.
         Unfiltered::Filter(choice, delta, priced) if filter::in_place(choice.filter) && choice.apart(base, 0) && choice.apart(new, 1) => {
@@ -569,6 +543,24 @@ fn filter_choice(base: &[u8], new: &[u8], options: Options) -> Option<filter::Ch
         }
     }
     choice
+}
+
+/// Try the same layers in the same order for borrowed and in-place encodes.
+fn choose_layer(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
+    #[cfg(feature = "fonts")]
+    if let Some(delta) = with_fonts(base, new, options) {
+        return Unfiltered::Done((delta, None));
+    }
+    #[cfg(feature = "base64")]
+    if let Some(delta) = with_base64(base, new, options) {
+        return Unfiltered::Done((delta, None));
+    }
+    #[cfg(feature = "words")]
+    if let Some(delta) = words::with_words(base, new, options) {
+        // Its modelled time only to the weighing of level 6 against level 5 (C1 research).
+        return Unfiltered::Done(if options.weighed != 0 { delta } else { (delta.0, None) });
+    }
+    unfiltered(base, new, options)
 }
 
 /// Everything of [`encode_with`] but the coding of filtered inputs.

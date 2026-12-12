@@ -248,6 +248,17 @@ pub const COPY: u32 = 1 << 31;
 /// A stored block of the low 16 bits' length among packed tokens ([`inflate_packed`]).
 pub const STORED: u32 = 1 << 30;
 
+/// The plain bytes of a packed token or stored block.
+pub(crate) const fn packed_len(v: u32) -> usize {
+    if v & COPY != 0 {
+        ((v >> 16) & 0x1ff) as usize
+    } else if v & STORED != 0 {
+        (v & 0xffff) as usize
+    } else {
+        1
+    }
+}
+
 /// Bits of the input, least significant first.
 #[derive(Clone, Copy)]
 struct Bits<'a> {
