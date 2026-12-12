@@ -87,6 +87,22 @@ fn varint(out: &mut Vec<u8>, mut v: u64) {
 
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// A small manifest and output cannot justify a large inner body, even without
+/// a memory limit. Keep the sizes modest so a regression is cheap to run.
+#[test]
+fn container_checks_large_reservations_against_its_manifest() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut delta = vec![0x40, 8, 64, 1, 0, 3, 1, 2, 0x50];
+    varint(&mut delta, (8 << 20) << 1);
+    delta.extend_from_slice(&[0, 0, 3, 1]);
+    let opts = ndelta::DecodeOptions::default().max_output(64).threads(1);
+    let before = ALLOCATED_BYTES.load(Ordering::Relaxed);
+    let result = ndelta::decode_with(b"", &delta, opts);
+    let used = ALLOCATED_BYTES.load(Ordering::Relaxed).wrapping_sub(before);
+    assert!(used < 64 << 10, "allocated {used} bytes");
+    assert_eq!(result, Err(ndelta::Error::TooLarge));
+}
+
 #[test]
 fn container_max_memory_and_max_output_bound_heap_allocations() {
     let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

@@ -218,17 +218,24 @@ fn decode_body(
         let remapped = Maps::remap_from(kind, table, &base_plain[range.clone()], copy.lim(0))?;
         base_plain[range].copy_from_slice(&remapped);
     }
-    // The same bound as the scan's (`Scan::big` raises it).
+    // The body holds the manifest's plain bytes and corrections, plus the raw gaps
+    // and tail copied to the output. Those raw bytes fit in new_len. Apply this bound
+    // before reserving the body, keeping the scan limit even for a large manifest.
     let (_, max_plain) = limits(scan);
+    let (plain_len, corrections_len) = manifest
+        .iter()
+        .try_fold((0usize, 0usize), |(plain, corrections), &(_, _, p, c)| {
+            Some((plain.checked_add(p)?, corrections.checked_add(c)?))
+        })
+        .ok_or(Error::Corrupt)?;
+    // Preserve the inner decoder's validation order for small bodies (including
+    // the call-site tables of an expanded base). Memory limits still apply.
+    let body_limit = new_len.saturating_add(max_plain.min(plain_len.saturating_add(corrections_len))).max(64 << 10);
     // With streams expanded into it, the inner delta's base is one this layer made: what layers
     // inside find in it (the call-site layer's tables) is charged, not in `E`. Without, it is
     // this layer's own base, copied unchanged.
     let keep = hold.keeper().base_kept(places.is_empty());
-    let body = crate::decode_one_mut(&mut base_plain, body, keep.lim(max_plain.saturating_add(new_len)))?;
-    let corrections_len = manifest
-        .iter()
-        .try_fold(0usize, |sum, &(_, _, _, c)| sum.checked_add(c))
-        .ok_or(Error::Corrupt)?;
+    let body = crate::decode_one_mut(&mut base_plain, body, keep.lim(body_limit))?;
     let split = body
         .len()
         .checked_sub(corrections_len)
