@@ -167,9 +167,9 @@ pub(crate) struct Approx {
     predicting: bool,
     started: bool,
     predicting_bit: Prob,
-    /// The file ranges of the base's x86-64 or ARM64 code, if any: there flags also know which
-    /// byte of a 32-bit reference field ([`crate::filter::x86_field_at`]) or of a branch or
-    /// ADRP word ([`arm_class`]) they are on.
+    /// The file ranges of the base's x86-64 or ARM64 code (their [`zones`]), if any: there flags
+    /// also know which byte of a 32-bit reference field ([`crate::filter::x86_field_at`]) or of a
+    /// branch or ADRP word ([`arm_class`]) they are on.
     code: Option<Vec<(usize, usize)>>,
     /// Where the targets of the base's x86-64 references may lie ([`crate::filter::x86_target_end`]).
     target_end: usize,
@@ -364,24 +364,32 @@ impl Approx {
         self
     }
 
+    /// Sizes the maps for `base` at the first copy that is not exact: a model codes against one
+    /// base (each such copy read its program headers again, up to 65,535: C26, sweep W033).
     fn size_maps(&mut self, base: &[u8]) {
+        if self.relative_map.is_empty() {
+            self.make_maps(base);
+        }
+    }
+
+    /// [`Approx::size_maps`] at the first copy (out of line: once a model).
+    #[inline(never)]
+    fn make_maps(&mut self, base: &[u8]) {
         let end = if is_arm64(base) { base.len() } else { crate::filter::x86_target_end(base) };
         let pages = (end >> PAGE_BITS) + 2;
-        if self.relative_map.len() != pages * if self.arm { 2 } else { 1 } {
-            self.arm = is_arm64(base);
-            self.target_end = end;
-            self.relative_map = refilled(core::mem::take(&mut self.relative_map), pages * if self.arm { 2 } else { 1 }, 0);
-            self.absolute_map = refilled(core::mem::take(&mut self.absolute_map), 1 << ABS_BITS, (0, 0));
-            if !self.clusters {
-                let (code, classes) = if self.arm {
-                    (crate::filter::code_ranges(base), ARM_CLASSES)
-                } else {
-                    (crate::filter::x86_code_ranges(base), FIELD_CLASSES)
-                };
-                if !code.is_empty() {
-                    self.changed = refilled(core::mem::take(&mut self.changed), FLAG_CONTEXTS * classes, 0);
-                    self.code = Some(code);
-                }
+        self.arm = is_arm64(base);
+        self.target_end = end;
+        self.relative_map = refilled(core::mem::take(&mut self.relative_map), pages * if self.arm { 2 } else { 1 }, 0);
+        self.absolute_map = refilled(core::mem::take(&mut self.absolute_map), 1 << ABS_BITS, (0, 0));
+        if !self.clusters {
+            let (code, classes) = if self.arm {
+                (crate::filter::code_ranges(base), ARM_CLASSES)
+            } else {
+                (crate::filter::x86_code_ranges(base), FIELD_CLASSES)
+            };
+            if !code.is_empty() {
+                self.changed = refilled(core::mem::take(&mut self.changed), FLAG_CONTEXTS * classes, 0);
+                self.code = Some(zones(&code));
             }
         }
     }
@@ -680,7 +688,7 @@ impl Approx {
         self.size_maps(base);
         // The field classes of the copy's bytes, as the decoder works them out.
         let code = self.code.take();
-        let mut classes = Classes::new(code.as_deref(), self.arm, self.target_end);
+        let mut classes = Classes::over(code.as_deref(), self.arm, self.target_end);
         self.encode_inexact(enc, base, (src, at), new, &mut classes);
         self.code = code;
     }
@@ -1068,7 +1076,7 @@ impl Approx {
         self.size_maps(base);
         // The field classes of the copy's bytes, each base byte tested once.
         let code = self.code.take();
-        let mut classes = Classes::new(code.as_deref(), self.arm, self.target_end);
+        let mut classes = Classes::over(code.as_deref(), self.arm, self.target_end);
         let decoded = self.decode_inexact(dec, base, (src, at), out, &mut classes);
         self.code = code;
         decoded
@@ -1861,16 +1869,74 @@ pub(crate) fn field_class(base: &[u8], code: &[(usize, usize)], q: usize) -> usi
     class_in(base, start, q, crate::filter::x86_target_end(base))
 }
 
-/// Where the 32-bit reference field of the x86-64 code ranges `code` of `base` (targets before
-/// `targets`) that position `q` lies in ends, if it does, no further than its code range or the
-/// next one's start: every position from `q` up to there has a nonzero [`field_class`].
-#[inline]
+/// [`field_end_in`] of the code ranges `code` themselves (the tests).
+#[cfg(test)]
 pub(crate) fn field_end(base: &[u8], (code, targets): (&[(usize, usize)], usize), q: usize) -> Option<usize> {
-    let &(start, end) = code.iter().find(|r| (r.0..r.1).contains(&q))?;
+    field_end_in(base, (&zones(code), targets), q)
+}
+
+/// Where the 32-bit reference field of the x86-64 code ranges of `base` (their [`zones`];
+/// targets before `targets`) that position `q` lies in ends, if it does, no further than its
+/// code range or the next one's start: every position from `q` up to there has a nonzero
+/// [`field_class`].
+#[inline]
+pub(crate) fn field_end_in(base: &[u8], (zones, targets): (&[(usize, usize)], usize), q: usize) -> Option<usize> {
+    // Outside the code the start is `usize::MAX`: class 0.
+    let (start, end) = zone_of(zones, q);
     match class_in(base, start, q, targets) {
         0 => None,
-        class => Some(code.iter().map(|r| r.0).filter(|&s| s > q).fold((q + 5 - class).min(end), usize::min)),
+        class => Some((q + 5 - class).min(end)),
     }
+}
+
+/// The code ranges `code` (start before end) as [`Classes`] and [`field_end_in`] look them up,
+/// built once a base in n log n (C26, sweep W033/W034: crafted images name a range up to 65,535
+/// times, and each lookup walked them all): zones in order of their ends (the last at
+/// `usize::MAX`; a zone may be listed more than once), each with the start of the first listed
+/// range that holds it (`usize::MAX`: none). A zone ends where that range ends or another starts, so the zone of `q` gives what
+/// [`field_class`] takes from the ranges: the first that holds `q`, and the next start after
+/// `q`. None for no ranges.
+#[inline(never)]
+pub(crate) fn zones(code: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    // Where zones may start: 0 and each range's ends, twice over, plus one where no range starts
+    // (positions are below `isize::MAX`). Pieces from a point to the next are empty between equal
+    // points, and alike: each range holds all or none of them.
+    let mut points: Vec<usize> = code.iter().flat_map(|&(start, end)| [1, start << 1, end << 1 | 1]).collect();
+    crate::sort_indices(&mut points);
+    let at = |p: usize| points.partition_point(|&x| x >> 1 < p);
+    // Per piece: the first listed range holding it, by painting the pieces each range holds in
+    // list order, and the next piece not painted (paths halved).
+    let mut zones: Vec<(usize, usize)> = (0..points.len()).map(|i| (usize::MAX, i)).collect();
+    for (k, &(start, end)) in code.iter().enumerate() {
+        let (mut i, end) = (at(start), at(end));
+        loop {
+            while zones[i].1 != i {
+                zones[i].1 = zones[zones[i].1].1;
+                i = zones[i].1;
+            }
+            if i >= end {
+                break;
+            }
+            zones[i] = (k, i + 1);
+        }
+    }
+    // Each piece's zone, by the next start after it: the ends increase, and the pieces of one
+    // zone are alike.
+    let mut after = usize::MAX;
+    for (zone, &p) in zones.iter_mut().zip(&points).rev() {
+        *zone = code.get(zone.0).map_or((usize::MAX, after), |&(start, end)| (start, end.min(after)));
+        if p & 1 == 0 {
+            after = p >> 1;
+        }
+    }
+    zones
+}
+
+/// The zone of [`zones`] that holds `q` (the first one ending after it): the start of the first
+/// code range holding it (`usize::MAX`: none), and where the zone ends.
+#[inline(never)]
+fn zone_of(zones: &[(usize, usize)], q: usize) -> (usize, usize) {
+    zones.get(zones.partition_point(|z| z.1 <= q)).copied().unwrap_or((usize::MAX, usize::MAX))
 }
 
 /// The flag class of base position `q` in the code ranges `code`: [`arm_class`] on ARM64
@@ -1951,17 +2017,17 @@ struct Classes<'c> {
     /// (0: none), and its contexts.
     block: usize,
     contexts: [u16; BLOCK],
+    /// The [`zones`] of the code ranges.
     code: Option<&'c [(usize, usize)]>,
     /// Whether the code is ARM64 ([`arm_class`]), else x86-64.
     arm: bool,
     /// Where x86-64 reference targets may lie ([`crate::filter::x86_target_end`]).
     end: usize,
-    /// The last zone found: its kind, the code range it is in, and the positions it was
-    /// found for.
+    /// The last zone found: its kind, the start and end of its zone of the code, and the
+    /// positions it was found for.
     zone: (Zone, (usize, usize), (usize, usize)),
-    /// The code range of the last position asked for, the first range holding it, and the
-    /// positions from it on where that range is still the first holding them (a range that
-    /// starts after it ends them, as for [`Classes::zone`]).
+    /// The zone of the code of the last position asked for (its first range's start), and the
+    /// positions from it on in that zone.
     range: (usize, usize),
     span: (usize, usize),
     /// Bit k: a field starts k bytes before the last position asked for.
@@ -1972,8 +2038,18 @@ struct Classes<'c> {
     fields: (usize, u64),
 }
 
+#[cfg(test)]
+impl Classes<'static> {
+    /// [`Classes::over`] the code ranges `code` themselves (the tests: their zones are kept for
+    /// the rest of the run, a few bytes).
+    fn new(code: Option<&[(usize, usize)]>, arm: bool, end: usize) -> Self {
+        Self::over(code.map(|code| &*zones(code).leak()), arm, end)
+    }
+}
+
 impl<'c> Classes<'c> {
-    fn new(code: Option<&'c [(usize, usize)]>, arm: bool, end: usize) -> Self {
+    /// The classes in the code of the [`zones`] `code`.
+    fn over(code: Option<&'c [(usize, usize)]>, arm: bool, end: usize) -> Self {
         Self {
             code,
             arm,
@@ -1999,13 +2075,9 @@ impl<'c> Classes<'c> {
         if (from..end).contains(&q) {
             return (zone, end);
         }
-        // Ranges that start after `q` end the zone; one that holds `q` holds the rest of it.
-        let next = code.iter().map(|r| r.0).filter(|&s| s > q).min().unwrap_or(usize::MAX);
-        self.zone = match code.iter().find(|r| (r.0..r.1).contains(&q)) {
-            None => (Zone::Plain, (0, 0), (q, next)),
-            Some(&r) => (Zone::Code, r, (q, r.1.min(next))),
-        };
-        (self.zone.0, self.zone.2.1)
+        let r = zone_of(code, q);
+        self.zone = (if r.0 == usize::MAX { Zone::Plain } else { Zone::Code }, r, (q, r.1));
+        (self.zone.0, r.1)
     }
 
     /// [`Approx::context`] after an unchanged byte, less the period term, for the block of
@@ -2133,15 +2205,17 @@ impl<'c> Classes<'c> {
     /// Finds the code range of `q` for [`Classes::at`]: the first range that holds it, as
     /// `field_class` (FORMAT.md; with overlapping ranges, crafted images, the range found last was
     /// kept for positions an earlier listed range also holds), and the positions from `q` on where
-    /// it stays the first (up to the next range's start). False where no range holds `q`. Out of
-    /// line: a cold path of a function inlined into every context loop.
+    /// it stays the first (its zone). False where no range holds `q`. Out of line: a cold path of
+    /// a function inlined into every context loop.
     #[inline(never)]
     fn find(&mut self, q: usize) -> bool {
         let Some(code) = self.code else { return false };
-        let next = code.iter().map(|r| r.0).filter(|&s| s > q).min().unwrap_or(usize::MAX);
-        let Some(&r) = code.iter().find(|r| (r.0..r.1).contains(&q)) else { return false };
+        let r = zone_of(code, q);
+        if r.0 == usize::MAX {
+            return false;
+        }
         self.range = r;
-        self.span = (q, r.1.min(next));
+        self.span = (q, r.1);
         self.last = usize::MAX;
         true
     }
@@ -2902,6 +2976,87 @@ mod tests {
             let delta = crate::encode_one(&base, &new, crate::Options::level(level).threads(1));
             assert_eq!(crate::decode(&base, &delta).unwrap(), new, "level {level}");
         }
+    }
+
+    /// A crafted x86-64 ELF image of `len` bytes whose program headers (of 0 bytes: one, named
+    /// `len / 16` times) all name its code, `code_like` past the headers, and its code relinked
+    /// (each call and jump displacement moved) in blocks of 64 bytes, shuffled: an approximate
+    /// copy each.
+    fn aliased_elf(len: usize) -> (Vec<u8>, Vec<u8>) {
+        let mut base = code_like(len);
+        base[..120].fill(0);
+        base[..4].copy_from_slice(b"\x7fELF");
+        base[4] = 2;
+        base[18] = 62;
+        base[0x20..0x28].copy_from_slice(&64u64.to_le_bytes());
+        base[0x38..0x3a].copy_from_slice(&((len / 16).min(65_535) as u16).to_le_bytes());
+        base[64..72].copy_from_slice(&[1, 0, 0, 0, 5, 0, 0, 0]);
+        base[96..104].copy_from_slice(&(len as u64).to_le_bytes());
+        assert_eq!(crate::filter::x86_code_ranges(&base), [(64, len)].repeat((len / 16).min(65_535)));
+        let mut new = base.clone();
+        let mut i = 120;
+        while i + 5 < new.len() {
+            if new[i] == 0xe8 || new[i] == 0xe9 {
+                let v = u32::from_le_bytes(new[i + 1..i + 5].try_into().unwrap()).wrapping_add(7);
+                new[i + 1..i + 5].copy_from_slice(&v.to_le_bytes());
+                i += 5;
+            } else {
+                i += 1;
+            }
+        }
+        let blocks = (len - 128) / 64;
+        let new = (0..blocks).flat_map(|b| new[128 + b * 7919 % blocks * 64..][..64].to_vec()).collect();
+        (base, new)
+    }
+
+    /// Each position's zone gives what the code ranges give: the start of the first that holds
+    /// it, and up to where that stays so (its end or the next start), on ranges that overlap, nest,
+    /// repeat and come in any order.
+    #[test]
+    fn zones_answer_as_the_ranges_do() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n) as usize
+        };
+        for case in 0..2000 {
+            let mut code = Vec::new();
+            for _ in 0..next(8) {
+                let start = next(60);
+                code.push((start, start + 1 + next(if case % 2 == 0 { 8 } else { 40 })));
+            }
+            let zones = super::zones(&code);
+            assert_eq!(zones.is_empty(), code.is_empty());
+            for q in 0..120 {
+                let next_start = code.iter().map(|r| r.0).filter(|&s| s > q).min().unwrap_or(usize::MAX);
+                let want = code.iter().find(|r| (r.0..r.1).contains(&q)).map_or((usize::MAX, next_start), |r| (r.0, r.1.min(next_start)));
+                let want = if code.is_empty() { (usize::MAX, usize::MAX) } else { want };
+                assert_eq!(super::zone_of(&zones, q), want, "{code:?} at {q}");
+            }
+        }
+    }
+
+    /// Approximate copies against code named again and again take time linear in it (C26, sweep
+    /// W033/W034): each copy's zones (both sides) and each mismatch's field end (the encoder)
+    /// walked all the code ranges.
+    #[test]
+    fn approximate_copies_in_code_named_many_times_take_linear_time() {
+        let time = |len: usize| {
+            let (base, new) = aliased_elf(len);
+            let start = std::time::Instant::now();
+            let delta = crate::encode_one(&base, &new, crate::Options::level(3).threads(1));
+            let encode = start.elapsed();
+            let start = std::time::Instant::now();
+            assert_eq!(crate::decode_with(&base, &delta, crate::DecodeOptions::new().threads(1)).unwrap(), new);
+            (encode, start.elapsed(), delta.len())
+        };
+        let least = |len: usize| (0..3).map(|_| time(len)).reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), b.2)).unwrap();
+        let (one, eight) = (least(1 << 15), least(1 << 18));
+        // 8 times the copies, each walking 8 times the ranges: 64 times the work of 32 KiB.
+        assert!(eight.0.as_nanos() <= 8 * one.0.as_nanos() + 20_000_000, "encode: {one:?} for 32 KiB, {eight:?} for 256 KiB");
+        assert!(eight.1.as_nanos() <= 8 * one.1.as_nanos() + 20_000_000, "decode: {one:?} for 32 KiB, {eight:?} for 256 KiB");
     }
 
     #[test]

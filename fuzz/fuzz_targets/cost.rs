@@ -6,7 +6,8 @@
 //! records, pieces or signatures point at the same data and each was processed again (council
 //! rounds 16 and 17: DEX anchors and key maps, overlapping candidates of the container scan,
 //! gzip names without their NUL, ARM64 code ranges named many times; C25: zstd raw blocks holding the
-//! next frame, words of one key, PE `FuncInfo`s naming one map), up to about 256 KB; each is
+//! next frame, words of one key, PE `FuncInfo`s naming one map; C26: x86-64 code named many
+//! times under shuffled approximate copies, words of one slot run), up to about 256 KB; each is
 //! also decoded as the base of a container delta (its scan). A ratio, not a count a byte: the
 //! fuzzing build's instrumentation multiplies the counts (about 25 times), not their growth.
 //! Calibration: no real pair's work grew past it (C24 report).
@@ -104,7 +105,7 @@ fn pe(infos: usize, entries: usize) -> Vec<u8> {
 }
 
 /// The shapes [`shape`] makes.
-const KINDS: u8 = 9;
+const KINDS: u8 = 10;
 
 /// A pair of one of the shapes at about `size` bytes, `a` and `b` its two free parameters.
 fn shape(kind: u8, size: usize, a: usize, b: usize) -> (Vec<u8>, Vec<u8>) {
@@ -237,6 +238,37 @@ fn shape(kind: u8, size: usize, a: usize, b: usize) -> (Vec<u8>, Vec<u8>) {
                 text
             };
             (words(1 + a % 7), words(1 + b % 5))
+        }
+        // An x86-64 ELF whose program headers (of 0 bytes: one, named up to 65,535 times) all name
+        // its code, the new file its code relinked in shuffled blocks: an approximate copy each (C26).
+        9 => {
+            let len = size.max(1024);
+            let mut x = 0x2545_f491_4f6c_dd1du64 ^ a as u64;
+            let mut d: Vec<u8> = (0..len)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    if x % 3 == 0 { [0xe8, 0xe9, 0x0f, 0x85, 0x8d, 0x05][(x >> 8) as usize % 6] } else { (x >> 16) as u8 % 8 }
+                })
+                .collect();
+            d[..120].fill(0);
+            d[..6].copy_from_slice(b"\x7fELF\x02\x01");
+            d[0x12] = 62;
+            d[0x20..0x28].copy_from_slice(&0x40u64.to_le_bytes());
+            d[0x38..0x3a].copy_from_slice(&((len / 16).min(65_535) as u16).to_le_bytes());
+            d[0x40..0x48].copy_from_slice(&[1, 0, 0, 0, 5, 0, 0, 0]);
+            d[0x60..0x68].copy_from_slice(&(len as u64).to_le_bytes());
+            let block = 32 + a % 96;
+            let blocks = (len - 128) / block;
+            let mut new = Vec::with_capacity(len);
+            for k in 0..blocks {
+                let at = 128 + (k * 7919 + b) % blocks * block;
+                new.extend_from_slice(&d[at..at + block]);
+                let last = new.len() - 1;
+                new[last - block / 2] ^= 1;
+            }
+            (d, new)
         }
         // A PE image whose `FuncInfo`s all name one IP-to-state map (C25).
         _ => {

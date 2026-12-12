@@ -108,9 +108,9 @@ pub(crate) struct Shared<'a> {
     /// unknown).
     prefix: usize,
     suffix: usize,
-    /// The file ranges of the base's x86-64 code: there approximate runs cost more than
-    /// parsing, as approximate copies know its reference fields (Chrome L3 −3.3%, Arch binaries
-    /// −0.35%).
+    /// The file ranges of the base's x86-64 code (their [`crate::approx::zones`]): there
+    /// approximate runs cost more than parsing, as approximate copies know its reference fields
+    /// (Chrome L3 −3.3%, Arch binaries −0.35%).
     x86: Vec<(usize, usize)>,
     /// Where the targets of its references may lie ([`crate::filter::x86_target_end`]).
     x86_targets: usize,
@@ -323,7 +323,7 @@ impl<'a> Shared<'a> {
             memo: None,
             prefix: edges.map_or(0, |(prefix, _)| prefix),
             suffix: edges.map_or(0, |(_, suffix)| suffix),
-            x86: crate::filter::x86_code_ranges(base),
+            x86: crate::approx::zones(&crate::filter::x86_code_ranges(base)),
             x86_targets: crate::filter::x86_target_end(base),
             index_step: if cfg.far { dense.max(far) } else { dense },
             slide: window.map(|window| Slide::new(window, dense, cfg.index_bits())),

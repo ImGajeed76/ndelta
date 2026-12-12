@@ -332,8 +332,9 @@ pub(super) struct Parser<'a> {
     pub(super) op_cost: u32,
     /// See `Config::rep_enough`.
     pub(super) rep_enough: usize,
-    /// x86-64 code ranges of the base and the shortest run along a diagonal whose differing
-    /// bytes all lie in reference fields that is taken as one approximate copy (0: never).
+    /// x86-64 code ranges of the base (their [`crate::approx::zones`]) and the shortest run along
+    /// a diagonal whose differing bytes all lie in reference fields that is taken as one
+    /// approximate copy (0: never).
     pub(super) code: &'a [(usize, usize)],
     /// Where the targets of its references may lie ([`crate::filter::x86_target_end`]).
     pub(super) targets: usize,
@@ -1021,7 +1022,7 @@ impl Parser<'_> {
             if k == limit {
                 break;
             }
-            if let Some(end) = crate::approx::field_end(self.base, (self.code, self.targets), q + k) {
+            if let Some(end) = crate::approx::field_end_in(self.base, (self.code, self.targets), q + k) {
                 changed += 1;
                 k = (end - q).min(limit);
                 continue;
