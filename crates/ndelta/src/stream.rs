@@ -173,6 +173,22 @@ fn on_base(pos: usize, diagonal: i128, len: usize) -> usize {
     (pos as i128 + diagonal).clamp(0, len as i128) as usize
 }
 
+/// Enters block hash `h` at base position `pos` in `slots` ([`Locator`]) unless `LOCATE_WAYS`
+/// of it come first in its run, or the run is longer than [`crate::PROBES`] (crafted blocks of
+/// one slot: each insertion walked the run; C26, sweep W096).
+fn enter(slots: &mut [(u64, u64)], h: u64, pos: usize) {
+    let size = slots.len();
+    let (mut at, mut same, mut walked) = (slot_of(h, size), 0, 0);
+    while slots[at].1 != 0 && same < LOCATE_WAYS && walked < crate::PROBES {
+        same += usize::from(slots[at].0 == h);
+        at = (at + 1) & (size - 1);
+        walked += 1;
+    }
+    if slots[at].1 == 0 {
+        slots[at] = (h, pos as u64 + 1);
+    }
+}
+
 impl<'a> Locator<'a> {
     #[allow(clippy::disallowed_methods)] // two slots a sampled block of the base: at most `LOCATE_SAMPLES` samples
     fn new(base: &'a [u8], threads: usize) -> Self {
@@ -190,14 +206,7 @@ impl<'a> Locator<'a> {
         });
         let mut slots = vec![(0u64, 0u64); size];
         for (h, pos) in hashed.into_iter().flatten() {
-            let (mut at, mut same) = (slot_of(h, size), 0);
-            while slots[at].1 != 0 && same < LOCATE_WAYS {
-                same += usize::from(slots[at].0 == h);
-                at = (at + 1) & (size - 1);
-            }
-            if slots[at].1 == 0 {
-                slots[at] = (h, pos as u64 + 1);
-            }
+            enter(&mut slots, h, pos);
         }
         Self { base, step, slots }
     }
@@ -218,7 +227,11 @@ impl<'a> Locator<'a> {
                 let block = &window[j..j + LOCATE_LEN];
                 let h = block_hash(block);
                 let mut at = slot_of(h, size);
-                while self.slots[at].1 != 0 {
+                // At most `PROBES` slots (C26, sweep W097).
+                for _ in 0..crate::PROBES {
+                    if self.slots[at].1 == 0 {
+                        break;
+                    }
                     if self.slots[at].0 == h
                         && let Ok(p) = usize::try_from(self.slots[at].1 - 1)
                         && p >= j
@@ -1885,6 +1898,31 @@ fn decode_in_order<'a>(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// A locator's table runs are walked [`crate::PROBES`] slots at most (C26, sweep W096/W097:
+    /// crafted blocks of one slot made each insertion and lookup walk all of them): a block past
+    /// such a run is neither entered nor found.
+    #[test]
+    fn locator_runs_are_walked_up_to_probes() {
+        let window = noise(4096, 7);
+        let h = block_hash(&window[..LOCATE_LEN]);
+        let size = 1 << 12;
+        let home = slot_of(h, size);
+        let mut slots = vec![(0u64, 0u64); size];
+        for d in 0..300 {
+            slots[(home + d) % size] = (h ^ 1, 1);
+        }
+        let mut entered = slots.clone();
+        enter(&mut entered, h, 0);
+        assert!(entered == slots, "entered past the run");
+        slots[(home + 300) % size] = (h, 1);
+        let locator = Locator { base: &window, step: LOCATE_STEP, slots };
+        assert_eq!(locator.find(&window, 0).0, None);
+        // Within a run it is found.
+        let mut slots = vec![(0u64, 0u64); size];
+        enter(&mut slots, h, 0);
+        assert_eq!(Locator { base: &window, step: LOCATE_STEP, slots }.find(&window, 0).0, Some(0));
+    }
 
     fn noise(len: usize, mut x: u64) -> Vec<u8> {
         (0..len)

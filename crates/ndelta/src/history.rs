@@ -362,13 +362,14 @@ impl Drop for Table {
 }
 
 impl Table {
-    /// The table of `prints`; of equal ones the first.
+    /// The table of `prints`; of equal ones the first. One past a run of [`crate::PROBES`]
+    /// (crafted fingerprints of one slot) is not entered, as in [`Table::distinct`] (C26, sweep W140).
     fn new(prints: &[u64]) -> Self {
         let size = (prints.len() * 2).next_power_of_two().max(64);
         let mut table = Self { slots: crate::encode::filled(size, 0), shift: 64 - size.trailing_zeros() };
         for (i, &f) in prints.iter().enumerate() {
             let mut at = table.home(f);
-            loop {
+            for _ in 0..crate::PROBES {
                 match table.slots[at] {
                     0 => {
                         table.slots[at] = u32::try_from(i + 1).expect("fingerprints of at most 64 GiB");
@@ -392,18 +393,20 @@ impl Table {
         let mut place = crate::encode::vec_for(list.len());
         place.extend(list.iter().map(|&f| {
             let mut at = table.home(f);
-            loop {
+            for _ in 0..crate::PROBES {
                 match table.slots[at] {
-                    0 => {
-                        prints.push(f);
-                        let place = u32::try_from(prints.len()).expect("fingerprints of at most 64 GiB");
-                        table.slots[at] = place;
-                        break place - 1;
-                    }
-                    s if prints[s as usize - 1] == f => break s - 1,
+                    0 => break,
+                    s if prints[s as usize - 1] == f => return s - 1,
                     _ => at = (at + 1) & (size - 1),
                 }
             }
+            // New, entered where the run ends within `PROBES`.
+            prints.push(f);
+            let place = u32::try_from(prints.len()).expect("fingerprints of at most 64 GiB");
+            if table.slots[at] == 0 {
+                table.slots[at] = place;
+            }
+            place - 1
         }));
         (prints, table, place)
     }
@@ -414,16 +417,17 @@ impl Table {
         (f >> self.shift) as usize
     }
 
-    /// Where `f` is in `prints` (the list the table was made of).
+    /// Where `f` is in `prints` (the list the table was made of), within [`crate::PROBES`].
     fn find(&self, prints: &[u64], f: u64) -> Option<usize> {
         let mut at = self.home(f);
-        loop {
+        for _ in 0..crate::PROBES {
             match self.slots[at] {
                 0 => return None,
                 s if prints[s as usize - 1] == f => return Some(s as usize - 1),
                 _ => at = (at + 1) & (self.slots.len() - 1),
             }
         }
+        None
     }
 }
 
@@ -1656,6 +1660,27 @@ fn layered(backs: &[usize], inner: &[u8]) -> Vec<u8> {
 mod tests {
     /// The cuts' first room is made fallibly (council round 17, Neon L1: `with_capacity`, past what
     /// a `Vec` holds on wasm32/arm32 from 2 GiB of data on).
+    /// Fingerprints of one slot are tabled in time linear in them (C26, sweep W140: a fingerprint
+    /// is a hash of the 16 bytes before a cut, which crafted data chooses, and each walked the run
+    /// of those before): one past a run of [`crate::PROBES`] is not entered, else as before.
+    #[test]
+    fn fingerprints_of_one_slot_are_tabled_in_linear_time() {
+        let time = |n: u64| {
+            let list: Vec<u64> = (1..=n).collect();
+            let start = std::time::Instant::now();
+            let (distinct, table, place) = Table::distinct(&list);
+            let found = list.iter().filter(|&&f| table.find(&distinct, f).is_some()).count();
+            let again = Table::new(&list);
+            let elapsed = start.elapsed();
+            assert_eq!((distinct.len(), place.len(), u64::from(place[place.len() - 1])), (n as usize, n as usize, n - 1));
+            assert!(found >= 64 && again.find(&list, 1) == Some(0));
+            elapsed
+        };
+        let (one, eight) = ((0..3).map(|_| time(4096)).min().unwrap(), (0..3).map(|_| time(32_768)).min().unwrap());
+        // 32,768 insertions and lookups each walking the run of those before: 64 times the work of 4,096.
+        assert!(eight.as_nanos() <= 8 * one.as_nanos() + 20_000_000, "{one:?} for 4,096, {eight:?} for 32,768");
+    }
+
     #[cfg(feature = "std")]
     #[test]
     fn the_cuts_first_room_is_fallible() {

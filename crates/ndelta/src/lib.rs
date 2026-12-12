@@ -312,7 +312,6 @@ impl<U: FnMut(&mut [u8])> core::ops::Deref for Filtered<'_, '_, U> {
 /// can make all of them one run, each lookup walking it; random hashes make a run this long about
 /// e^-48 of the time. Past it a lookup stops: a table of the decoder is refused, an encoder's
 /// finds nothing more there.
-#[cfg(feature = "words")]
 pub(crate) const PROBES: usize = 256;
 
 /// Sorts `v` through the `u64` sort the crate's other sorts share: each element type a sort is
