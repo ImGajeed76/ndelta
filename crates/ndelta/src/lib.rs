@@ -307,6 +307,14 @@ impl<U: FnMut(&mut [u8])> core::ops::Deref for Filtered<'_, '_, U> {
     }
 }
 
+/// Probes a lookup in an open-addressing table at most half full walks at most (C26, sweep W096,
+/// W097, W140, W145): its slots are a hash of the data that anyone can work out, so crafted data
+/// can make all of them one run, each lookup walking it; random hashes make a run this long about
+/// e^-48 of the time. Past it a lookup stops: a table of the decoder is refused, an encoder's
+/// finds nothing more there.
+#[cfg(feature = "words")]
+pub(crate) const PROBES: usize = 256;
+
 /// Sorts `v` through the `u64` sort the crate's other sorts share: each element type a sort is
 /// instantiated for costs the decoder about 3 KB.
 pub(crate) fn sort_indices(v: &mut [usize]) {

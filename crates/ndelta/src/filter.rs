@@ -672,8 +672,13 @@ impl Pieces {
 /// its rewriting (24, 16 and 24 bytes): at most 104 bytes a record live at once. Only reading
 /// (`dry`), after the names (C25: 9 before): the record, its piece's key, its `FuncInfo` and
 /// header key (72 bytes), and room for that `FuncInfo`'s ranges, 20 keys of 8 bytes, and their
-/// sort's copy: 392 bytes.
+/// sort's copy: 392 bytes. Undoing it (the decoder's output) takes no such pass: 9 bytes
+/// ([`PE_UNDO_SCRATCH`]).
 pub(crate) const PE_UNWIND_SCRATCH: usize = 33;
+
+/// [`PE_UNWIND_SCRATCH`] undoing the filter: 104 bytes a record at most (C26: the 33 of applying
+/// it were charged both ways).
+const PE_UNDO_SCRATCH: usize = 9;
 
 /// [`pe_unwind`] on `data`, the file from offset `at` on, holding the span of `layout`, the
 /// `FuncInfo`s rewriting at most `left` bytes (`usize::MAX`: any): false where they would rewrite
@@ -2084,7 +2089,7 @@ impl Undo {
                 match table {
                     Table::Unwind(u) => unwind_scratch(u),
                     Table::Macho(m) => macho_scratch(m, held.get(m.info.0.wrapping_sub(held_at)..m.info.1.wrapping_sub(held_at))),
-                    Table::PeUnwind => self.pe.as_ref().map_or(0, |l| (l.pdata.1 - l.pdata.0).saturating_mul(PE_UNWIND_SCRATCH)),
+                    Table::PeUnwind => self.pe.as_ref().map_or(0, |l| (l.pdata.1 - l.pdata.0).saturating_mul(PE_UNDO_SCRATCH)),
                     _ => 0,
                 }
             } else {
@@ -2278,7 +2283,7 @@ impl Choice {
     /// ([`Choice::holds`]), where undoing it the PE unwind data's `FuncInfos` rewrite more than its
     /// span, or where a growth fails (the data, a copy or the decoder's output, given up).
     pub(crate) fn apply_limited(self, data: &mut [u8], side: usize, forward: bool, lim: crate::Lim<'_>) -> Result<(), Error> {
-        let _held = lim.take(self.scratch(data, lim))?;
+        let _held = lim.take(self.scratch(data, lim, forward))?;
         self.holds(data, side, forward)?;
         // Undone (the decoder's output), the PE unwind data's FuncInfos rewrite its span at most:
         // they do where they lie apart, as the encoder found them (C25, Opus2 M1). As `apply`.
@@ -2327,13 +2332,13 @@ impl Choice {
         (self.filter & GO_FUNCS == 0 || self.go[side] >= layout.span.1) && matches!(pe_unwind_in(data, 0, layout, (true, true), 0), Ok(true))
     }
 
-    /// The scratch memory applying or undoing the filter on `data` takes, with a limit.
-    pub(crate) fn scratch(self, data: &[u8], lim: crate::Lim<'_>) -> usize {
+    /// The scratch memory applying (`forward`) or undoing the filter on `data` takes, with a limit.
+    pub(crate) fn scratch(self, data: &[u8], lim: crate::Lim<'_>, forward: bool) -> usize {
         if !lim.limited() {
             return 0;
         }
         match table_filter(self.filter) {
-            PE_UNWIND => pdata_range(data).map_or(0, |(s, e)| (e - s).saturating_mul(PE_UNWIND_SCRATCH)),
+            PE_UNWIND => pdata_range(data).map_or(0, |(s, e)| (e - s).saturating_mul(if forward { PE_UNWIND_SCRATCH } else { PE_UNDO_SCRATCH })),
             ELF_TABLES => unwind_tables(data).map_or(0, unwind_scratch),
             MACHO_TABLES => macho_unwind_tables(data).map_or(0, |m| macho_scratch(m, data.get(m.info.0..m.info.1))),
             _ => 0,
@@ -3368,6 +3373,31 @@ mod tests {
     fn undone(data: &mut [u8]) -> bool {
         let layout = pe_layout(&*data).unwrap();
         pe_unwind_in(data, 0, &layout, (false, false), layout.span.1 - layout.span.0).unwrap()
+    }
+
+    /// Undoing the PE unwind data takes the scratch it took before C25 (9 bytes a byte of the
+    /// exception table), not the 33 applying it takes for its read-only pass (C26): with a memory
+    /// limit the decoder's output and streamed outputs are undone where they were.
+    #[cfg(feature = "std")]
+    #[test]
+    fn undoing_pe_unwind_data_takes_its_own_scratch() {
+        let choice = Choice { filter: PE_UNWIND, go: [0; 2] };
+        let plain = pe_shared_maps(256, 1024, false);
+        let (s, e) = pdata_range(&plain[..]).unwrap();
+        let mut filtered = plain.clone();
+        assert_eq!(choice.apply_limited(&mut filtered, 0, true, crate::Lim::none(usize::MAX)), Ok(()));
+        let budget = crate::sync::Budget::new(12 * (e - s));
+        let mem = crate::sync::Mem::root(&budget);
+        let lim = mem.lim(usize::MAX);
+        assert_eq!(choice.apply_limited(&mut plain.clone(), 0, true, lim), Err(Error::TooLarge));
+        let mut undone = filtered.clone();
+        assert_eq!(choice.apply_limited(&mut undone, 1, false, lim), Ok(()));
+        assert_eq!(undone, plain);
+        let mut streamed = filtered.clone();
+        let mut undo = Undo::plan(choice, &streamed[..]).unwrap();
+        let len = streamed.len();
+        assert_eq!(undo.advance(&mut streamed, 0, len, lim).map(|done| done >= len), Ok(true));
+        assert_eq!(streamed, plain);
     }
 
     /// `FuncInfo`s naming one map are not rewritten once each: the filter is not applied to them

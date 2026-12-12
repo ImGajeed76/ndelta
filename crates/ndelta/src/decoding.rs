@@ -248,7 +248,7 @@ pub(crate) fn decode_one_mut(base: &mut [u8], delta: &[u8], lim: Lim<'_>) -> Res
             let base_len = base.len();
             // The filter's scratch, held while the base is filtered: it is undone (and its scratch
             // made again) once the inner delta is decoded.
-            let held = lim.hold(choice.scratch(base, lim))?;
+            let held = lim.hold(choice.scratch(base, lim, true))?;
             // Where its tables hold (C20 sweep N3): then it is not left part rewritten.
             choice.holds(base, 0, true)?;
             choice.apply_held(base, 0, true);

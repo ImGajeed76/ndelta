@@ -356,14 +356,15 @@ impl Table {
         Self { keys: vec![0; size], slots: vec![0; size], shift: 64 - size.trailing_zeros(), entries: Vec::new() }
     }
 
-    /// The entry of the word `text[s..e]` (key `k`), or the free slot for it.
+    /// The entry of the word `text[s..e]` (key `k`), or the free slot for it; `usize::MAX` past
+    /// [`crate::PROBES`] probes.
     #[allow(clippy::inline_always)] // as `key`
     #[inline(always)]
     fn find(&self, base: &[u8], text: &[u8], (s, e): (usize, usize), k: u64) -> Result<usize, usize> {
         let mask = self.keys.len() - 1;
         #[allow(clippy::cast_possible_truncation)]
         let mut i = (k.wrapping_mul(HASH_MUL) >> self.shift) as usize;
-        loop {
+        for _ in 0..crate::PROBES {
             let key = self.keys[i];
             if key == k {
                 let index = self.slots[i] as usize;
@@ -377,6 +378,7 @@ impl Table {
             }
             i = (i + 1) & mask;
         }
+        Err(usize::MAX)
     }
 
     #[allow(clippy::disallowed_methods)] // doubled within `within`'s room, charged before
@@ -489,8 +491,12 @@ impl<'a> Dict<'a> {
                         table.entries[index].count += 1;
                         index
                     }
-                    // Past the room nothing more is entered (the table never fills up).
-                    Err(_) if over => return,
+                    // Past the room nothing more is entered (the table never fills up); a run
+                    // past `PROBES`, crafted, is too large (C26, sweep W145).
+                    Err(i) if over || i == usize::MAX => {
+                        over = true;
+                        return;
+                    }
                     Err(i) => {
                         let index = table.entries.len();
                         // The tables grow by doubling, each moved while both are held: checked
@@ -1025,6 +1031,43 @@ mod tests {
         };
         let (one, eight) = ((0..3).map(|_| time(4096)).min().unwrap(), (0..3).map(|_| time(32_768)).min().unwrap());
         assert!(eight.as_nanos() <= 8 * one.as_nanos() + 20_000_000, "{one:?} for 4,096 words, {eight:?} for 32,768");
+    }
+
+    /// `n` distinct words of eight letters whose slots in the table ([`Table::find`]) all lie in its
+    /// first 1/1024: a short word's key is its bytes, so crafted text chooses its slot.
+    fn one_run(n: usize) -> Vec<u8> {
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut text = Vec::new();
+        while text.len() < 9 * n {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let word: [u8; 8] = core::array::from_fn(|i| b'a' + ((x >> (5 * i)) % 26) as u8);
+            if u64::from_le_bytes(word).wrapping_mul(HASH_MUL) >> 54 == 0 {
+                text.extend_from_slice(&word);
+                text.push(b' ');
+            }
+        }
+        text
+    }
+
+    /// Words whose slots make one run are refused, in time linear in them (C26, sweep W145: each
+    /// insertion walked the run, time quadratic in the base on the decoder's side): the decoder's
+    /// table is too large, the encoder makes none (the layer is not used).
+    #[test]
+    fn words_of_one_slot_run_are_refused_in_linear_time() {
+        let (few, many) = (one_run(4096), one_run(32_768));
+        let time = |text: &[u8]| {
+            let start = std::time::Instant::now();
+            let _ = Dict::within(text, usize::MAX);
+            start.elapsed()
+        };
+        let (one, eight) = ((0..3).map(|_| time(&few)).min().unwrap(), (0..3).map(|_| time(&many)).min().unwrap());
+        // 32,768 insertions each walking the run of those before: 64 times the work of 4,096.
+        assert!(eight.as_nanos() <= 8 * one.as_nanos() + 20_000_000, "{one:?} for 4,096 words, {eight:?} for 32,768");
+        assert!(Dict::within(&one_run(64), usize::MAX).is_ok());
+        assert_eq!(Dict::within(&many, usize::MAX).err(), Some(Error::TooLarge));
+        assert!(Dict::new(&many).is_none());
     }
 
     #[test]

@@ -105,7 +105,7 @@ fn pe(infos: usize, entries: usize) -> Vec<u8> {
 }
 
 /// The shapes [`shape`] makes.
-const KINDS: u8 = 10;
+const KINDS: u8 = 11;
 
 /// A pair of one of the shapes at about `size` bytes, `a` and `b` its two free parameters.
 fn shape(kind: u8, size: usize, a: usize, b: usize) -> (Vec<u8>, Vec<u8>) {
@@ -269,6 +269,26 @@ fn shape(kind: u8, size: usize, a: usize, b: usize) -> (Vec<u8>, Vec<u8>) {
                 new[last - block / 2] ^= 1;
             }
             (d, new)
+        }
+        // Text of distinct words of eight letters whose slots in the words table all lie in its
+        // first 1/1024 (a short word's key is its bytes; C26).
+        10 => {
+            let words = |seed: u64| {
+                let mut x = 0x2545_f491_4f6c_dd1du64 ^ seed;
+                let mut text = Vec::new();
+                while text.len() < size {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    let word: [u8; 8] = std::array::from_fn(|i| b'a' + ((x >> (5 * i)) % 26) as u8);
+                    if u64::from_le_bytes(word).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54 == 0 {
+                        text.extend_from_slice(&word);
+                        text.push(b' ');
+                    }
+                }
+                text
+            };
+            (words(a as u64), words(a as u64 ^ (b as u64) << 16 | 1))
         }
         // A PE image whose `FuncInfo`s all name one IP-to-state map (C25).
         _ => {
