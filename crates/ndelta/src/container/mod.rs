@@ -482,6 +482,137 @@ mod tests {
         assert_eq!(found.iter().map(key).collect::<Vec<_>>(), serial);
     }
 
+    /// `n` deflate streams of 256 bytes alike but their last two, each named by 256 bytes alike
+    /// but their last two (`at` and its index), the plain text of each a few bytes.
+    fn alike_streams(n: usize, at: usize) -> (Vec<u8>, Vec<super::Stream>) {
+        let (mut data, mut streams) = (Vec::new(), Vec::new());
+        for k in 0..n {
+            let start = data.len();
+            data.extend_from_slice(&[b'x'; 254]);
+            data.extend_from_slice(&((at + k) as u16).to_le_bytes());
+            let name = data.len();
+            data.extend_from_slice(&[b'n'; 254]);
+            data.extend_from_slice(&((at + k) as u16).to_le_bytes());
+            let plain = vec![0; 64 + k % 7];
+            streams.push(super::Stream { start, len: 256, plain, kind: super::Kind::Deflate, name: Some(name..name + 256), pdf: false, scanned: start..start + 256 });
+        }
+        (data, streams)
+    }
+
+    /// Counterparts by name and length, and streams the other side holds, are found in time
+    /// n log n in the streams (C26, sweep W117, W118, W121, W122: each new stream walked the
+    /// base's names, each base stream the new ones of its length, compared byte for byte).
+    #[test]
+    fn counterparts_and_held_streams_are_found_in_n_log_n() {
+        use super::{Kind, Scan, counterparts, skipped};
+        // As each was found before: the first of a name, else the first of the least distance
+        // in length of the same kind (and method unless any).
+        let (base, mut base_streams) = alike_streams(40, 0);
+        let (new, mut found) = alike_streams(40, 20);
+        for (k, s) in base_streams.iter_mut().enumerate() {
+            s.kind = [Kind::Deflate, Kind::Png, Kind::Zstd][k % 3];
+            s.plain = vec![0; k * 7 % 23];
+        }
+        for (k, s) in found.iter_mut().enumerate() {
+            s.kind = [Kind::Deflate, Kind::Png][k % 2];
+            s.plain = vec![0; k * 5 % 29];
+            if k % 4 == 0 {
+                s.name = None;
+            }
+        }
+        let changed: Vec<usize> = (0..found.len()).collect();
+        for any in [false, true] {
+            let want: Vec<Option<usize>> = found
+                .iter()
+                .map(|s| {
+                    let name = s.name.clone().map(|n| &new[n]);
+                    let named = name.and_then(|name| base_streams.iter().position(|b| b.name.clone().is_some_and(|n| &base[n] == name)));
+                    named.or_else(|| {
+                        (0..base_streams.len())
+                            .filter(|&k| base_streams[k].kind.png() == s.kind.png() && (any || !base_streams[k].kind.other_method()))
+                            .min_by_key(|&k| base_streams[k].plain.len().abs_diff(s.plain.len()))
+                    })
+                })
+                .collect();
+            assert_eq!(counterparts((&base, &base_streams), (&new, &found), &changed, any), want, "{any}");
+        }
+        let time = |n: usize| {
+            let (base, mut base_streams) = alike_streams(n, 0);
+            let (new, found) = alike_streams(n, n);
+            let changed: Vec<usize> = (0..n).collect();
+            let start = std::time::Instant::now();
+            let (list, _) = skipped((&base, &mut base_streams), (&new, &found), &changed, Scan::default());
+            assert_eq!(list, []);
+            start.elapsed()
+        };
+        let (one, eight) = ((0..3).map(|_| time(1024)).min().unwrap(), (0..3).map(|_| time(8192)).min().unwrap());
+        // 8,192 streams each comparing 8,192 names and bytes of 256: 64 times the work of 1,024.
+        assert!(eight.as_nanos() <= 8 * one.as_nanos() + 20_000_000, "{one:?} for 1,024, {eight:?} for 8,192");
+    }
+
+    /// Base streams of one start are compared with the new data's candidates up to four times the
+    /// base's bytes and 64 MiB, then the candidates are inflated, which gives the same (C26, sweep
+    /// W123: each candidate compared all of them, byte for byte).
+    #[test]
+    fn known_streams_of_one_start_are_compared_in_linear_time() {
+        use super::BaseStreams;
+        let (base, streams) = alike_streams(16, 0);
+        let known = BaseStreams::new(&base, &streams);
+        assert_eq!(known.plain(&base[256 * 2 * 5..], usize::MAX).map(|f| f.0), Some(256));
+        assert_eq!(known.plain(&base[256 * 2 * 5..], 63), None);
+        let time = |n: usize| {
+            let (base, streams) = alike_streams(n, 0);
+            let (new, _) = alike_streams(n, n);
+            let known = BaseStreams::new(&base, &streams);
+            let start = std::time::Instant::now();
+            assert!((0..n).all(|k| known.plain(&new[512 * k..], usize::MAX).is_none()));
+            start.elapsed()
+        };
+        let (one, eight) = ((0..3).map(|_| time(1024)).min().unwrap(), (0..3).map(|_| time(8192)).min().unwrap());
+        // 8,192 candidates each comparing 8,192 streams of 256 bytes: 64 times the work of 1,024.
+        assert!(eight.as_nanos() <= 8 * one.as_nanos() + 20_000_000, "{one:?} for 1,024, {eight:?} for 8,192");
+    }
+
+    /// DEX files are paired in time linear in them, or past a million pairs weighed not at all
+    /// (C26, sweep W125: each new one weighed all those of the base left).
+    #[test]
+    fn dex_files_are_paired_in_linear_time() {
+        let dex = |n: usize| -> Vec<Vec<u8>> { (0..n).map(|k| [&b"dex\n035\0"[..], &vec![0; 0x68 + k % 300]].concat()).collect() };
+        let few = dex(40);
+        let few: Vec<&[u8]> = few.iter().map(Vec::as_slice).collect();
+        assert!(super::dex_pairs(&few, &few, 1).is_empty(), "no numbering changed");
+        let time = |n: usize| {
+            let (base, new) = (dex(n), dex(n));
+            let (base, new): (Vec<&[u8]>, Vec<&[u8]>) = (base.iter().map(Vec::as_slice).collect(), new.iter().map(Vec::as_slice).collect());
+            let start = std::time::Instant::now();
+            let _ = super::dex_pairs(&base, &new, 1);
+            start.elapsed()
+        };
+        let (one, eight) = ((0..3).map(|_| time(2048)).min().unwrap(), (0..3).map(|_| time(16_384)).min().unwrap());
+        // 16,384 DEX files each weighing those left of 16,384: 64 times the work of 2,048.
+        assert!(eight.as_nanos() <= 8 * one.as_nanos() + 20_000_000, "{one:?} for 2,048, {eight:?} for 16,384");
+    }
+
+    /// Many small streams of one large counterpart do not each code it to weigh the container
+    /// (C26, sweep W119; W120 as well, for the trials of expanding them): past four times the
+    /// streams' and the base's plain text and 64 MiB, level 2 does not weigh it.
+    #[test]
+    fn many_streams_of_one_counterpart_are_weighed_in_linear_time() {
+        let big = text(1, 1 << 20);
+        let base_streams = vec![super::Stream { start: 0, len: 16, plain: big.clone(), kind: super::Kind::Deflate, name: None, pdf: false, scanned: 0..16 }];
+        let base = vec![0u8; 16];
+        let time = |n: usize| {
+            let found: Vec<super::Stream> = (0..n).map(|k| super::Stream { start: k, len: 1, plain: big[k * 64..k * 64 + 64].to_vec(), kind: super::Kind::Deflate, name: None, pdf: false, scanned: k..k + 1 }).collect();
+            let new = vec![0u8; n];
+            let start = std::time::Instant::now();
+            let _ = super::weigh_early(Some((1 << 30, u64::MAX)), (&base, &base_streams), (&new, &found, (0..n).collect()), crate::Options::level(2));
+            start.elapsed()
+        };
+        let (one, eight) = ((0..3).map(|_| time(64)).min().unwrap(), (0..3).map(|_| time(512)).min().unwrap());
+        // 512 small streams each coded against 1 MiB: 8 times the work of 64 for about as much data.
+        assert!(eight.as_nanos() <= 2 * one.as_nanos() + 20_000_000, "{one:?} for 64, {eight:?} for 512");
+    }
+
     // The decoder's scan, passing over the ranges the encoder lists, finds exactly the base
     // streams the encoder kept: on one thread and ahead on several.
     #[cfg(feature = "corrections")]

@@ -17,6 +17,10 @@ pub(super) struct BaseStreams<'a> {
     streams: &'a [Stream],
     /// The first bytes of each, and its index in `streams`; sorted.
     by_start: Vec<([u8; 16], usize)>,
+    /// Bytes [`BaseStreams::plain`] compares at most: crafted streams of one start were compared
+    /// at every candidate (C26, sweep W123). Past them the data is inflated, which gives the same:
+    /// a stream's length is what inflating it reads, so the data starts with one at most.
+    left: core::sync::atomic::AtomicUsize,
 }
 
 impl<'a> BaseStreams<'a> {
@@ -28,7 +32,7 @@ impl<'a> BaseStreams<'a> {
             .filter_map(|(k, s)| Some((*base[s.start..s.start + s.len].first_chunk()?, k)))
             .collect();
         by_start.sort_unstable();
-        Self { base, streams, by_start }
+        Self { base, streams, by_start, left: base.len().saturating_mul(4).saturating_add(64 << 20).into() }
     }
 
     /// The bytes and plain text of the base's stream `data` starts with, if that has at most
@@ -36,10 +40,16 @@ impl<'a> BaseStreams<'a> {
     pub(super) fn plain(&self, data: &[u8], limit: usize) -> Option<(usize, Vec<u8>)> {
         let key = data.first_chunk::<16>()?;
         let from = self.by_start.partition_point(|(start, _)| start < key);
-        self.by_start[from..].iter().take_while(|(start, _)| start == key).find_map(|&(_, k)| {
+        for &(_, k) in self.by_start[from..].iter().take_while(|(start, _)| start == key) {
             let s = &self.streams[k];
-            (s.plain.len() <= limit && data.starts_with(&self.base[s.start..s.start + s.len])).then(|| (s.len, s.plain.clone()))
-        })
+            // Threads may each take the same bytes: at most that many times the bytes.
+            let left = self.left.load(core::sync::atomic::Ordering::Relaxed).checked_sub(s.len)?;
+            self.left.store(left, core::sync::atomic::Ordering::Relaxed);
+            if s.plain.len() <= limit && data.starts_with(&self.base[s.start..s.start + s.len]) {
+                return Some((s.len, s.plain.clone()));
+            }
+        }
+        None
     }
 }
 
@@ -181,24 +191,24 @@ fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, b
     if found.is_empty() {
         return Err(Failed::Png(false));
     }
-    // Streams the base holds byte for byte are left as they are.
-    let mut by_len: BTreeMap<usize, Vec<&[u8]>> = BTreeMap::new();
-    for s in &base_streams {
-        by_len.entry(s.len).or_default().push(&base[s.start..s.start + s.len]);
+    // Streams the base holds byte for byte are left as they are (by their bytes: one length's
+    // were compared each with each; C26, sweep W121).
+    let mut bytes: BTreeMap<&[u8], usize> = BTreeMap::new();
+    for (k, s) in base_streams.iter().enumerate() {
+        bytes.insert(&base[s.start..s.start + s.len], k);
     }
-    let changed: Vec<usize> = (0..found.len())
-        .filter(|&k| {
-            let s = &found[k];
-            !by_len.get(&s.len).is_some_and(|same| same.contains(&&new[s.start..s.start + s.len]))
-        })
-        .collect();
+    let changed: Vec<usize> = (0..found.len()).filter(|&k| !bytes.contains_key(&new[found[k].start..found[k].start + found[k].len])).collect();
     let (skips, skipped_work) = if skips { crate::phases::during("skips", 0, || skipped((base, &mut base_streams), (new, &found), &changed, scan)) } else { (Vec::new(), 0) };
     scan.skips = !skips.is_empty();
     let budget = budget.filter(|_| options.tuned().level == 2);
     let Ok((changed, least)) = crate::phases::during("probes", crate::phases::key(&[], &[changed.len() as u64, changed.first().map_or(0, |&k| found[k].start as u64)]), || weigh_early(budget, (base, &base_streams), (new, &found, changed), options)) else { return Err(Failed::Png(scan.png)) };
     #[cfg(ndelta_knobs)]
     let residual: usize = changed.iter().map(|&k| found[k].len).sum();
-    let analysed = parallel_map(&changed, threads, |&k| analyse(&found[k], (base, &base_streams), new, (options, budget), threads));
+    let others: Vec<(usize, Option<usize>)> = changed.iter().copied().zip(counterparts((base, &base_streams), (new, &found), &changed, false)).collect();
+    // What their expansions' trials code at most (C26, sweep W120): many small streams of one
+    // large counterpart coded it each.
+    let fair = fair(others.iter().map(|&(k, other)| (found[k].plain.len(), other.map_or(0, |b| base_streams[b].plain.len()))), &base_streams);
+    let analysed = parallel_map(&others, threads, |&(k, other)| analyse(&found[k], (base, &base_streams, other), new, (options, budget, fair), threads));
     // The body within what a `Vec` holds, else not this layer (32-bit targets: Opus r14 S1).
     let Some(_) = changed.iter().zip(&analysed).filter_map(|(&k, a)| Some(found[k].plain.len() + a.as_ref()?.1.len())).try_fold(new.len(), usize::checked_add).filter(|&n| n <= BODY_MOST) else { return Err(Failed::Png(false)) };
     let mut body = Vec::with_capacity(new.len());
@@ -345,16 +355,16 @@ pub(super) fn skipped((base, base_streams): (&[u8], &mut Vec<Stream>), (new, fou
     if total.saturating_add(widest) > max_plain {
         return (Vec::new(), 0);
     }
-    let mut by_len: BTreeMap<usize, Vec<&[u8]>> = BTreeMap::new();
-    for s in found {
-        by_len.entry(s.len).or_default().push(&new[s.start..s.start + s.len]);
+    // By their bytes: one length's were compared each with each (C26, sweep W122).
+    let mut bytes: BTreeMap<&[u8], usize> = BTreeMap::new();
+    for (k, s) in found.iter().enumerate() {
+        bytes.insert(&new[s.start..s.start + s.len], k);
     }
-    let partners: alloc::collections::BTreeSet<usize> =
-        changed.iter().filter_map(|&k| counterpart(&found[k], new, base_streams, base)).collect();
+    let partners: alloc::collections::BTreeSet<usize> = counterparts((base, base_streams), (new, found), changed, false).into_iter().flatten().collect();
     let skip: Vec<bool> = base_streams
         .iter()
         .enumerate()
-        .map(|(k, b)| !partners.contains(&k) && by_len.get(&b.len).is_some_and(|same| same.contains(&&base[b.start..b.start + b.len])))
+        .map(|(k, b)| !partners.contains(&k) && bytes.contains_key(&base[b.start..b.start + b.len]))
         .collect();
     // Nothing skipped where the list cannot be made (the decoder's scan then finds them all).
     let Some(list) = skip_list(base, scan, base_streams, &skip) else { return (Vec::new(), 0) };

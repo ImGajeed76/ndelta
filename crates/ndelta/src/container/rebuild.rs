@@ -16,18 +16,39 @@ pub(super) enum Follow {
 /// expanded only where they pay ([`expansion_sizes`]).
 pub(super) const DOUBTFUL_SHARE: usize = 20;
 
-/// The base stream most like new stream `s` (its index): the zip entry of the same name, else
-/// the base's stream of the same kind (PNG or not) whose plain text is closest in length.
-pub(super) fn counterpart(s: &Stream, new: &[u8], base_streams: &[Stream], base: &[u8]) -> Option<usize> {
-    if let Some(name) = &s.name {
-        let name = &new[name.clone()];
-        if let Some(k) = base_streams.iter().position(|b| b.name.as_ref().is_some_and(|n| &base[n.clone()] == name)) {
-            return Some(k);
+/// The base stream most like each new stream `changed` of `found` (its index): the zip entry of
+/// the same name (the first), else the base's stream of the same kind (PNG or not; another
+/// method only where `any`) whose plain text is closest in length (the first of those). From an
+/// index of the base's streams made once (C26, sweep W117/W118: each walked them all, time
+/// quadratic in a zip's entries).
+pub(super) fn counterparts((base, base_streams): (&[u8], &[Stream]), (new, found): (&[u8], &[Stream]), changed: &[usize], any: bool) -> Vec<Option<usize>> {
+    let mut named: BTreeMap<&[u8], usize> = BTreeMap::new();
+    for (k, b) in base_streams.iter().enumerate().rev() {
+        if let Some(name) = &b.name {
+            #[allow(clippy::disallowed_methods)] // one a stream of the base, held
+            named.insert(&base[name.clone()], k);
         }
     }
-    (0..base_streams.len())
-        .filter(|&k| base_streams[k].kind.png() == s.kind.png() && !base_streams[k].kind.other_method())
-        .min_by_key(|&k| base_streams[k].plain.len().abs_diff(s.plain.len()))
+    // By kind (PNG, then another method unless `any`) and plain length, then index.
+    let key = |png: bool, other: bool, len: usize| u64::from(png) << 63 | u64::from(other && !any) << 62 | len as u64;
+    let of = |k: usize| key(base_streams[k].kind.png(), base_streams[k].kind.other_method(), base_streams[k].plain.len());
+    let order = crate::order_by_key(base_streams.len(), of);
+    changed
+        .iter()
+        .map(|&j| {
+            let s = &found[j];
+            if let Some(&k) = s.name.as_ref().and_then(|name| named.get(&new[name.clone()])) {
+                return Some(k);
+            }
+            // The first at the least length at or above, and the first at the most below.
+            let want = key(s.kind.png(), false, s.plain.len());
+            let first = |want: u64| order.partition_point(|&k| of(k) < want);
+            let at = first(want);
+            let below = at.checked_sub(1).map(|p| order[first(of(order[p]))]);
+            let kind = |k: &usize| of(*k) >> 62 == want >> 62;
+            order.get(at).copied().filter(kind).into_iter().chain(below.filter(kind)).min_by_key(|&k| (of(k).abs_diff(want), k))
+        })
+        .collect()
 }
 
 /// The raw deflate data of stream `s` of `data` (of a PNG's, inside its zlib stream).

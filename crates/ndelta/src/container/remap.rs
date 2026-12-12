@@ -170,6 +170,11 @@ pub(super) fn dex_pairs(base_plains: &[&[u8]], new: &[&[u8]], threads: usize) ->
         .copied()
         .filter(|p| crate::dex::is_dex(p))
         .collect();
+    // Pairs weighed at most: past them (crafted APKs of many DEX files) none are remapped (C26,
+    // sweep W125: each weighed all the free ones).
+    if wanted.len().saturating_mul(free.len()) > 1 << 20 {
+        return Vec::new();
+    }
     // The largest first: they have the most to gain.
     let order = crate::order_by_key(wanted.len(), |k| !(wanted[k].len() as u64));
     let wanted = crate::in_order(wanted, &order);

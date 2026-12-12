@@ -152,7 +152,7 @@ pub(super) fn weigh_early(budget: Option<(usize, u64)>, base: (&[u8], &[Stream])
     if changed.is_empty() {
         return Err(());
     }
-    let least = least_inner(base, (new, found, &changed), options).max(residual(budget.0, found, &changed));
+    let least = least_inner(base, (new, found, &changed), options).ok_or(())?.max(residual(budget.0, found, &changed));
     if cannot_pay(least, least_layer_work((base.1, found, &changed), new.len()), budget, new.len()) {
         return Err(());
     }
@@ -181,41 +181,43 @@ fn residual(plain: usize, found: &[Stream], changed: &[usize]) -> usize {
 /// is copied (a whole expanded copy took an arXiv paper's PDF from 0.96 GB to 1.5 GB), and
 /// large streams by a sample ([`LEAST_SAMPLE`]). Made once
 /// for both of [`cannot_pay`]'s checks.
-fn least_inner((base, base_streams): (&[u8], &[Stream]), (new, found, changed): (&[u8], &[Stream], &[usize]), options: Options) -> usize {
+fn least_inner((base, base_streams): (&[u8], &[Stream]), (new, found, changed): (&[u8], &[Stream], &[usize]), options: Options) -> Option<usize> {
     let quick = Options { level: 1, ..options.containers(false) };
+    let others = counterparts((base, base_streams), (new, found), changed, true);
+    let sample = |len: usize| len.min(LEAST_SAMPLE);
+    // Many small streams of one large counterpart coded it each (C26, sweep W119): past what is
+    // fair, level 2 does not weigh the container (it is not coded).
+    if !fair(changed.iter().zip(&others).map(|(&k, other)| (sample(found[k].plain.len()), other.map_or(0, |b| sample(base_streams[b].plain.len())))), base_streams) {
+        return None;
+    }
     let deltas: usize = changed
         .iter()
-        .map(|&k| {
+        .zip(others)
+        .map(|(&k, other)| {
             let s = &found[k];
-            let other = nearest(s, new, base_streams, base).map_or(&[][..], |k| &base_streams[k].plain[..]);
+            let other = other.map_or(&[][..], |k| &base_streams[k].plain[..]);
             // Larger streams by their first `LEAST_SAMPLE` bytes, scaled to their length.
             let (from, to) = (&other[..other.len().min(LEAST_SAMPLE)], &s.plain[..s.plain.len().min(LEAST_SAMPLE)]);
             let delta = crate::encode_one(from, to, quick).len();
             usize::try_from(delta as u128 * s.plain.len() as u128 / to.len().max(1) as u128).unwrap_or(usize::MAX)
         })
         .sum();
-    deltas * INNER_FLOOR_PERCENT / 100
+    Some(deltas * INNER_FLOOR_PERCENT / 100)
+}
+
+/// Whether coding streams against their counterparts (`pairs`: the plain bytes of each and of
+/// its counterpart) codes counterparts' bytes at most four times the streams' and the base's
+/// plain text, and 64 MiB: real containers' counterparts are about their streams' size.
+pub(super) fn fair(pairs: impl Iterator<Item = (usize, usize)>, base_streams: &[Stream]) -> bool {
+    let (own, others) = pairs.fold((0usize, 0usize), |(a, b), (own, other)| (a.saturating_add(own), b.saturating_add(other)));
+    let base_plain = base_streams.iter().fold(0usize, |n, s| n.saturating_add(s.plain.len()));
+    others <= own.saturating_add(base_plain).saturating_mul(4).saturating_add(64 << 20)
 }
 
 /// The most of a stream's plain text (and of its counterpart's) [`least_inner`] codes: the
 /// memory of a 16 MiB level 1 delta, where a tar.gz's 161 MB stream took its level 2 encode
 /// from 1.0 GB to 1.7 GB.
 const LEAST_SAMPLE: usize = 16 << 20;
-
-/// The base stream [`least_inner`] codes new stream `s` against: the zip entry of the same
-/// name, else the stream of the same kind (PNG or not, any method) whose plain text is closest
-/// in length.
-fn nearest(s: &Stream, new: &[u8], base_streams: &[Stream], base: &[u8]) -> Option<usize> {
-    let named = s.name.as_ref().and_then(|name| {
-        let name = &new[name.clone()];
-        base_streams.iter().position(|b| b.name.as_ref().is_some_and(|n| &base[n.clone()] == name))
-    });
-    named.or_else(|| {
-        (0..base_streams.len())
-            .filter(|&k| base_streams[k].kind.png() == s.kind.png())
-            .min_by_key(|&k| base_streams[k].plain.len().abs_diff(s.plain.len()))
-    })
-}
 
 /// The least of the layer's decoding work (thousandths of a nanosecond, [`layer_work`] and
 /// [`layer_kernel_work`]) before the streams are analysed: each changed stream rebuilt at the
@@ -259,8 +261,8 @@ pub(super) fn cannot_pay(least: usize, layer: u64, (budget, plain_time): (usize,
 /// What rebuilds new stream `s` from its plain text (as [`corrections`]), if it is worth
 /// expanding: large corrections can cost more than they save, and then the stream stays
 /// compressed (looked at early, from an estimate, and again).
-pub(super) fn analyse(s: &Stream, (base, base_streams): (&[u8], &[Stream]), new: &[u8], (options, budget): (Options, Option<(usize, u64)>), threads: usize) -> Option<(Kind, Vec<u8>, u64)> {
-    let (raw, other) = (&new[s.start..s.start + s.len], counterpart(s, new, base_streams, base));
+pub(super) fn analyse(s: &Stream, (base, base_streams, other): (&[u8], &[Stream], Option<usize>), new: &[u8], (options, budget, fair): (Options, Option<(usize, u64)>, bool), threads: usize) -> Option<(Kind, Vec<u8>, u64)> {
+    let raw = &new[s.start..s.start + s.len];
     let _phase = crate::phases::enter("analyse", crate::phases::key(&[raw], &[s.start as u64]));
     // A PNG image's rebuild is charged again with its time once known ([`png_cannot_pay`]).
     let budget = budget.filter(|_| options.tuned().level == 2 && s.kind.png());
@@ -269,7 +271,7 @@ pub(super) fn analyse(s: &Stream, (base, base_streams): (&[u8], &[Stream]), new:
     // Corrections only where the receiver can apply them (`Options::corrections`).
     let pays = |corrections: usize| {
         options.corrections_ok()
-            && (crate::times(corrections, DOUBTFUL_SHARE) <= raw.len() as u64 || {
+            && (crate::times(corrections, DOUBTFUL_SHARE) <= raw.len() as u64 || fair && {
                 let (plain, compressed) = *sizes.get_or_init(|| expansion_sizes(options, base, other.map(|k| &base_streams[k]), s, raw));
                 plain + corrections < compressed
             })
