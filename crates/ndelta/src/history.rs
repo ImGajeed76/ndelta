@@ -1287,25 +1287,31 @@ impl Window {
         self.step_held(removed, added).expect("held");
     }
 
-    /// The slot of `f`, or the free one it would take.
-    fn slot(&self, f: u64) -> usize {
+    /// The slot of `f`, or the free one it would take; none past a run of [`crate::PROBES`]
+    /// (crafted fingerprints of one slot, each walking the run: C26). The counts are then not
+    /// whole.
+    fn slot(&self, f: u64) -> Option<usize> {
         let mask = self.slots.len() - 1;
         #[allow(clippy::cast_possible_truncation)]
         let mut at = (f >> self.shift) as usize;
-        while self.slots[at].since != 0 && self.slots[at].print != f {
+        for _ in 0..crate::PROBES {
+            if self.slots[at].since == 0 || self.slots[at].print == f {
+                return Some(at);
+            }
             at = (at + 1) & mask;
         }
-        at
+        None
     }
 
     /// Whether the latest version holds `f`.
     fn counted(&self, f: u64) -> bool {
-        self.slots[self.slot(f)].count > 0
+        self.slot(f).is_some_and(|at| self.slots[at].count > 0)
     }
 
     /// Whether the version stamped `stamp` (one kept) held `f`.
     fn holds(&self, f: u64, stamp: u32) -> bool {
-        let e = self.slots[self.slot(f)];
+        let Some(at) = self.slot(f) else { return false };
+        let e = self.slots[at];
         e.since != 0 && ((e.count > 0 && stamp >= e.since) || (stamp < e.died && e.died - stamp <= Past::BITS && e.past >> (e.died - stamp - 1) & 1 == 1))
     }
 
@@ -1318,7 +1324,10 @@ impl Window {
         let now = self.now + 1;
         self.now = now;
         for &(_, f) in removed {
-            let at = self.slot(f);
+            let Some(at) = self.slot(f) else {
+                self.over = true;
+                return Ok(());
+            };
             let e = &mut self.slots[at];
             debug_assert!(e.since != 0 && e.count > 0, "a fingerprint the latest version holds");
             e.count = e.count.saturating_sub(1);
@@ -1329,14 +1338,17 @@ impl Window {
             }
         }
         for &(_, f) in added {
-            let mut at = self.slot(f);
+            let Some(mut at) = self.slot(f) else {
+                self.over = true;
+                return Ok(());
+            };
             if self.slots[at].since == 0 {
                 if (self.used + 1) * 2 > self.slots.len() {
-                    if !self.rebuild()? {
+                    let Some(again) = self.rebuild()?.then(|| self.slot(f)).flatten() else {
                         self.over = true;
                         return Ok(());
-                    }
-                    at = self.slot(f);
+                    };
+                    at = again;
                 }
                 self.slots[at] = Entry { print: f, ..Entry::default() };
                 self.used += 1;
@@ -1351,7 +1363,8 @@ impl Window {
     }
 
     /// The table again without the fingerprints no kept version holds, with room for as many
-    /// again as it keeps; `false` (nothing changed) where that passes `most`.
+    /// again as it keeps; `false` (nothing changed) where that passes `most`, or (the counts not
+    /// whole) where a run passes [`crate::PROBES`].
     fn rebuild(&mut self) -> Result<bool, Full> {
         let now = self.now;
         let kept: Vec<Entry> = crate::grow::collected(self.slots.iter().filter(|e| e.since != 0 && (e.count > 0 || now - e.died < Past::BITS && e.past != 0)).copied())?;
@@ -1366,7 +1379,7 @@ impl Window {
         self.shift = 64 - size.trailing_zeros();
         self.used = kept.len();
         for e in kept {
-            let at = self.slot(e.print);
+            let Some(at) = self.slot(e.print) else { return Ok(false) };
             self.slots[at] = e;
         }
         Ok(true)
@@ -1390,22 +1403,27 @@ impl Places {
         self.taken.clear();
     }
 
-    /// The slot of `f` or the free one it would take.
-    fn slot(&self, f: u64) -> usize {
+    /// The slot of `f` or the free one it would take; none past a run of [`crate::PROBES`]
+    /// (crafted fingerprints of one slot, each walking the run: C26). A place not kept is not
+    /// matched.
+    fn slot(&self, f: u64) -> Option<usize> {
         let mask = self.slots.len() - 1;
         #[allow(clippy::cast_possible_truncation)]
         let mut at = (f >> (64 - self.slots.len().trailing_zeros())) as usize;
-        while self.slots[at].1 != 0 && self.slots[at].0 != f {
+        for _ in 0..crate::PROBES {
+            if self.slots[at].1 == 0 || self.slots[at].0 == f {
+                return Some(at);
+            }
             at = (at + 1) & mask;
         }
-        at
+        None
     }
 
     fn get(&self, f: u64) -> Option<usize> {
         if self.slots.is_empty() {
             return None;
         }
-        self.slots[self.slot(f)].1.checked_sub(1)
+        self.slots[self.slot(f)?].1.checked_sub(1)
     }
 
     /// Keeps `place` for `f` unless it has one; [`Full`] where it cannot be held (32-bit
@@ -1420,14 +1438,15 @@ impl Places {
             let taken = core::mem::take(&mut self.taken);
             self.taken.room_for(taken.len())?;
             for was in taken {
-                let at = self.slot(old[was].0);
+                let Some(at) = self.slot(old[was].0) else { continue };
                 self.slots[at] = old[was];
                 #[allow(clippy::disallowed_methods)] // within the room just made
                 self.taken.push(at);
             }
         }
-        let at = self.slot(f);
-        if self.slots[at].1 == 0 {
+        if let Some(at) = self.slot(f)
+            && self.slots[at].1 == 0
+        {
             self.slots[at] = (f, place + 1);
             self.taken.grown(at)?;
         }
@@ -1679,6 +1698,31 @@ mod tests {
         let (one, eight) = ((0..3).map(|_| time(4096)).min().unwrap(), (0..3).map(|_| time(32_768)).min().unwrap());
         // 32,768 insertions and lookups each walking the run of those before: 64 times the work of 4,096.
         assert!(eight.as_nanos() <= 8 * one.as_nanos() + 20_000_000, "{one:?} for 4,096, {eight:?} for 32,768");
+    }
+
+    /// Fingerprints of one slot are counted and placed in time linear in them (C26, as `Table`:
+    /// the window's counts and the cuts' places walked the run of those before): past a run of
+    /// [`crate::PROBES`] the counts are not used and the places not kept.
+    #[test]
+    fn counts_and_places_of_one_slot_take_linear_time() {
+        let time = |n: usize| {
+            let cuts: Vec<Cut> = (1..=n).map(|k| (k, k as u64)).collect();
+            let start = std::time::Instant::now();
+            let mut window = Window::of(&[]);
+            window.step(&[], &cuts);
+            let mut places = Places::default();
+            for &(q, f) in &cuts {
+                places.insert(f, q).unwrap();
+            }
+            assert_eq!(places.get(1), Some(1));
+            start.elapsed()
+        };
+        let (one, eight) = ((0..3).map(|_| time(4096)).min().unwrap(), (0..3).map(|_| time(32_768)).min().unwrap());
+        // 32,768 fingerprints each walking the run of those before: 64 times the work of 4,096.
+        assert!(eight.as_nanos() <= 8 * one.as_nanos() + 20_000_000, "{one:?} for 4,096, {eight:?} for 32,768");
+        let mut window = Window::of(&[]);
+        window.step(&[], &[(1, 1), (2, 2)]);
+        assert!(window.counted(2) && !window.over);
     }
 
     #[cfg(feature = "std")]

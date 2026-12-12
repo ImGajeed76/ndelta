@@ -546,8 +546,9 @@ mod tests {
             start.elapsed()
         };
         let (one, eight) = ((0..3).map(|_| time(1024)).min().unwrap(), (0..3).map(|_| time(8192)).min().unwrap());
-        // 8,192 streams each comparing 8,192 names and bytes of 256: 64 times the work of 1,024.
-        assert!(eight.as_nanos() <= 8 * one.as_nanos() + 20_000_000, "{one:?} for 1,024, {eight:?} for 8,192");
+        // 8,192 streams each comparing 8,192 names and bytes of 256: 64 times the work of 1,024
+        // (n log n of keys alike but their ends: about 10 times; 14.5 seen on i686).
+        assert!(eight.as_nanos() <= 24 * one.as_nanos() + 20_000_000, "{one:?} for 1,024, {eight:?} for 8,192");
     }
 
     /// Base streams of one start are compared with the new data's candidates up to four times the
