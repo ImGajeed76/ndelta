@@ -137,9 +137,11 @@ pub(super) struct Joined {
 impl Joined {
     pub(super) const NEW: Self = Self { at: NO_CHUNK, bytes: Vec::new() };
 
-    /// The data of the chain from chunk `k` joined (`k` never less than before).
+    /// The data of the chain from chunk `k` joined (`k` never less than before), adding bytes
+    /// copied to `walked`.
     #[inline(never)]
-    fn of(&mut self, data: &[u8], chunks: &[Chunk], k: usize) -> &[u8] {
+    fn of(&mut self, data: &[u8], idat: &Idat, k: usize, walked: &mut usize) -> &[u8] {
+        let chunks = &idat.chunks;
         let mut kept = self.at;
         while kept < k {
             kept = chunks[kept].next;
@@ -168,6 +170,7 @@ impl Joined {
                 bytes.extend_from_slice(&data[c.at + 4..][..c.len]);
                 m = c.next;
             }
+            *walked = walked.saturating_add(bytes.len());
             self.bytes = bytes;
         }
         self.at = k;
@@ -185,7 +188,7 @@ pub(super) fn png_stream_at(data: &[u8], i: usize, limit: usize, idat: &Idat, jo
         return None;
     }
     let mut own = Joined::NEW;
-    let zlib = if c.next == NO_CHUNK { &data[i + 4..][..c.len] } else { joined.unwrap_or(&mut own).of(data, &idat.chunks, k) };
+    let zlib = if c.next == NO_CHUNK { &data[i + 4..][..c.len] } else { joined.unwrap_or(&mut own).of(data, idat, k, over.1) };
     let (len, plain) = inflate_walked(&zlib[2..], limit, None, over)?;
     let stream = Stream { start: i - 4, len: c.end - (i - 4), plain, kind: Kind::Png, name: None, pdf: false, scanned: i..c.end };
     (len + 6 == zlib.len()).then_some((stream, c.end))
@@ -395,5 +398,38 @@ mod tests {
     #[ignore = "1.8 GB: run alone"]
     fn chunks_past_what_a_vec_holds_are_refused() {
         assert!(Idat::new(&empty_chunks((1 << 26) + 1)).is_none());
+    }
+
+    /// Overlapping rejected PNG `IDAT` heads converging onto a shared tail charge the bytes
+    /// `Joined::of` copies against `walked` so scans fail with `TooLarge` instead of doing
+    /// quadratic copying (council r19, Astra A6).
+    #[test]
+    fn converging_rejected_png_idat_heads_count_walked() {
+        let make = |heads: usize, tail_len: usize| {
+            let tail_pos = heads * 12;
+            let mut data = Vec::with_capacity(tail_pos + tail_len + 12);
+            for j in 0..heads {
+                let at = j * 12 + 4;
+                let len = u32::try_from(tail_pos - (at + 8)).expect("fits u32");
+                data.extend_from_slice(&len.to_be_bytes());
+                data.extend_from_slice(b"IDAT");
+                // Valid zlib header (0x78, 0x01) + invalid deflate block type 3 (0x06) so inflate
+                // rejects immediately after `Joined::of` copies the full chain.
+                data.extend_from_slice(&[0x78, 0x01, 0x06, 0x00]);
+            }
+            data.extend_from_slice(&u32::try_from(tail_len).expect("fits u32").to_be_bytes());
+            data.extend_from_slice(b"IDAT");
+            data.extend(core::iter::repeat_n(0u8, tail_len + 4));
+            data
+        };
+        let pscan = Scan { png: true, ..Scan::default() };
+        // Few heads stay within the walk budget.
+        let small = make(4, 16_384);
+        assert_eq!(streams_within(&small, pscan, 1, None, &[], usize::MAX).map(|s| s.len()), Ok(0));
+        // 200 heads * 64 KiB tail (~13 MiB copied) > most_walked (~5.1 MiB) -> TooLarge on T1 & T4.
+        let large = make(200, 65_536);
+        for threads in [1, 4] {
+            assert_eq!(streams_within(&large, pscan, threads, None, &[], usize::MAX).map(|s| s.len()), Err(Error::TooLarge), "{threads} threads");
+        }
     }
 }

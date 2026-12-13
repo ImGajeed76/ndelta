@@ -23,14 +23,14 @@ pub(super) fn xz_inflate(_: &[u8], _: usize, _: (&mut bool, &mut usize)) -> Opti
 /// a complete frame of at most `limit` bytes of content; `over` set where it holds more. What it
 /// read and decoded where it is none is added to `walked` (as [`xz_inflate`]: raw and empty blocks).
 #[cfg(feature = "zstd")]
-pub(super) fn zstd_inflate(data: &[u8], limit: usize, (over, walked): (&mut bool, &mut usize)) -> Option<(usize, Vec<u8>)> {
+pub(super) fn zstd_inflate(data: &[u8], limits: (usize, u64), (over, walked): (&mut bool, &mut usize)) -> Option<(usize, Vec<u8>)> {
     let mut plain = Vec::new();
-    let len = ndelta_zstd::decode_frame_walked(data, limit, &mut plain, walked).map_err(|e| *over |= e == ndelta_zstd::Error::TooLarge).ok();
+    let len = ndelta_zstd::decode_frame_walked(data, limits, &mut plain, walked).map_err(|e| *over |= e == ndelta_zstd::Error::TooLarge).ok();
     walked_on(len, plain, walked)
 }
 
 #[cfg(not(feature = "zstd"))]
-pub(super) fn zstd_inflate(_: &[u8], _: usize, _: (&mut bool, &mut usize)) -> Option<(usize, Vec<u8>)> {
+pub(super) fn zstd_inflate(_: &[u8], _: (usize, u64), _: (&mut bool, &mut usize)) -> Option<(usize, Vec<u8>)> {
     None
 }
 

@@ -259,7 +259,10 @@ pub fn decode_into(data: &[u8], limit: usize, over: &mut bool, out: &mut Vec<u8>
         at += header_len;
         *read = at;
         let start = out.len();
-        let used = decode::Lzma2Decoder::new().decode(data.get(at..)?, out, limit, over)?;
+        let mut lzma = decode::Lzma2Decoder::new();
+        let done = lzma.decode(data.get(at..)?, out, limit, over);
+        *read = at + lzma.read;
+        let used = done?;
         if compressed_size.is_some_and(|c| c != used as u64)
             || uncompressed_size.is_some_and(|u| u != (out.len() - start) as u64)
         {
@@ -278,6 +281,7 @@ pub fn decode_into(data: &[u8], limit: usize, over: &mut bool, out: &mut Vec<u8>
             return None;
         }
         at += check_len;
+        *read = at;
         blocks += 1;
     }
     // The index: each record against its block's sizes, read again from the block's header and

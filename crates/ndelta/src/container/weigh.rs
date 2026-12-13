@@ -190,7 +190,7 @@ fn least_inner((base, base_streams): (&[u8], &[Stream]), (new, found, changed): 
     if !fair(changed.iter().zip(&others).map(|(&k, other)| (sample(found[k].plain.len()), other.map_or(0, |b| sample(base_streams[b].plain.len())))), base_streams) {
         return None;
     }
-    let deltas: usize = changed
+    let deltas = changed
         .iter()
         .zip(others)
         .map(|(&k, other)| {
@@ -199,10 +199,18 @@ fn least_inner((base, base_streams): (&[u8], &[Stream]), (new, found, changed): 
             // Larger streams by their first `LEAST_SAMPLE` bytes, scaled to their length.
             let (from, to) = (&other[..other.len().min(LEAST_SAMPLE)], &s.plain[..s.plain.len().min(LEAST_SAMPLE)]);
             let delta = crate::encode_one(from, to, quick).len();
-            usize::try_from(delta as u128 * s.plain.len() as u128 / to.len().max(1) as u128).unwrap_or(usize::MAX)
+            (delta as u64).saturating_mul(s.plain.len() as u64) / to.len().max(1) as u64
         })
-        .sum();
-    Some(deltas * INNER_FLOOR_PERCENT / 100)
+        .fold(0u64, u64::saturating_add);
+    Some(inner_floor(deltas))
+}
+
+/// [`INNER_FLOOR_PERCENT`] percent of `deltas`, saturating to `usize::MAX` (32-bit targets
+/// overflowed `usize * 15` above 286 MiB; council round 19, Astra A5).
+const fn inner_floor(deltas: u64) -> usize {
+    let scaled = deltas.saturating_mul(INNER_FLOOR_PERCENT as u64) / 100;
+    #[allow(clippy::cast_possible_truncation)] // clamped to `usize::MAX` right above
+    if scaled > usize::MAX as u64 { usize::MAX } else { scaled as usize }
 }
 
 /// Whether coding streams against their counterparts (`pairs`: the plain bytes of each and of
@@ -283,4 +291,20 @@ pub(super) fn analyse(s: &Stream, (base, base_streams, other): (&[u8], &[Stream]
     };
     let (kind, data, time) = corrections(s, raw, other.map(|k| (k, base, &base_streams[k])), (threads, slow, follow, &charged, options.lim()), &pays)?;
     (!charged(time) && (!kind.corrected() || pays(data.len()))).then_some((kind, data, time))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `inner_floor` scales in `u64` and saturates to `usize::MAX` without overflowing 32-bit
+    /// `usize * 15` above 286 MiB (council r19, Astra A5).
+    #[test]
+    fn inner_floor_does_not_overflow_above_286_mib() {
+        assert_eq!(inner_floor(0), 0);
+        assert_eq!(inner_floor(1000), 150);
+        assert_eq!(inner_floor(360 << 20), 54 << 20);
+        let max_expected = usize::try_from(u64::MAX / 100).unwrap_or(usize::MAX);
+        assert_eq!(inner_floor(u64::MAX), max_expected);
+    }
 }

@@ -105,20 +105,20 @@ pub fn decode(data: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
 ///
 /// As [`decode`].
 pub fn decode_frame(data: &[u8], limit: usize, out: &mut Vec<u8>) -> Result<usize, Error> {
-    let start = out.len();
-    decode_frame_from(data, limit, out, start, false, &mut 0)
+    decode_frame_from(data, limit, out, u64::MAX, false, &mut 0)
 }
 
 /// [`decode_frame`], also recording in `read` the input bytes walked before returning (a scan
-/// counts them on failure: empty blocks leave `out` unchanged).
+/// counts them on failure: empty blocks leave `out` unchanged), and returning [`Error::Corrupt`]
+/// rather than [`Error::TooLarge`] when a declared content size exceeds `most` (the 64-bit format
+/// limit).
 ///
 /// # Errors
 ///
 /// As [`decode`].
 #[doc(hidden)]
-pub fn decode_frame_walked(data: &[u8], limit: usize, out: &mut Vec<u8>, read: &mut usize) -> Result<usize, Error> {
-    let start = out.len();
-    decode_frame_from(data, limit, out, start, false, read)
+pub fn decode_frame_walked(data: &[u8], (limit, most): (usize, u64), out: &mut Vec<u8>, read: &mut usize) -> Result<usize, Error> {
+    decode_frame_from(data, limit, out, most, false, read)
 }
 
 /// Decodes the zstd frame `data` whose matches may also reach into `prefix`, the content the
@@ -144,7 +144,7 @@ pub fn decode_after(prefix: &[u8], data: &[u8], limit: usize) -> Result<Vec<u8>,
     let mut out = Vec::new();
     out.try_reserve_exact(cap).map_err(|_| Error::TooLarge)?;
     out.extend_from_slice(prefix);
-    let used = decode_frame_from(data, limit.saturating_add(prefix.len()), &mut out, 0, true, &mut 0)?;
+    let used = decode_frame_from(data, limit.saturating_add(prefix.len()), &mut out, u64::MAX, true, &mut 0)?;
     if used != data.len() {
         return Err(Error::Corrupt);
     }
@@ -184,10 +184,10 @@ pub fn content_size(data: &[u8]) -> Result<Option<u64>, Error> {
     Ok(frame_header(data)?.content_size)
 }
 
-/// [`decode_frame`] with matches reaching back to `out[refs..]`; `after`: with the blocks
-/// [`compress_after`] writes (each gives a byte, but an empty frame's one last raw block).
+/// [`decode_frame`] with matches reaching back to the start of `out` (`after`: to 0, with the
+/// blocks [`compress_after`] writes, each giving a byte but an empty frame's one last raw block).
 #[allow(clippy::disallowed_methods)] // within the room `make_room` made just before (C17)
-fn decode_frame_from(data: &[u8], limit: usize, out: &mut Vec<u8>, refs: usize, after: bool, read: &mut usize) -> Result<usize, Error> {
+fn decode_frame_from(data: &[u8], limit: usize, out: &mut Vec<u8>, most: u64, after: bool, read: &mut usize) -> Result<usize, Error> {
     let magic = u32_le(data, 0)?;
     if magic & 0xFFFF_FFF0 == SKIPPABLE {
         let size = u32_le(data, 4)? as usize;
@@ -204,7 +204,11 @@ fn decode_frame_from(data: &[u8], limit: usize, out: &mut Vec<u8>, refs: usize, 
     let window = window.or(content_size).unwrap_or(0);
     let block_max = usize::try_from(window).unwrap_or(usize::MAX).min(BLOCK_MAX);
     let start = out.len();
+    let refs = if after { 0 } else { start };
     if let Some(size) = content_size {
+        if size > most {
+            return Err(Error::Corrupt);
+        }
         let size = usize::try_from(size).map_err(|_| Error::TooLarge)?;
         if start.checked_add(size).is_none_or(|end| end > limit) {
             return Err(Error::TooLarge);
@@ -261,9 +265,10 @@ fn decode_frame_from(data: &[u8], limit: usize, out: &mut Vec<u8>, refs: usize, 
                 let body = data.get(at..at + size).ok_or(Error::Truncated)?;
                 at += size;
                 *read = at;
-                state.decode_block(body, out, refs, cap, block_max).map_err(|e| {
-                    if e == Error::TooLarge && content_size.is_some() { Error::Corrupt } else { e }
-                })?;
+                if let Err(e) = state.decode_block(body, out, refs, cap, block_max) {
+                    *read = at.saturating_add(state.literals.len());
+                    return Err(if e == Error::TooLarge && content_size.is_some() { Error::Corrupt } else { e });
+                }
             }
             _ => return Err(Error::Corrupt),
         }

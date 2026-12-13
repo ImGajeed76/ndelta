@@ -257,8 +257,10 @@ fn decode_body(
     }
     #[cfg(ndelta_knobs)]
     count_decode((base.len(), new_len), &places, (&ranges, remaps), &pieces);
-    if pieces.iter().any(|p| reserved(p.1, &body[p.3.clone()], new_len)) {
-        return Err(Error::UnsupportedVersion);
+    for p in &pieces {
+        if reserved(p.1, &body[p.3.clone()], new_len) {
+            return Err(Error::UnsupportedVersion);
+        }
     }
     let mut plain = 0usize;
     let followed: Vec<usize> = pieces.iter().filter_map(|p| {
@@ -274,14 +276,14 @@ fn decode_body(
     // What the body does not hold, the raw parts and the PNG chunks' framing (12 bytes a chunk),
     // fits in the declared length before any stream is rebuilt (review 2, finding 2: a piece of
     // 2^60 empty chunks asked for that much, and many pieces for the output limit each).
-    let (raw_len, least) = pieces
-        .iter()
-        .try_fold((split - at, split - at), |(raw, sum), p| {
-            let raw = raw.checked_add(p.0.len())?;
-            let sum = sum.checked_add(p.0.len())?.checked_add(png_framing(p.1, &body[p.3.clone()], new_len))?;
-            Some((raw, sum))
-        })
-        .ok_or(Error::Corrupt)?;
+    let (mut raw_len, mut least) = (split - at, split - at);
+    for p in &pieces {
+        raw_len = raw_len.checked_add(p.0.len()).ok_or(Error::Corrupt)?;
+        least = least
+            .checked_add(p.0.len())
+            .and_then(|s| s.checked_add(png_framing(p.1, &body[p.3.clone()], new_len)))
+            .ok_or(Error::Corrupt)?;
+    }
     if least > new_len {
         return Err(Error::Corrupt);
     }
@@ -323,10 +325,11 @@ fn decode_body(
     let streams = streams.into_iter().collect::<Result<Vec<_>, _>>()?;
     // The parts must add up to the declared length before that is reserved (a corrupt delta
     // may declare any length when no limit is set).
-    let total = pieces.iter().zip(&streams).try_fold(split - at, |sum, ((raw, ..), stream)| {
-        sum.checked_add(raw.len())?.checked_add(stream.len())
-    });
-    if total != Some(new_len) {
+    let mut total = split - at;
+    for ((raw, ..), stream) in pieces.iter().zip(&streams) {
+        total = total.checked_add(raw.len()).and_then(|s| s.checked_add(stream.len())).ok_or(Error::Corrupt)?;
+    }
+    if total != new_len {
         return Err(Error::Corrupt);
     }
     assembled(body, &pieces, &streams, at..split, new_len)
@@ -607,25 +610,29 @@ mod tests {
         assert_eq!(out.map(|o| o.len()), Err(Error::TooLarge));
     }
 
-    /// A valid 64-bit container manifest whose entries' plain lengths sum to 4 GiB (each entry
+    /// A valid 64-bit container manifest whose entries' plain lengths sum to >= 4 GiB (each entry
     /// fitting in 32-bit `usize`) returns `Error::TooLarge`, not `Error::Corrupt`, on 32-bit
-    /// targets (council round 18, Neon F4).
+    /// targets (council round 18, Neon F4; council round 19, Astra B2).
     #[test]
     fn manifest_plain_sum_overflow_is_too_large_not_corrupt() {
-        let mut delta = alloc::vec![CONTAINER_SCAN_BYTE];
-        // flags = Scan::ZLIB | Scan::BIG (4 GiB format plain limit), new_len = 100,
-        // 3 entries of 2_000_000_000 plain bytes each (each fits in u32, sum overflows u32).
-        write_varint(&mut delta, Scan::ZLIB | Scan::BIG);
-        write_varint(&mut delta, 100);
-        write_varint(&mut delta, 3);
-        for _ in 0..3 {
-            write_varint(&mut delta, 0);
-            delta.push(3); // Kind::Zlib wire byte
-            write_varint(&mut delta, 2_000_000_000);
-            write_varint(&mut delta, 0);
+        for &(entries, per_entry, body_len) in &[
+            (3u64, 2_000_000_000u64, 6_000_000_000u64),
+            (4u64, 1u64 << 30, 4u64 << 30),
+        ] {
+            let mut delta = alloc::vec![CONTAINER_SCAN_BYTE];
+            // flags = Scan::ZLIB | Scan::BIG (4 GiB format plain limit), new_len = 100.
+            write_varint(&mut delta, Scan::ZLIB | Scan::BIG);
+            write_varint(&mut delta, 100);
+            write_varint(&mut delta, entries);
+            for _ in 0..entries {
+                write_varint(&mut delta, 0);
+                delta.push(3); // Kind::Zlib wire byte
+                write_varint(&mut delta, per_entry);
+                write_varint(&mut delta, 0);
+            }
+            // Inner core delta declaring body length >= 4 GiB (> u32::MAX).
+            crate::segmented_header(&mut delta, 0, body_len);
+            assert_eq!(decode(&[], &delta, crate::Lim::none(usize::MAX), &[]), Err(Error::TooLarge), "entries={entries}");
         }
-        // Inner core delta declaring body length 6_000_000_000 (> u32::MAX).
-        crate::segmented_header(&mut delta, 0, 6_000_000_000);
-        assert_eq!(decode(&[], &delta, crate::Lim::none(usize::MAX), &[]), Err(Error::TooLarge));
     }
 }

@@ -12,12 +12,13 @@ pub(super) const MIN_STREAM: usize = 32;
 pub(super) const MAX_STREAM_PLAIN: usize = 256 << 20;
 pub(super) const MAX_PLAIN: usize = 1 << 30;
 /// With [`Scan::big`], per stream and over all (bounded by memory: the decoder holds the base's
-/// and the new data's plain texts). On 32-bit targets, as much as one allocation can hold; a
-/// candidate or total crossing it below the 4 GiB format limit refuses with [`Error::TooLarge`].
-const MAX_STREAM_PLAIN_BIG: usize = if usize::BITS > 32 { 4 << 30 } else { isize::MAX as usize };
+/// and the new data's plain texts). On 32-bit targets, as much as one allocation with codec slack
+/// can hold; a candidate or total crossing it below the 4 GiB format limit refuses with
+/// [`Error::TooLarge`].
+const MAX_STREAM_PLAIN_BIG: usize = if usize::BITS > 32 { 4 << 30 } else { isize::MAX as usize - 512 };
 /// The same over all streams in version 2, which also expands xz streams (on 32-bit targets
-/// as much as one allocation can hold: `4 << 30` wrapped to 0 there).
-const MAX_PLAIN_XZ: usize = if usize::BITS > 32 { 4 << 30 } else { isize::MAX as usize };
+/// as much as one allocation with codec slack can hold: `4 << 30` wrapped to 0 there).
+const MAX_PLAIN_XZ: usize = if usize::BITS > 32 { 4 << 30 } else { isize::MAX as usize - 512 };
 /// The format's 4 GiB limit for [`Scan::big`] and for xz/zstd scans (independent of `usize::BITS`).
 #[cfg(any(test, not(target_pointer_width = "64")))]
 const FORMAT_MAX_BIG: u64 = 4 << 30;
@@ -288,6 +289,7 @@ pub(super) fn streams(data: &[u8], scan: Scan, threads: usize, known: Option<Kno
 /// what the scan would find is not known.
 pub(super) fn streams_within(data: &[u8], scan: Scan, threads: usize, known: Option<Known<'_>>, skips: &[core::ops::Range<usize>], budget: usize) -> Result<Vec<Stream>, Error> {
     let (_, max_plain) = limits(scan);
+    let widest = if scan.xz || scan.zstd { MAX_XZ_PLAIN } else { MAX_STREAM_PLAIN };
     let (stream_max_64, max_plain_64) = limits_u64(scan);
     let mut used = 0usize;
     if budget != usize::MAX {
@@ -328,10 +330,13 @@ pub(super) fn streams_within(data: &[u8], scan: Scan, threads: usize, known: Opt
         }
         let cap = left.min(if budget == usize::MAX { usize::MAX } else { (budget - used) / 3 });
         let mut over = false;
-        // A result found ahead as one found here (what it made at most `left`: the same), else
-        // found here.
+        // A result found ahead as one found here (a stream fitting `cap`, or a failure whose
+        // effective limit matched `found_ahead`), else found here.
         let mut cost = 0;
-        let stream = if let Some((stream, w)) = ahead.get_mut(k).filter(|a| a.0 == i).and_then(|a| a.1.take()).filter(|(s, w)| s.as_ref().map_or(*w, |s| s.0.plain.len()) <= left) {
+        let stream = if let Some((stream, w)) = ahead.get_mut(k).filter(|a| a.0 == i).and_then(|a| a.1.take()).filter(|(s, w)| match s {
+            Some((s, _)) => s.plain.len() <= cap,
+            None => *w <= cap && (cap == max_plain || cap >= widest),
+        }) {
             cost = w;
             stream
         } else {
@@ -366,11 +371,15 @@ pub(super) fn streams_within(data: &[u8], scan: Scan, threads: usize, known: Opt
     Ok(found)
 }
 
-/// What the candidates a scan of `data` does not take may read and inflate in all: 16 bytes a byte
-/// of it and 4 MiB (a stream cut short, or past what is left, inflates to its end first; real
-/// data has few such, and they fail early).
+/// What the candidates a scan of `len` bytes does not take may read and inflate in all: 16 bytes
+/// a byte of it and 4 MiB (a stream cut short, or past what is left, inflates to its end first;
+/// real data has few such, and they fail early).
+const fn most_walked_len(len: usize) -> u64 {
+    (len as u64).saturating_mul(16).saturating_add(4 << 20)
+}
+
 fn most_walked(data: &[u8]) -> u64 {
-    (data.len() as u64).saturating_mul(16).saturating_add(4 << 20)
+    most_walked_len(data.len())
 }
 
 /// Signatures (where) and the stream found at each (what [`stream_at`] gives with all the
@@ -429,21 +438,31 @@ fn found_ahead(data: &[u8], scan: Scan, threads: usize, known: Option<Known<'_>>
     }
     let (_, max_plain) = limits(scan);
     let (stream_max_64, max_plain_64) = limits_u64(scan);
-    // Nor once those that are none walked as much as a scan does ([`most_walked`]): counted in
-    // 16-byte units so an `AtomicUsize` holds it on 32-bit targets too.
+    // Nor once probes walked as much as a scan does ([`most_walked`]): counted in 16-byte units
+    // so an `AtomicUsize` holds it on 32-bit targets too, with `stop` latching once reached.
     let walked_limit = data.len().saturating_add(256 << 10);
-    let (held, walked) = (core::sync::atomic::AtomicUsize::new(0), core::sync::atomic::AtomicUsize::new(0));
+    let (held, walked, stop) = (
+        core::sync::atomic::AtomicUsize::new(0),
+        core::sync::atomic::AtomicUsize::new(0),
+        core::sync::atomic::AtomicBool::new(false),
+    );
     let found = crate::parallel(at.len(), threads, |k| {
-        if held.load(core::sync::atomic::Ordering::Relaxed) >= max_plain || walked.load(core::sync::atomic::Ordering::Relaxed) > walked_limit {
+        if stop.load(core::sync::atomic::Ordering::Relaxed) {
             return None;
         }
         let (mut cost, mut over) = (0, false);
         let stream = stream_at(data, at[k].0, scan, (stream_max_64, max_plain_64, max_plain), known, (idat, None), (at[k].1, &mut cost, &mut over));
-        if let Some((s, _)) = &stream {
-            held.fetch_add(s.plain.len(), core::sync::atomic::Ordering::Relaxed);
+        let (add, full) = if let Some((s, _)) = &stream {
+            (s.len >> 4, held.fetch_add(s.plain.len(), core::sync::atomic::Ordering::Relaxed).saturating_add(s.plain.len()) >= max_plain)
         } else {
-            let add = if over { cost = usize::MAX; 0 } else { cost >> 4 };
-            walked.fetch_add(add, core::sync::atomic::Ordering::Relaxed);
+            let add = cost >> 4;
+            if over {
+                cost = usize::MAX;
+            }
+            (add, false)
+        };
+        if full || walked.fetch_add(add, core::sync::atomic::Ordering::Relaxed).saturating_add(add) > walked_limit {
+            stop.store(true, core::sync::atomic::Ordering::Relaxed);
         }
         Some((stream, cost))
     });
@@ -752,7 +771,7 @@ fn stream_at(
         (xz_inflate(&data[i..], limit(most), (&mut hit, walked)).map(|(len, plain)| other(len, plain, Kind::Xz)), most)
     } else if scan.zstd && data[i..].starts_with(ZSTD_MAGIC) {
         let most = (MAX_XZ_PLAIN as u64).min(left_64);
-        (zstd_inflate(&data[i..], limit(most), (&mut hit, walked)).map(|(len, plain)| other(len, plain, Kind::Zstd)), most)
+        (zstd_inflate(&data[i..], (limit(most), most), (&mut hit, walked)).map(|(len, plain)| other(len, plain, Kind::Zstd)), most)
     } else if scan.png && data[i..].starts_with(b"IDAT") {
         let most = stream_max.min(left_64);
         (png_stream_at(data, i, limit(most), idat, joined, (&mut hit, walked)), most)
@@ -922,19 +941,17 @@ mod tests {
         }
     }
 
-    /// `most_walked` uses `u64` arithmetic so it does not saturate at 32-bit `usize::MAX`
-    /// (council round 18, Opus M3).
+    /// `most_walked_len` uses `u64` arithmetic so it does not saturate at 32-bit `usize::MAX`
+    /// (council round 18, Opus M3; council round 19, Astra B2).
     #[test]
     fn most_walked_uses_u64() {
-        let n = 512usize << 20;
-        let fake = (n as u64).saturating_mul(16).saturating_add(4 << 20);
-        assert_eq!(fake, (8u64 << 30) + (4 << 20));
+        assert_eq!(most_walked_len(512 << 20), (8u64 << 30) + (4 << 20));
         assert_eq!(most_walked(&[0u8; 1024]), 16 * 1024 + (4 << 20));
     }
 
     /// When `left` is platform-clamped below the 64-bit format limit (`left < left_64`), a
     /// candidate hitting `left` sets `over` even with `cap == usize::MAX` instead of being
-    /// silently skipped (council round 18, Neon F2).
+    /// silently skipped (council round 18, Neon F2; council round 19, Astra A3, Neon F3, Opus E2).
     #[test]
     fn stream_at_flags_over_below_format_limit() {
         let plain = vec![b'A'; 1000];
@@ -971,7 +988,12 @@ mod tests {
         let found = stream_at(&zip, 0, big, (FORMAT_MAX_BIG, FORMAT_MAX_BIG, 500), None, (&idat, None), (zstart, &mut 0, &mut over));
         assert!(found.is_none() && over, "Scan::BIG platform clamp must set over");
         #[cfg(target_pointer_width = "32")]
-        assert_eq!(limits(big), (isize::MAX as usize, isize::MAX as usize));
+        {
+            // Leave headroom for inflate's SLACK (274 bytes) so `limit + SLACK <= isize::MAX`.
+            assert_eq!(limits(big), (isize::MAX as usize - 512, isize::MAX as usize - 512));
+            assert!(MAX_STREAM_PLAIN_BIG.checked_add(274).is_some_and(|n| isize::try_from(n).is_ok()));
+            assert!(MAX_PLAIN_XZ.checked_add(274).is_some_and(|n| isize::try_from(n).is_ok()));
+        }
         // Zstd frame under platform clamp.
         #[cfg(feature = "zstd")]
         {
@@ -980,6 +1002,14 @@ mod tests {
             let mut over = false;
             let found = stream_at(&zstd, 0, zscan, (MAX_STREAM_PLAIN as u64, FORMAT_MAX_BIG, 500), None, (&idat, None), (None, &mut 0, &mut over));
             assert!(found.is_none() && over, "zstd platform clamp must set over");
+            // Declared content_size (1000) > format limit `most` (800), with tighter `cap` (500):
+            // must be rejected as format-ineligible without setting `over` (council r19, Opus E2).
+            let fcs = (1000u16 - 256).to_le_bytes();
+            let bh = ((1000u32 << 3) | (1 << 1) | 1).to_le_bytes();
+            let zstd_sized = [0x28u8, 0xb5, 0x2f, 0xfd, 0x60, fcs[0], fcs[1], bh[0], bh[1], bh[2], b'A'];
+            let mut over = false;
+            let found = stream_at(&zstd_sized, 0, zscan, (MAX_STREAM_PLAIN as u64, 800, 500), None, (&idat, None), (None, &mut 0, &mut over));
+            assert!(found.is_none() && !over, "zstd content_size > most must not set over");
         }
         // Xz stream under platform clamp.
         #[cfg(feature = "xz")]
@@ -990,5 +1020,111 @@ mod tests {
             let found = stream_at(&xz, 0, xscan, (MAX_STREAM_PLAIN as u64, FORMAT_MAX_BIG, 500), None, (&idat, None), (None, &mut 0, &mut over));
             assert!(found.is_none() && over, "xz platform clamp must set over");
         }
+    }
+
+    /// `streams_within` must not reuse a `found_ahead` `None` probe when `cap` is tighter than
+    /// the probe's effective limit, keeping T1 and T4 results identical (council r19, Astra A4 /
+    /// Neon F1).
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn ahead_reuses_none_only_when_limit_matches() {
+        // Two zstd candidates in a >64 KiB buffer so `found_ahead` runs at threads >= 2.
+        // Candidate 1: truncated zstd frame declaring content_size = 50_000 (<= MAX_XZ_PLAIN).
+        // Under a memory budget where `cap < 50_000`, T1 fails with `TooLarge` on the header
+        // check, whereas `found_ahead` (with `cap = max_plain`) saw `Truncated` with tiny `w`.
+        let mut data = vec![0u8; PARALLEL_SCAN + 4096];
+        // Frame 0: tiny valid empty frame so `found_ahead` has >= 2 signatures.
+        let tiny = [0x28u8, 0xb5, 0x2f, 0xfd, 0x20, 0x00, 0x01, 0x00, 0x00];
+        data[..tiny.len()].copy_from_slice(&tiny);
+        // Frame 1: single-segment zstd header with 2-byte FCS = 50_000 - 256, truncated body.
+        let fcs = (50_000u16 - 256).to_le_bytes();
+        let truncated = [0x28u8, 0xb5, 0x2f, 0xfd, 0x60, fcs[0], fcs[1], 0x00];
+        data[100..100 + truncated.len()].copy_from_slice(&truncated);
+        let zscan = Scan { zstd: true, ..Scan::default() };
+        // Budget leaves `(budget - 2*len)/3 ~ 10_000 < 50_000`, so both T1 and T4 must return TooLarge.
+        let budget = data.len() * 2 + 30_000;
+        let t1 = streams_within(&data, zscan, 1, None, &[], budget).map(|s| s.len());
+        let t4 = streams_within(&data, zscan, 4, None, &[], budget).map(|s| s.len());
+        assert_eq!(t1, Err(Error::TooLarge));
+        assert_eq!(t4, t1);
+        // If instead the frame declares content_size > MAX_XZ_PLAIN (3 GiB > 2 GiB), both T1 and
+        // T4 skip it (content_size > most) and return Ok(1).
+        let big_fcs = (3u32 << 30).to_le_bytes();
+        let over_format = [0x28u8, 0xb5, 0x2f, 0xfd, 0xa0, big_fcs[0], big_fcs[1], big_fcs[2], big_fcs[3], 0x00];
+        data[100..100 + over_format.len()].copy_from_slice(&over_format);
+        let t1 = streams_within(&data, zscan, 1, None, &[], budget).map(|s| s.len());
+        let t4 = streams_within(&data, zscan, 4, None, &[], budget).map(|s| s.len());
+        assert_eq!(t1, Ok(1));
+        assert_eq!(t4, t1);
+    }
+
+    /// Overlapping valid empty-block zstd frames stay bounded in `found_ahead` (charging `s.len >> 4`
+    /// and latching `stop`) and match T1 exactly (council r19, Astra A7 / Neon F2).
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn found_ahead_bounds_empty_valid_zstd_probes() {
+        // K chained 9-byte zstd headers followed by L empty raw blocks `[0, 0, 0]` and a final
+        // empty raw block `[1, 0, 0]`: every candidate is a valid zstd frame spanning all L blocks.
+        let (k, l) = (200usize, 22_000usize);
+        let mut data = [0x28u8, 0xb5, 0x2f, 0xfd, 0, 0, 6 << 3, 0, 0].repeat(k);
+        data.extend_from_slice(&[0u8; 6]);
+        data.extend(core::iter::repeat_n([0u8, 0, 0], l).flatten());
+        data.extend_from_slice(&[1, 0, 0]);
+        assert!(data.len() >= PARALLEL_SCAN);
+        let zscan = Scan { zstd: true, ..Scan::default() };
+        let t1 = streams_within(&data, zscan, 1, None, &[], usize::MAX).expect("t1 ok");
+        let t4 = streams_within(&data, zscan, 4, None, &[], usize::MAX).expect("t4 ok");
+        assert_eq!(t1.len(), 1);
+        assert_eq!(t4.len(), t1.len());
+        assert_eq!(t4[0].start, t1[0].start);
+        assert_eq!(t4[0].len, t1[0].len);
+        assert_eq!(t4[0].plain, t1[0].plain);
+    }
+
+    /// Failed zstd compressed blocks that allocate large RLE literals before failing count those
+    /// literal bytes against `walked` (council r19, Opus E1).
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn zstd_rle_literals_count_walked() {
+        // 13-byte zstd frame: 6-byte header (window = 128 KiB) + 3-byte compressed block header
+        // (last=1, type=2, size=4) + 3-byte RLE literals header (size_format=3, regen_size=0x1ffff
+        // = 131_071) + 1 byte literal, missing sequences section -> Err(Truncated) after allocating
+        // 131_071 literal bytes.
+        let unit = [0x28u8, 0xb5, 0x2f, 0xfd, 0x00, 0x38, 37, 0x00, 0x00, 0xfd, 0xff, 0x1f, 0x41];
+        let mut read = 0usize;
+        let mut out = Vec::new();
+        assert!(ndelta_zstd::decode_frame_walked(&unit, (MAX_XZ_PLAIN, MAX_XZ_PLAIN as u64), &mut out, &mut read).is_err());
+        assert!(read >= 131_071, "expected RLE literal bytes in read, got {read}");
+        let zscan = Scan { zstd: true, ..Scan::default() };
+        // Repeating 100 times (~1.3 KiB) -> ~13 MiB walked > 4 MiB + 16*1.3 KiB -> TooLarge.
+        let data = unit.repeat(100);
+        for threads in [1, 4] {
+            assert_eq!(streams_within(&data, zscan, threads, None, &[], usize::MAX).map(|s| s.len()), Err(Error::TooLarge));
+        }
+    }
+
+    /// Failed xz blocks that decode multiple LZMA2 chunks before failing inside `Lzma2Decoder`
+    /// count the consumed chunk input bytes against `walked` (council r19, Astra E1).
+    #[cfg(feature = "xz")]
+    #[test]
+    fn xz_lzma2_chunks_count_walked() {
+        // Valid xz stream header + block header + 2 uncompressed LZMA2 chunks of 1024 bytes each +
+        // truncated LZMA chunk header (control=0xe0, missing remaining header bytes).
+        let mut unit = vec![0xfd, b'7', b'z', b'X', b'Z', 0, 0, 0];
+        unit.extend_from_slice(&crc32(&[&[0, 0]]).to_le_bytes());
+        let block = [2, 0, 0x21, 1, 0, 0, 0, 0];
+        unit.extend_from_slice(&block);
+        unit.extend_from_slice(&crc32(&[&block]).to_le_bytes());
+        for _ in 0..2 {
+            // Uncompressed LZMA2 chunk: control=1 (reset dict), size-1 = 1023 (0x03, 0xff).
+            unit.extend_from_slice(&[1, 0x03, 0xff]);
+            unit.extend_from_slice(&[0x55u8; 1024]);
+        }
+        unit.push(0xe0); // truncated LZMA chunk
+        let mut read = 0usize;
+        let mut out = Vec::new();
+        let mut over = false;
+        assert!(ndelta_xz::decode_into(&unit, MAX_XZ_PLAIN, &mut over, &mut out, &mut read).is_none());
+        assert!(read >= 2048, "expected LZMA2 chunk bytes in read, got {read}");
     }
 }

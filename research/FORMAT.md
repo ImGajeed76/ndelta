@@ -39,7 +39,7 @@ and `xz` at a manifest entry of kind 1, `jvm` at filter 5's and filter 10's maps
 separated layout's model flags (bit 4, context mixing). A decoder with every feature never names
 one. **Limits:** the caller's output limit bounds the length each layer declares; the data a
 transforming layer rebuilds on the way is bounded by that layer, not by the caller's limit: the
-container layer's inner delta by the scan's plain-text limit plus the new length, the font
+container layer's inner delta by `max(64 KiB, new_len + min(max_plain, Σplain + Σextra))` (saturating, where `max_plain` is the scan's plain-text limit), the font
 layer's by twice its length plus 64 KiB, the word layer's by twice its length, the base64
 layer's by its length, an archive entry's delta (segmented layout) by its group's bytes. These
 bounds are the format's, the same for every decoder: an inner delta declaring more than its layer's
@@ -2133,7 +2133,11 @@ If the raw deflate data there inflates completely, its compressed length is at l
 and its plain text is at most 256 MiB (and at most what is left of 1 GiB over all streams found
 so far; scan flag 128 changes these, see version 3), it is a stream: the scan continues after its last compressed byte. Otherwise the scan
 continues at `i + 1`. Only positions holding `1f` or `P` are tried, and the scan stops once 1
-GiB of plain text has been found.
+GiB of plain text has been found. If rejected candidates in a scan read, join, and inflate more
+than 16 times the scanned data plus 4 MiB in all, the scan refuses with too large (counting for
+each rejected candidate its decoded bytes and input read — deflate through its bit buffer, xz
+through each block header and LZMA2 chunk, zstd through each block header, body, and decoded
+literals — plus, for PNG, the bytes copied when joining its `IDAT` chunks).
 
 **Expanded base:** the base followed by the plain texts of its streams, in order.
 
@@ -2682,11 +2686,13 @@ segments, each starting no earlier than the end of the headers:
 - ELF: program headers at `e_phoff` (u64 at 0x20), `e_phnum` (u16 at 0x38) entries of
   `e_phentsize` (u16 at 0x36) bytes; segments of type 1 (`PT_LOAD`) with flag bit 0
   (`PF_X`): file range `p_offset` (u64 at +8), length `p_filesz` (u64 at +32). The headers
-  end at `max(64, e_phoff + e_phnum * e_phentsize)`.
+  end at the largest of 64, `e_phoff + e_phnum * e_phentsize`, and the end of every field read
+  from a program header (+4, +8 for `PT_LOAD`, +40 for executable `PT_LOAD`).
 - Mach-O: `ncmds` (u32 at 16) load commands of `sizeofcmds` (u32 at 20) bytes from offset
   32 (at most 4096 commands, stopping at one shorter than 8 bytes); `LC_SEGMENT_64` (0x19)
   commands with bit 2 of `initprot` (u32 at +60): file range `fileoff` (u64 at +40), length
-  `filesize` (u64 at +48). The headers end at `32 + sizeofcmds`.
+  `filesize` (u64 at +48). The headers end at the largest of `32 + sizeofcmds` and the end of
+  every field read from a load command (+8, +64 for `LC_SEGMENT_64`).
 Ranges are clipped to the data; within each, every 4-byte little-endian word at a file
 offset `pc` that is a multiple of 4 (with the whole word in the range): a BL (`v >> 26 =
 0x25`) gets `imm26 + (pc >> 2)` (forward) or `imm26 - (pc >> 2)` (back), modulo `2^26`; an
@@ -2701,7 +2707,7 @@ As version 1, with these differences:
 - **Scan.** At positions holding the xz magic `fd 37 7a 58 5a 00`, a complete xz stream (one
   stream, decoded as liblzma's stream decoder does, without concatenation) is a stream too. Its
   plain text may be up to 2 GiB, and the scan stops at 4 GiB of plain text over all streams
-  instead of 1 GiB (on 32-bit targets at 2 GiB − 1). Positions where decoding fails are passed over as with deflate.
+  instead of 1 GiB (32-bit decoders refuse with too large if a candidate or the total crosses what one allocation holds). Positions where decoding fails are passed over as with deflate.
 - **Manifest.** Each entry is `(gap, kind, plain, extra)`: varint, one byte, varint, varint.
   Kind 0 is deflate, and `extra` bytes of preflate corrections follow as before. Kind 1 is xz,
   and the `extra` bytes are the parameters: a preset byte (bits 0–6 the preset 0–9, bit 7
@@ -2786,9 +2792,7 @@ manifest kind 9 (below). Bit 7 (128) raises the deflate limits to 4 GiB of plain
 all (32-bit decoders refuse with too large if a candidate or the total crosses what one
 allocation holds); a zip entry's stream (at `PK 03 04`) may then have as much plain text as its
 local header states (the 32-bit size, or the ZIP64 extra field's when that is `0xffffffff`), at
-most 4 GiB, and other streams 256 MiB as before. If rejected candidates in a scan read and
-inflate more than 16 times the scanned data plus 4 MiB in all, the scan refuses with too large.
-Encoders set it for a stream's archive entries (segmented layout). Bit 8 (256) adds a skip
+most 4 GiB, a PNG stream up to 4 GiB, and other deflate streams 256 MiB as before. Encoders set it for a stream's archive entries (segmented layout). Bit 8 (256) adds a skip
 list: base streams the scan of the base (not of the new data) passes over without inflating
 them. It names them among the base's *candidates*: the positions where the scan would try a
 stream and its tests before inflating pass, numbered 0 to `n - 1` in order of position. They

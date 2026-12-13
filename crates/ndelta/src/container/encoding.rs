@@ -210,7 +210,15 @@ fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, b
     let fair = fair(others.iter().map(|&(k, other)| (found[k].plain.len(), other.map_or(0, |b| base_streams[b].plain.len()))), &base_streams);
     let analysed = parallel_map(&others, threads, |&(k, other)| analyse(&found[k], (base, &base_streams, other), new, (options, budget, fair), threads));
     // The body within what a `Vec` holds, else not this layer (32-bit targets: Opus r14 S1).
-    let Some(_) = changed.iter().zip(&analysed).filter_map(|(&k, a)| Some(found[k].plain.len() + a.as_ref()?.1.len())).try_fold(new.len(), usize::checked_add).filter(|&n| n <= BODY_MOST) else { return Err(Failed::Png(false)) };
+    let mut body_max = new.len();
+    for (&k, a) in changed.iter().zip(&analysed) {
+        if let Some((_, these, _)) = a {
+            let Some(next) = body_max.checked_add(found[k].plain.len() + these.len()).filter(|&n| n <= BODY_MOST) else {
+                return Err(Failed::Png(false));
+            };
+            body_max = next;
+        }
+    }
     let mut body = Vec::with_capacity(new.len());
     let mut corrections = Vec::new();
     let mut manifest = Vec::new();
@@ -220,6 +228,12 @@ fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, b
     let (mut new_names, mut works, mut followed, mut followed_plain) = (Vec::new(), Vec::new(), Vec::new(), 0);
     for (&k, these) in changed.iter().zip(analysed) {
         let Some((kind, these, work)) = these else { continue };
+        // A PNG stream starts 4 bytes before its `IDAT` signature and can overlap the previous
+        // stream's tail by 1–4 bytes; leave an overlapping stream as raw bytes rather than
+        // slicing backwards (`raw_from..s.start`).
+        if found[k].start < raw_from {
+            continue;
+        }
         works.push(work);
         if let Some(b) = followed_stream(kind, &these) {
             followed.push(b);
@@ -256,7 +270,7 @@ fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, b
     let layer = layer_work(base_streams.iter().map(|s| s.len).sum(), new.len(), &works) + layer_kernel_work(&base_streams, &plain_ranges);
     let Some((mut base_plain, ranges)) = expanded(base, &mut base_streams) else { return Err(Failed::Png(false)) };
     drop(base_streams);
-    let pairs = {
+    let pairs = if options.jvm_maps() {
         let base_plains: Vec<&[u8]> = ranges.iter().map(|r| &base_plain[r.clone()]).collect();
         let plains: Vec<&[u8]> = plain_ranges.iter().map(|r| &body[r.clone()]).collect();
         let base_names: Vec<Option<&[u8]>> = base_names
@@ -267,7 +281,9 @@ fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, b
             .iter()
             .map(|r| r.clone().map(|r| &new[r]))
             .collect();
-        if options.jvm_maps() { jvm_pairs((&base_plains, &base_names), (&plains, &names), threads) } else { Vec::new() }
+        jvm_pairs((&base_plains, &base_names), (&plains, &names), threads)
+    } else {
+        Vec::new()
     };
     let mut out = Vec::new();
     write_remaps(&mut out, &pairs, &mut base_plain, &ranges).ok_or(Failed::Png(false))?;
@@ -291,7 +307,7 @@ fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, b
     research::print_residual((png, scan.skips), (residual, changed.len()), (out.len(), inner.len()));
     out.extend_from_slice(&inner);
     if let Some((_, plain_time)) = budget.filter(|_| scan.skips)
-        && !skips_pay((out.len(), ranges_len(new.len(), &manifest, scan, &skips)), (crate::decode_time(time), plain_time), skipped_work)
+        && !skips_pay((out.len(), ranges_len(scan, &skips)), (crate::decode_time(time), plain_time), skipped_work)
     {
         return Err(Failed::Retry);
     }
@@ -313,11 +329,17 @@ fn jvm_pairs(base: (&[&[u8]], &[Option<&[u8]>]), new: (&[&[u8]], &[Option<&[u8]>
 }
 
 /// The bytes the skip list `skips` adds to a container delta's header (its flag too).
-fn ranges_len(new_len: usize, manifest: &[Expanded], scan: Scan, skips: &[u8]) -> usize {
-    let (mut with, mut without) = (Vec::new(), Vec::new());
-    write_header(&mut with, new_len, manifest, scan, skips);
-    write_header(&mut without, new_len, manifest, Scan { skips: false, ..scan }, &[]);
-    with.len().saturating_sub(without.len())
+fn ranges_len(scan: Scan, skips: &[u8]) -> usize {
+    let varint = |mut v: u64| {
+        let mut n = 1usize;
+        while v >= 0x80 {
+            v >>= 7;
+            n += 1;
+        }
+        n
+    };
+    let extra = if scan.skips { skips.len() } else { 0 };
+    extra + varint(scan.flags()) - varint(Scan { skips: false, ..scan }.flags())
 }
 
 /// Whether a container delta of `len` bytes, `ranges` of them its skipped streams' ranges,
@@ -382,12 +404,13 @@ pub(super) fn skipped((base, base_streams): (&[u8], &mut Vec<Stream>), (new, fou
     (list, work)
 }
 
-#[cfg(all(test, target_pointer_width = "64"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
     /// A gzip member inflating to `zeros` zero bytes (1 literal zero + fixed-Huffman length-258
     /// distance-1 matches: ~1.65 MiB for 250 MiB of zeros).
+    #[cfg(target_pointer_width = "64")]
     fn gzip_zeros(zeros: usize) -> Vec<u8> {
         let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0];
         let (mut bits, mut nbits) = (0u64, 0u32);
@@ -427,6 +450,7 @@ mod tests {
     /// narrowed base scan hits `Error::TooLarge` (walk budget exceeded on a leftover stream),
     /// `scan_both` must decline container encoding instead of treating `base` as having no
     /// streams and writing a delta the decoder refuses (council round 18, Opus M2 / Opus2 M1).
+    #[cfg(target_pointer_width = "64")]
     #[test]
     fn scan_both_refuses_container_when_narrowed_base_rescan_is_too_large() {
         // 3 x 250 MiB + 1 x 100 MiB + 1 x 200 MiB = 1050 MiB plain in ~6.9 MiB compressed base.
@@ -447,5 +471,44 @@ mod tests {
         let (found, base_streams, used) = scan_both(&base, &new, wanted, 1);
         let bplain: usize = base_streams.iter().map(|s| s.plain.len()).sum();
         assert!(found.is_empty() && base_streams.is_empty(), "narrowed TooLarge must decline container (flags={}, found={}, base={}, bplain={}, base_len={})", used.flags(), found.len(), base_streams.len(), bplain, base.len());
+    }
+
+    /// A PNG stream's 4-byte chunk length precedes its `IDAT` signature and can overlap the tail
+    /// of a preceding gzip stream by 1–4 bytes; the encoder must leave the overlapping PNG stream
+    /// raw rather than panicking on backwards slice `raw_from..s.start` (council r19, Astra A2).
+    #[test]
+    fn overlapping_png_after_gzip_encodes_without_panic() {
+        let png_plain = vec![b'P'; 256];
+        let png_deflate = ndelta_deflate::zlib::deflate(&png_plain, ndelta_deflate::zlib::Settings {
+            level: 6,
+            mem_level: 8,
+            window_bits: 15,
+            strategy: ndelta_deflate::zlib::Strategy::Default,
+            tool: ndelta_deflate::zlib::Tool::Zlib,
+        });
+        let mut zlib = vec![0x78, 0x9c];
+        zlib.extend_from_slice(&png_deflate);
+        zlib.extend_from_slice(&adler32(&png_plain).to_be_bytes());
+        let zlen_be = u32::try_from(zlib.len()).expect("fits u32").to_be_bytes();
+        let zcrc = crc32(&[b"IDAT", &zlib]).to_be_bytes();
+        // Test overlaps of 1, 2, 3, and 4 bytes plus adjacent (0 overlap).
+        for overlap in 0usize..=4 {
+            let mut gzip_plain = vec![b'G'; 64];
+            gzip_plain.extend_from_slice(&zlen_be[..overlap]);
+            // Stored deflate block (`0x01`, len, !len, literal bytes) ends with `zlen_be[..overlap]`.
+            let plen = u16::try_from(gzip_plain.len()).expect("fits u16");
+            let mut new = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0, 1];
+            new.extend_from_slice(&plen.to_le_bytes());
+            new.extend_from_slice(&(!plen).to_le_bytes());
+            new.extend_from_slice(&gzip_plain);
+            // Remaining bytes of the 4-byte IDAT chunk length prefix, then `IDAT` + zlib + CRC.
+            new.extend_from_slice(&zlen_be[overlap..]);
+            new.extend_from_slice(b"IDAT");
+            new.extend_from_slice(&zlib);
+            new.extend_from_slice(&zcrc);
+            let base = vec![0u8; new.len()];
+            let delta = crate::encode_with(&base, &new, Options::level(3).threads(1));
+            assert_eq!(crate::decode(&base, &delta).expect("decode ok"), new, "overlap={overlap}");
+        }
     }
 }

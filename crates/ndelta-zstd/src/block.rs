@@ -30,7 +30,7 @@ pub(crate) struct State {
     of: Option<SeqTable>,
     ml: Option<SeqTable>,
     reps: [usize; 3],
-    literals: Vec<u8>,
+    pub(crate) literals: Vec<u8>,
     /// The block's sequences (literal length, match length, offset), kept when `record`.
     #[cfg_attr(not(any(test, ndelta_research)), allow(dead_code))] // read by the research walk only
     pub(crate) seqs: Vec<(u32, u32, usize)>,

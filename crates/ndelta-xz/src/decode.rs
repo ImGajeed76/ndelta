@@ -110,11 +110,13 @@ pub(crate) struct Lzma2Decoder {
     reps: [u32; 4],
     /// Where the dictionary starts in the output (the last dictionary reset).
     dict_start: usize,
+    /// Input bytes walked so far (for scan walk accounting on failure).
+    pub(crate) read: usize,
 }
 
 impl Lzma2Decoder {
     pub(crate) fn new() -> Self {
-        Self { probs: None, props: None, state: State::default(), reps: [0; 4], dict_start: 0 }
+        Self { probs: None, props: None, state: State::default(), reps: [0; 4], dict_start: 0, read: 0 }
     }
 
     /// Decodes the LZMA2 data at the start of `data`, appending to `out` (at most `limit`
@@ -129,6 +131,7 @@ impl Lzma2Decoder {
             let control = *data.get(at)?;
             at += 1;
             if control == 0 {
+                self.read = at;
                 return Some(at);
             }
             if first && control != 1 && control < 0xe0 {
@@ -153,6 +156,7 @@ impl Lzma2Decoder {
                 }
                 out.extend_from_slice(bytes);
                 at += size;
+                self.read = at;
                 continue;
             }
             let unpacked = (usize::from(control & 0x1f) << 16)
@@ -180,6 +184,7 @@ impl Lzma2Decoder {
             let model = self.probs.as_mut()?;
             let chunk = data.get(at..at + packed)?;
             at += packed;
+            self.read = at;
             // Room for the whole chunk at once (at most 2 MiB): the symbols' writes then never
             // grow `out` (grown by doubling, it panicked past 1 GiB on 32-bit targets, C17).
             if out.len() + unpacked > limit || crate::make_room(out, unpacked).is_none() {

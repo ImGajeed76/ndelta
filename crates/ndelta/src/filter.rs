@@ -113,45 +113,55 @@ pub(crate) fn executable(data: &[u8]) -> bool {
         || data.starts_with(&[0xce, 0xfa, 0xed, 0xfe])
 }
 
+/// Clips `(start, len)` executable segments in place to `[headers_end, len]` file ranges.
+fn clip_segments(len: usize, (headers_end, mut segments): (usize, Vec<(usize, usize)>)) -> Vec<(usize, usize)> {
+    segments.retain_mut(|(start, size)| {
+        let s = (*start).max(headers_end);
+        let e = s.saturating_add(*size).min(len);
+        *start = s;
+        *size = e;
+        s < e
+    });
+    segments
+}
+
 /// The executable file ranges of an `AArch64` ELF or ARM64 Mach-O image, after its headers
 /// (which the filter must leave as they are: the decoder reads them from its output).
 pub(crate) fn code_ranges(data: &[u8]) -> Vec<(usize, usize)> {
-    let mut ranges = Vec::new();
-    let (headers_end, segments) = if crate::approx::is_arm64(data) && data[0] == 0x7f {
-        elf_segments(data)
-    } else if crate::approx::is_arm64(data) {
-        macho_segments(data)
-    } else {
-        None
+    if !crate::approx::is_arm64(data) {
+        return Vec::new();
     }
-    .unwrap_or_default();
-    for (start, len) in segments {
-        let start = start.max(headers_end);
-        let end = start.max(start.saturating_add(len)).min(data.len());
-        if start < end {
-            #[allow(clippy::disallowed_methods)] // at most a segment each: 65,535 ELF program headers or 4,096 Mach-O commands
-            ranges.push((start, end));
-        }
-    }
-    ranges
+    let found = if data[0] == 0x7f { elf_segments(data, true) } else { macho_segments(data) };
+    found.map_or_else(Vec::new, |s| clip_segments(data.len(), s))
 }
 
 /// The end of the ELF and program headers, and the executable loadable segments.
+/// When `protect_reads` is set (ARM64 in-place filter), the header end also covers every field
+/// read from a program header so rewriting code cannot alter the fields the undo pass reads.
 #[allow(clippy::type_complexity)]
-fn elf_segments(data: &[u8]) -> Option<(usize, Vec<(usize, usize)>)> {
+fn elf_segments(data: &[u8], protect_reads: bool) -> Option<(usize, Vec<(usize, usize)>)> {
     let phoff = u64_at(data, 0x20)?;
     let (entsize, count) = (u16_at(data, 0x36)?, u16_at(data, 0x38)?);
     let end = phoff.checked_add(entsize.checked_mul(count)?)?.max(64);
+    let mut read_end = end;
     let mut segments = Vec::new();
     for k in 0..count {
         let at = phoff + k * entsize;
+        let kind = u32_at(data, at)?;
+        read_end = read_end.max(at + 4);
         // PT_LOAD with PF_X.
-        if u32_at(data, at)? == 1 && u32_at(data, at + 4)? & 1 != 0 {
-            #[allow(clippy::disallowed_methods)] // at most 65,535: a 16-bit count of program headers
-            segments.push((u64_at(data, at + 8)?, u64_at(data, at + 32)?));
+        if kind == 1 {
+            let flags = u32_at(data, at + 4)?;
+            read_end = read_end.max(at + 8);
+            if flags & 1 != 0 {
+                let (off, len) = (u64_at(data, at + 8)?, u64_at(data, at + 32)?);
+                read_end = read_end.max(at + 40);
+                #[allow(clippy::disallowed_methods)] // at most 65,535: a 16-bit count of program headers
+                segments.push((off, len));
+            }
         }
     }
-    Some((end, segments))
+    Some((if protect_reads { read_end } else { end }, segments))
 }
 
 /// The end of the Mach-O header and load commands, and the executable segments.
@@ -159,16 +169,21 @@ fn elf_segments(data: &[u8]) -> Option<(usize, Vec<(usize, usize)>)> {
 fn macho_segments(data: &[u8]) -> Option<(usize, Vec<(usize, usize)>)> {
     let count = usize::try_from(u32_at(data, 16)?).ok()?;
     let size = usize::try_from(u32_at(data, 20)?).ok()?;
-    let end = size.checked_add(32)?;
+    let mut end = size.checked_add(32)?;
     let mut segments = Vec::new();
     let mut at = 32;
     for _ in 0..count.min(4096) {
         let cmd = u32_at(data, at)?;
         let len = usize::try_from(u32_at(data, at + 4)?).ok()?;
+        end = end.max(at + 8);
         // LC_SEGMENT_64 with VM_PROT_EXECUTE in its initial protection.
-        if cmd == 0x19 && u32_at(data, at + 60)? & 4 != 0 {
-            #[allow(clippy::disallowed_methods)] // at most 4,096 load commands
-            segments.push((u64_at(data, at + 40)?, u64_at(data, at + 48)?));
+        if cmd == 0x19 {
+            let prot = u32_at(data, at + 60)?;
+            end = end.max(at + 64);
+            if prot & 4 != 0 {
+                #[allow(clippy::disallowed_methods)] // at most 4,096 load commands
+                segments.push((u64_at(data, at + 40)?, u64_at(data, at + 48)?));
+            }
         }
         if len < 8 {
             break;
@@ -226,22 +241,11 @@ pub(crate) fn arm64(data: &mut [u8], forward: bool) {
 
 /// The file ranges of the code of an x86-64 ELF, PE or thin Mach-O image.
 pub(crate) fn x86_code_ranges(data: &[u8]) -> Vec<(usize, usize)> {
-    let mut ranges = Vec::new();
     if data.len() >= 20 && data[..4] == *b"\x7fELF" && data[4] == 2 && u16_at(data, 18) == Some(62) {
-        if let Some((headers_end, segments)) = elf_segments(data) {
-            for (start, len) in segments {
-                let start = start.max(headers_end);
-                let end = start.max(start.saturating_add(len)).min(data.len());
-                if start < end {
-                    #[allow(clippy::disallowed_methods)] // at most 65,535: a 16-bit count of program headers
-                    ranges.push((start, end));
-                }
-            }
-        }
-    } else if let Some(sections) = pe_code_sections(data).or_else(|| macho_x86_sections(data)) {
-        ranges = sections;
+        elf_segments(data, false).map_or_else(Vec::new, |s| clip_segments(data.len(), s))
+    } else {
+        pe_code_sections(data).or_else(|| macho_x86_sections(data)).unwrap_or_default()
     }
-    ranges
 }
 
 /// The file ranges of the sections of a thin x86-64 Mach-O image that hold instructions. Its
@@ -4056,5 +4060,67 @@ mod tests {
         crate::decode_mapped_mut(&mut base_mut, &delta, &mut got, crate::DecodeOptions::default().threads(1).max_memory(Some(tight))).unwrap();
         assert_eq!(got, new);
         assert_eq!(base_mut, base);
+    }
+
+    /// ARM64 Mach-O and ELF segment parsers protect every inspected header/command field even when
+    /// `sizeofcmds` or `phentsize` is smaller than the fields read, so `arm64` is always an exact
+    /// involution and in-place APIs always restore caller buffers (council r19, Astra A1).
+    #[test]
+    fn arm64_headers_protected_beyond_declared_table_size() {
+        // 104-byte ARM64 Mach-O with sizeofcmds = 0, ncmds = 1, LC_SEGMENT_64 at offset 32 whose
+        // initprot (offset 92..96) has VM_PROT_EXECUTE (bit 2) and is also an ARM64 BL opcode.
+        let mut macho = vec![0u8; 104];
+        macho[..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes()); // MH_MAGIC_64
+        macho[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes()); // CPU_TYPE_ARM64
+        macho[16..20].copy_from_slice(&1u32.to_le_bytes()); // ncmds = 1
+        macho[20..24].copy_from_slice(&0u32.to_le_bytes()); // sizeofcmds = 0
+        macho[32..36].copy_from_slice(&0x19u32.to_le_bytes()); // LC_SEGMENT_64
+        macho[36..40].copy_from_slice(&72u32.to_le_bytes()); // cmdsize = 72
+        macho[72..80].copy_from_slice(&0u64.to_le_bytes()); // fileoff = 0
+        macho[80..88].copy_from_slice(&104u64.to_le_bytes()); // filesize = 104
+        macho[92..96].copy_from_slice(&0x9400_0005u32.to_le_bytes()); // initprot (BL + VM_PROT_EXECUTE)
+        macho[96..100].copy_from_slice(&0x9400_0010u32.to_le_bytes()); // real code word after inspected header
+        let ranges = code_ranges(&macho);
+        assert!(ranges.iter().all(|&(s, _)| s >= 96), "inspected Mach-O bytes must be protected: {ranges:?}");
+        let mut round = macho.clone();
+        arm64(&mut round, true);
+        assert_eq!(&round[..96], &macho[..96]);
+        arm64(&mut round, false);
+        assert_eq!(round, macho);
+        // In-place decode error path (`decode_stream_mut` / `decode_mapped_mut`) must restore base.
+        #[cfg(feature = "std")]
+        {
+            let mut base_mut = macho.clone();
+            let mut out = Vec::new();
+            let err = crate::decode_stream_mut(&mut base_mut, &[0x20u8, 0x01, 0x01][..], &mut out, crate::DecodeOptions::default());
+            assert!(err.is_err());
+            assert_eq!(base_mut, macho, "decode_stream_mut must restore base on error");
+            let mut new_mut = macho.clone();
+            let delta = crate::encode_with_mut(&mut base_mut, &mut new_mut, crate::Options::level(4).threads(1));
+            assert_eq!(base_mut, macho, "encode_with_mut must restore base");
+            assert_eq!(new_mut, macho, "encode_with_mut must restore new");
+            assert_eq!(crate::decode(&macho, &delta).unwrap(), macho);
+        }
+        // AArch64 ELF64 with undersized phentsize = 12 (< 40): inspected bytes up to phoff + 40
+        // (0x68) must be protected even if the segment starts at 0.
+        let mut elf = vec![0u8; 128];
+        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        elf[0x12] = 183; // EM_AARCH64
+        elf[0x20..0x28].copy_from_slice(&0x40u64.to_le_bytes()); // e_phoff = 0x40
+        elf[0x36..0x38].copy_from_slice(&12u16.to_le_bytes()); // e_phentsize = 12 (< 40)
+        elf[0x38..0x3a].copy_from_slice(&1u16.to_le_bytes()); // e_phnum = 1
+        elf[0x40..0x44].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        elf[0x44..0x48].copy_from_slice(&0x9400_0005u32.to_le_bytes()); // PF_X | BL
+        elf[0x48..0x50].copy_from_slice(&0u64.to_le_bytes()); // p_offset = 0
+        elf[0x60..0x68].copy_from_slice(&128u64.to_le_bytes()); // p_filesz = 128
+        elf[0x54..0x58].copy_from_slice(&0x9400_0020u32.to_le_bytes()); // BL inside inspected phdr
+        elf[0x68..0x6c].copy_from_slice(&0x9400_0030u32.to_le_bytes()); // code after 0x68
+        let eranges = code_ranges(&elf);
+        assert!(eranges.iter().all(|&(s, _)| s >= 0x68), "inspected ELF phdr bytes must be protected: {eranges:?}");
+        let mut eround = elf.clone();
+        arm64(&mut eround, true);
+        assert_eq!(&eround[..0x68], &elf[..0x68]);
+        arm64(&mut eround, false);
+        assert_eq!(eround, elf);
     }
 }
