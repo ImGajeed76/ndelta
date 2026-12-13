@@ -225,7 +225,7 @@ fn decode_body(
     let (plain_len, corrections_len) = manifest
         .iter()
         .try_fold((0usize, 0usize), |(plain, corrections), &(_, _, p, c)| {
-            Some((plain.checked_add(p)?, corrections.checked_add(c)?))
+            Some((plain.saturating_add(p), corrections.checked_add(c)?))
         })
         .ok_or(Error::Corrupt)?;
     // Preserve the inner decoder's validation order for small bodies (including
@@ -605,5 +605,27 @@ mod tests {
         let pieces = [(0..raw, Kind::Deflate, raw..raw, raw..raw)];
         let out = assembled(alloc::vec![0; raw], &pieces, &[alloc::vec![0; stream]], raw..raw, raw + stream);
         assert_eq!(out.map(|o| o.len()), Err(Error::TooLarge));
+    }
+
+    /// A valid 64-bit container manifest whose entries' plain lengths sum to 4 GiB (each entry
+    /// fitting in 32-bit `usize`) returns `Error::TooLarge`, not `Error::Corrupt`, on 32-bit
+    /// targets (council round 18, Neon F4).
+    #[test]
+    fn manifest_plain_sum_overflow_is_too_large_not_corrupt() {
+        let mut delta = alloc::vec![CONTAINER_SCAN_BYTE];
+        // flags = Scan::ZLIB | Scan::BIG (4 GiB format plain limit), new_len = 100,
+        // 3 entries of 2_000_000_000 plain bytes each (each fits in u32, sum overflows u32).
+        write_varint(&mut delta, Scan::ZLIB | Scan::BIG);
+        write_varint(&mut delta, 100);
+        write_varint(&mut delta, 3);
+        for _ in 0..3 {
+            write_varint(&mut delta, 0);
+            delta.push(3); // Kind::Zlib wire byte
+            write_varint(&mut delta, 2_000_000_000);
+            write_varint(&mut delta, 0);
+        }
+        // Inner core delta declaring body length 6_000_000_000 (> u32::MAX).
+        crate::segmented_header(&mut delta, 0, 6_000_000_000);
+        assert_eq!(decode(&[], &delta, crate::Lim::none(usize::MAX), &[]), Err(Error::TooLarge));
     }
 }

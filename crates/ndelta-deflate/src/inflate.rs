@@ -862,22 +862,29 @@ impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
         let mut pos = self.len;
         // Before this the input has 16 bytes left, for the two refills a symbol may need.
         let input_end = bits.data.len().saturating_sub(16);
-        loop {
+        let res = 'outer: loop {
             // Below this any symbol has room and is within the limit.
             let fast_end = if PACKED { self.limit } else { out.len() - SLACK }.min(self.limit.saturating_sub(258));
             // Inflaters that record take one symbol at a time (a fast loop for each would add
-            // its code twice more).
-            while !RECORD && !PACKED && pos < fast_end && bits.pos <= input_end {
-                if self.symbol::<true>(lit, dist, &mut bits, &mut out, &mut pos)? {
-                    (self.bits, self.out, self.len) = (bits, out, pos);
-                    return Ok(());
+            // its code twice more); `!RECORD && !PACKED` (`inflate_walked`) also writes back on
+            // error so failed blocks count their work.
+            if !RECORD && !PACKED {
+                while pos < fast_end && bits.pos <= input_end {
+                    match self.symbol::<true>(lit, dist, &mut bits, &mut out, &mut pos) {
+                        Ok(false) => {}
+                        r => break 'outer r,
+                    }
                 }
+                match self.symbol::<false>(lit, dist, &mut bits, &mut out, &mut pos) {
+                    Ok(false) => {}
+                    r => break 'outer r,
+                }
+            } else if self.symbol::<false>(lit, dist, &mut bits, &mut out, &mut pos)? {
+                break Ok(true);
             }
-            if self.symbol::<false>(lit, dist, &mut bits, &mut out, &mut pos)? {
-                (self.bits, self.out, self.len) = (bits, out, pos);
-                return Ok(());
-            }
-        }
+        };
+        (self.bits, self.out, self.len) = (bits, out, pos);
+        res.map(|_| ())
     }
 
     /// Decodes a symbol into `out` at `pos`: whether it ends the block. `SAFE`: the input has
@@ -1303,5 +1310,32 @@ pub(crate) mod kani_access {
 
     pub(crate) fn copy_back_check(out: &mut [u8], pos: usize, dist: usize, len: usize) {
         copy_back(out, pos, dist, len);
+    }
+}
+
+#[cfg(test)]
+mod walked_tests {
+    use super::*;
+
+    /// A failed single-block compressed stream must still charge its decoded bytes and consumed
+    /// input to `walked` (previously `Inflater::codes` dropped local `bits`/`pos` on `Err`).
+    #[test]
+    fn inflate_walked_counts_work_in_failed_compressed_block() {
+        let plain = alloc::vec![0u8; 64 << 10];
+        let deflated = crate::zlib::deflate(&plain, crate::zlib::Settings {
+            level: 6,
+            mem_level: 8,
+            window_bits: 15,
+            strategy: crate::zlib::Strategy::Default,
+            tool: crate::zlib::Tool::Zlib,
+        });
+        let mut walked = 0;
+        let err = inflate_walked(&deflated, 32 << 10, None, &mut walked).expect_err("over-limit inflate must fail");
+        assert_eq!(err, Error::Limit);
+        assert!(walked >= 32 << 10, "expected walked >= 32 KiB on Limit, got {walked}");
+        let mut trunc_walked = 0;
+        let err = inflate_walked(&deflated[..deflated.len() - 4], 64 << 10, None, &mut trunc_walked).expect_err("truncated inflate must fail");
+        assert_eq!(err, Error::Truncated);
+        assert!(trunc_walked > 32 << 10, "expected walked > 32 KiB on Truncated, got {trunc_walked}");
     }
 }

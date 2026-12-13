@@ -106,7 +106,19 @@ pub fn decode(data: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
 /// As [`decode`].
 pub fn decode_frame(data: &[u8], limit: usize, out: &mut Vec<u8>) -> Result<usize, Error> {
     let start = out.len();
-    decode_frame_from(data, limit, out, start, false)
+    decode_frame_from(data, limit, out, start, false, &mut 0)
+}
+
+/// [`decode_frame`], also recording in `read` the input bytes walked before returning (a scan
+/// counts them on failure: empty blocks leave `out` unchanged).
+///
+/// # Errors
+///
+/// As [`decode`].
+#[doc(hidden)]
+pub fn decode_frame_walked(data: &[u8], limit: usize, out: &mut Vec<u8>, read: &mut usize) -> Result<usize, Error> {
+    let start = out.len();
+    decode_frame_from(data, limit, out, start, false, read)
 }
 
 /// Decodes the zstd frame `data` whose matches may also reach into `prefix`, the content the
@@ -132,7 +144,7 @@ pub fn decode_after(prefix: &[u8], data: &[u8], limit: usize) -> Result<Vec<u8>,
     let mut out = Vec::new();
     out.try_reserve_exact(cap).map_err(|_| Error::TooLarge)?;
     out.extend_from_slice(prefix);
-    let used = decode_frame_from(data, limit.saturating_add(prefix.len()), &mut out, 0, true)?;
+    let used = decode_frame_from(data, limit.saturating_add(prefix.len()), &mut out, 0, true, &mut 0)?;
     if used != data.len() {
         return Err(Error::Corrupt);
     }
@@ -175,7 +187,7 @@ pub fn content_size(data: &[u8]) -> Result<Option<u64>, Error> {
 /// [`decode_frame`] with matches reaching back to `out[refs..]`; `after`: with the blocks
 /// [`compress_after`] writes (each gives a byte, but an empty frame's one last raw block).
 #[allow(clippy::disallowed_methods)] // within the room `make_room` made just before (C17)
-fn decode_frame_from(data: &[u8], limit: usize, out: &mut Vec<u8>, refs: usize, after: bool) -> Result<usize, Error> {
+fn decode_frame_from(data: &[u8], limit: usize, out: &mut Vec<u8>, refs: usize, after: bool, read: &mut usize) -> Result<usize, Error> {
     let magic = u32_le(data, 0)?;
     if magic & 0xFFFF_FFF0 == SKIPPABLE {
         let size = u32_le(data, 4)? as usize;
@@ -217,6 +229,7 @@ fn decode_frame_from(data: &[u8], limit: usize, out: &mut Vec<u8>, refs: usize, 
         let h = data.get(at..at + 3).ok_or(Error::Truncated)?;
         let header = u32::from(h[0]) | u32::from(h[1]) << 8 | u32::from(h[2]) << 16;
         at += 3;
+        *read = at;
         let last = header & 1 == 1;
         let size = (header >> 3) as usize;
         let before = out.len();
@@ -246,10 +259,11 @@ fn decode_frame_from(data: &[u8], limit: usize, out: &mut Vec<u8>, refs: usize, 
                     return Err(Error::Corrupt);
                 }
                 let body = data.get(at..at + size).ok_or(Error::Truncated)?;
+                at += size;
+                *read = at;
                 state.decode_block(body, out, refs, cap, block_max).map_err(|e| {
                     if e == Error::TooLarge && content_size.is_some() { Error::Corrupt } else { e }
                 })?;
-                at += size;
             }
             _ => return Err(Error::Corrupt),
         }
@@ -262,6 +276,7 @@ fn decode_frame_from(data: &[u8], limit: usize, out: &mut Vec<u8>, refs: usize, 
             break;
         }
     }
+    *read = at;
     if content_size.is_some_and(|size| size != (out.len() - start) as u64) {
         return Err(Error::Corrupt);
     }

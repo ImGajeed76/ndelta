@@ -185,14 +185,26 @@ pub(crate) fn arm64(data: &mut [u8], forward: bool) {
     // Each word once, rewritten as many times as ranges hold it (a field rewritten keeps its
     // instruction, so `c` times is `c` times its step): 65,535 program headers of one segment
     // walked the data once each (C24 sweep). By where the words the ranges hold start and end.
-    // Each a position and 1 at a start, 0 at an end (ends first where they meet).
+    // Both are multiples of 4 (bottom two bits 0): bit 0 is 0 at a start, 1 at an end (starts
+    // first where they meet, so an empty aligned range never drops `held` below 0 and adjacent
+    // ranges meet on an empty `start..start` interval).
     #[allow(clippy::disallowed_methods)] // two a range: 65,535 ELF program headers or 4,096 Mach-O commands at most
-    let mut ends: Vec<u64> = code_ranges(data).into_iter().flat_map(|(start, end)| [(start.next_multiple_of(4) as u64) << 1 | 1, (end.saturating_sub(3).max(start.next_multiple_of(4)) as u64) << 1]).collect();
+    let mut ends: Vec<u64> = code_ranges(data)
+        .into_iter()
+        .flat_map(|(start, end)| {
+            let s = start.saturating_add(3) & !3;
+            let e = (end & !3).max(s);
+            [s as u64, e as u64 | 1]
+        })
+        .collect();
     ends.sort_unstable();
     let mut held = 0u32;
     for k in 0..ends.len() {
-        held = if ends[k] & 1 == 1 { held + 1 } else { held - 1 };
-        let (start, end, c) = ((ends[k] >> 1) as usize, ends.get(k + 1).map_or(0, |e| (e >> 1) as usize), held);
+        held = if ends[k] & 1 == 0 { held + 1 } else { held - 1 };
+        if held == 0 {
+            continue;
+        }
+        let (start, end, c) = ((ends[k] & !1) as usize, ends.get(k + 1).map_or(0, |&e| (e & !1) as usize), held);
         for pc in (start..end).step_by(4) {
             let Some(v) = u32_at(data, pc) else { break };
             let w = if v >> 26 == 0x25 {
@@ -2333,6 +2345,7 @@ impl Choice {
     }
 
     /// The scratch memory applying (`forward`) or undoing the filter on `data` takes, with a limit.
+    #[inline(never)]
     pub(crate) fn scratch(self, data: &[u8], lim: crate::Lim<'_>, forward: bool) -> usize {
         if !lim.limited() {
             return 0;
@@ -3913,5 +3926,135 @@ mod tests {
             assert!(changing == base, "growth {k} of {seen}: the base left changed ({r:?})");
             assert!(r.is_err() || back == new, "growth {k} of {seen}");
         }
+    }
+
+    /// Overlapping ARM64 executable segments whose inner end is not `3 mod 4` (including normal
+    /// 4-byte-aligned ends) and short segments empty after 4-byte alignment must match the
+    /// per-range reference pass, never underflow `held`, and round-trip losslessly through both
+    /// `arm64` and full delta encode/decode (council round 18, H1 + L1).
+    #[cfg(feature = "std")]
+    #[test]
+    fn arm64_overlapping_and_short_segments_roundtrip() {
+        let elf_with_segments = |segs: &[(u64, u64)], payload: &[u8]| {
+            let phoff = 0x40usize;
+            let entsize = 56usize;
+            let mut d = vec![0u8; phoff + segs.len() * entsize];
+            d[..6].copy_from_slice(b"\x7fELF\x02\x01");
+            d[0x12] = 183;
+            d[0x20..0x28].copy_from_slice(&(phoff as u64).to_le_bytes());
+            d[0x36..0x38].copy_from_slice(&(entsize as u16).to_le_bytes());
+            d[0x38..0x3a].copy_from_slice(&(segs.len() as u16).to_le_bytes());
+            for (k, &(off, len)) in segs.iter().enumerate() {
+                let h = &mut d[phoff + k * entsize..phoff + (k + 1) * entsize];
+                h[..8].copy_from_slice(&[1, 0, 0, 0, 5, 0, 0, 0]);
+                h[8..16].copy_from_slice(&off.to_le_bytes());
+                h[32..40].copy_from_slice(&len.to_le_bytes());
+            }
+            d.extend_from_slice(payload);
+            d
+        };
+        let passes = |d: &mut Vec<u8>, forward: bool| {
+            for (start, end) in code_ranges(d) {
+                for pc in (start.next_multiple_of(4)..end.saturating_sub(3)).step_by(4) {
+                    let v = u32_at(&d[..], pc).unwrap();
+                    let w = if v >> 26 == 0x25 {
+                        let imm = if forward { v.wrapping_add((pc >> 2) as u32) } else { v.wrapping_sub((pc >> 2) as u32) };
+                        (v & 0xfc00_0000) | (imm & 0x03ff_ffff)
+                    } else if v & 0x9f00_0000 == 0x9000_0000 {
+                        let imm = ((v >> 29) & 3) | (((v >> 5) & 0x7ffff) << 2);
+                        let page = (pc >> PAGE_BITS) as u32;
+                        let imm = if forward { imm.wrapping_add(page) } else { imm.wrapping_sub(page) };
+                        (v & 0x9f00_001f) | ((imm & 3) << 29) | (((imm >> 2) & 0x7ffff) << 5)
+                    } else {
+                        continue;
+                    };
+                    d[pc..pc + 4].copy_from_slice(&w.to_le_bytes());
+                }
+            }
+        };
+        // Payload containing BL, ADRP, and opcode-adjacent bytes where misaligned reads clobber opcodes.
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&[0x94, 0x00, 0x00, 0x94, 0x00, 0x94, 0x00, 0x90]);
+        for k in 0u32..128 {
+            let word = match k % 3 {
+                0 => 0x9400_0000 | (k * 7),
+                1 => 0x9000_0000 | ((k * 13) << 5),
+                _ => 0x9494_9090 ^ k.wrapping_mul(0x0101_0101),
+            };
+            payload.extend_from_slice(&word.to_le_bytes());
+        }
+        // Cover overlapping ends at every residue mod 4, short empty-after-alignment segments,
+        // and disjoint segments with a held == 0 gap between them.
+        let base_off = (0x40 + 4 * 56) as u64;
+        let cases: &[&[(u64, u64)]] = &[
+            &[(base_off, 128), (base_off, 24)],
+            &[(base_off, 128), (base_off, 25)],
+            &[(base_off, 128), (base_off, 26)],
+            &[(base_off, 128), (base_off, 27)],
+            &[(base_off + 1, 2), (base_off, 64)],
+            &[(base_off + 1, 3), (base_off + 2, 1), (base_off + 3, 2)],
+            &[(base_off, 32), (base_off + 64, 32), (base_off + 4, 20), (base_off + 12, 80)],
+        ];
+        for (idx, segs) in cases.iter().enumerate() {
+            let plain = elf_with_segments(segs, &payload);
+            for forward in [true, false] {
+                let (mut once, mut many) = (plain.clone(), plain.clone());
+                arm64(&mut once, forward);
+                passes(&mut many, forward);
+                assert_eq!(once, many, "case {idx} forward={forward}");
+            }
+            let mut back = plain.clone();
+            arm64(&mut back, true);
+            arm64(&mut back, false);
+            assert_eq!(back, plain, "case {idx} round-trip");
+        }
+        // End-to-end filtered delta round-trip (level 4 uses ARM64 filter) with overlapping
+        // page-aligned segments.
+        let mut big = Vec::new();
+        for k in 0u32..1500 {
+            let word = if k % 2 == 0 { 0x9400_0000 | (k + 1) } else { 0x9000_0000 | ((k + 1) << 5) };
+            big.extend_from_slice(&word.to_le_bytes());
+        }
+        let segs = &[(0x100, 0x1400), (0x100, 0x400)];
+        let base = elf_with_segments(segs, &big);
+        let mut new_payload = big;
+        new_payload.splice(0..0, [0x1f, 0x20, 0x03, 0xd5].repeat(8));
+        let new = elf_with_segments(segs, &new_payload);
+        let delta = crate::encode_with(&base, &new, crate::Options::level(4).threads(1));
+        assert_eq!(crate::decode(&base, &delta).unwrap(), new);
+        let (mut base_mut, mut got) = (base.clone(), Vec::new());
+        crate::decode_mapped_mut(&mut base_mut, &delta, &mut got, crate::DecodeOptions::default()).unwrap();
+        assert_eq!(got, new);
+        assert_eq!(base_mut, base);
+    }
+
+    /// `decode_one_mut` releases PE unwind's forward-only scratch (`24 * pdata`) right after
+    /// rewriting `base`, keeping only undo's (`9 * pdata`) while decoding the inner delta
+    /// (council round 18, Opus L1).
+    #[cfg(feature = "std")]
+    #[test]
+    fn pe_unwind_in_place_releases_forward_scratch_before_inner() {
+        let mut rng = Rng(0x510e_527f_9b05_688c);
+        let (base, choice) = pe(&mut rng, false, true);
+        assert_eq!(table_filter(choice.filter), PE_UNWIND);
+        let pdata = pdata_range(&base[..]).map(|(s, e)| e - s).unwrap();
+        let forward = pdata * PE_UNWIND_SCRATCH;
+        let undo = pdata * PE_UNDO_SCRATCH;
+        assert!(forward > undo);
+        let mut new = base.clone();
+        // Grow `new` so `room(new)` + `undo` fits below `forward` + `room(new)`.
+        let pad = forward - undo;
+        new.extend(core::iter::repeat_n(0x42u8, pad));
+        let delta = crate::encode_with(&base, &new, crate::Options::level(crate::DEFAULT_LEVEL).threads(1));
+        assert_eq!(delta[0], FILTER_BYTE);
+        assert_eq!(table_filter(split(&delta[1..]).unwrap().0.filter), PE_UNWIND);
+        let out_room = crate::sync::room(new.len());
+        // Budget fits `max(forward, undo + out_room + small slack)` but NOT `forward + out_room`.
+        let tight = forward.max(undo + out_room) + 8192;
+        assert!(tight < forward + out_room);
+        let (mut base_mut, mut got) = (base.clone(), Vec::new());
+        crate::decode_mapped_mut(&mut base_mut, &delta, &mut got, crate::DecodeOptions::default().threads(1).max_memory(Some(tight))).unwrap();
+        assert_eq!(got, new);
+        assert_eq!(base_mut, base);
     }
 }

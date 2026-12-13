@@ -56,29 +56,29 @@ impl<'a> BaseStreams<'a> {
 /// The streams of `new` and of `base`, and the scan the layer names: what `wanted` allows and
 /// either side holds (a scan without a kind finds the same streams of the other kinds).
 pub(super) fn scan_both(base: &[u8], new: &[u8], wanted: Scan, threads: usize) -> (Vec<Stream>, Vec<Stream>, Scan) {
-    // A base whose scan fails (32-bit targets: its PNG chunks' index past what a `Vec` holds)
-    // has no streams either side: no container against it, which the decoder, scanning it the
-    // same way, would refuse (its streams were taken as none, the new data's set the PNG flag;
-    // council round 15, Sol S1).
+    // A base whose scan fails (32-bit targets: its PNG chunks' index past what a `Vec` holds; or
+    // the walk budget on a narrowed rescan) has no streams either side: no container against it,
+    // which the decoder, scanning it the same way, would refuse (its streams were taken as none,
+    // the new data's set the PNG flag; council round 15, Sol S1; council round 18, M2).
     let Ok(base_streams) = streams_within(base, wanted, threads, None, &[], usize::MAX) else { return (Vec::new(), Vec::new(), wanted) };
     let known = BaseStreams::new(base, &base_streams);
     let found = streams(new, wanted, threads, Some(&|data, limit| known.plain(data, limit)), &[]);
-    let all = || found.iter().chain(&base_streams);
-    let used = Scan {
-        xz: wanted.xz && all().any(|s| s.kind == Kind::Xz),
-        pdf: wanted.pdf && all().any(|s| s.pdf),
-        png: wanted.png && all().any(|s| s.kind == Kind::Png),
-        zlib: false,
-        correct: false,
-        follow: false,
-        zstd: wanted.zstd && all().any(|s| s.kind == Kind::Zstd),
-        big: wanted.big,
-        skips: false,
-    };
-    let total: usize = all().map(|s| s.plain.len()).sum();
+    let (mut used, mut total) = (Scan { big: wanted.big, ..Scan::default() }, 0usize);
+    for s in found.iter().chain(&base_streams) {
+        used.xz |= wanted.xz && s.kind == Kind::Xz;
+        used.pdf |= wanted.pdf && s.pdf;
+        used.png |= wanted.png && s.kind == Kind::Png;
+        used.zstd |= wanted.zstd && s.kind == Kind::Zstd;
+        total = total.saturating_add(s.plain.len());
+    }
     if !wanted.big && (wanted.xz || wanted.zstd) && !(used.xz || used.zstd) && total >= MAX_PLAIN {
         // Without xz streams or zstd frames the scan stops at less plain text.
-        let base_streams = streams(base, used, threads, None, &[]);
+        drop(known);
+        drop(found);
+        drop(base_streams);
+        let Ok(base_streams) = streams_within(base, used, threads, None, &[], usize::MAX) else {
+            return (Vec::new(), Vec::new(), wanted);
+        };
         let known = BaseStreams::new(base, &base_streams);
         return (streams(new, used, threads, Some(&|data, limit| known.plain(data, limit)), &[]), base_streams, used);
     }
@@ -380,4 +380,72 @@ pub(super) fn skipped((base, base_streams): (&[u8], &mut Vec<Stream>), (new, fou
         !skip[k - 1]
     });
     (list, work)
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+mod tests {
+    use super::*;
+
+    /// A gzip member inflating to `zeros` zero bytes (1 literal zero + fixed-Huffman length-258
+    /// distance-1 matches: ~1.65 MiB for 250 MiB of zeros).
+    fn gzip_zeros(zeros: usize) -> Vec<u8> {
+        let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0];
+        let (mut bits, mut nbits) = (0u64, 0u32);
+        let mut push = |val: u32, len: u32| {
+            bits |= u64::from(val) << nbits;
+            nbits += len;
+            while nbits >= 8 {
+                out.push(bits.to_le_bytes()[0]);
+                bits >>= 8;
+                nbits -= 8;
+            }
+        };
+        // BFINAL=1, BTYPE=01 (fixed Huffman).
+        push(0b011, 3);
+        // Literal 0: code 48 (00110000), MSB-first => reversed 8-bit 00001100 = 0x0c.
+        push(0x0c, 8);
+        let mut left = zeros - 1;
+        while left >= 258 {
+            // Length 258: symbol 285 -> code 11000101 (8 bits), reversed = 10100011 = 0xa3; dist 1 = 00000 (5 bits).
+            push(0xa3, 8);
+            push(0, 5);
+            left -= 258;
+        }
+        for _ in 0..left {
+            push(0x0c, 8);
+        }
+        // End-of-block: symbol 256 -> 7 zero bits.
+        push(0, 7);
+        if nbits > 0 {
+            out.push(bits.to_le_bytes()[0]);
+        }
+        out.extend_from_slice(&[0u8; 8]);
+        out
+    }
+
+    /// When `scan_both` narrows away xz/zstd (dropping `max_plain` from 4 GiB to 1 GiB) and the
+    /// narrowed base scan hits `Error::TooLarge` (walk budget exceeded on a leftover stream),
+    /// `scan_both` must decline container encoding instead of treating `base` as having no
+    /// streams and writing a delta the decoder refuses (council round 18, Opus M2 / Opus2 M1).
+    #[test]
+    fn scan_both_refuses_container_when_narrowed_base_rescan_is_too_large() {
+        // 3 x 250 MiB + 1 x 100 MiB + 1 x 200 MiB = 1050 MiB plain in ~6.9 MiB compressed base.
+        // First scan (xz=true, 4 GiB cap): accepts all 5 streams (`walked = 0`), finds no xz.
+        // Narrowed scan (xz=false, 1 GiB cap): accepts 4 (850 MiB, left = 174 MiB); 5th stream
+        // (200 MiB) hits `left = 174 MiB` (> `most_walked` ~115 MiB) -> `Error::TooLarge`.
+        let s250 = gzip_zeros(250 << 20);
+        let s100 = gzip_zeros(100 << 20);
+        let s200 = gzip_zeros(200 << 20);
+        let mut base = Vec::with_capacity(s250.len() * 3 + s100.len() + s200.len());
+        base.extend_from_slice(&s250);
+        base.extend_from_slice(&s250);
+        base.extend_from_slice(&s250);
+        base.extend_from_slice(&s100);
+        base.extend_from_slice(&s200);
+        let new = gzip_zeros(1024);
+        let wanted = Scan { xz: true, ..Scan::default() };
+        let (found, base_streams, used) = scan_both(&base, &new, wanted, 1);
+        let bplain: usize = base_streams.iter().map(|s| s.plain.len()).sum();
+        assert!(found.is_empty() && base_streams.is_empty(), "narrowed TooLarge must decline container (flags={}, found={}, base={}, bplain={}, base_len={})", used.flags(), found.len(), base_streams.len(), bplain, base.len());
+    }
 }

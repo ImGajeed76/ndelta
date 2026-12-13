@@ -2783,9 +2783,11 @@ Bit 3 (8) allows manifest kinds 3, 4 and 10, bit 4 (16) kinds 5 and 6, bit 5 (32
 with an entry of kind 3, 4 or 10, bit 4 with one of kinds 5 to 8, bit 5 with one of kinds 7 or 8;
 otherwise the layer is corrupt (checked once the manifest is read). Bit 6 (64) adds zstd frames to the scan and allows
 manifest kind 9 (below). Bit 7 (128) raises the deflate limits to 4 GiB of plain text over
-all (64-bit decoders; others keep the version 1 limits); a zip entry's stream (at `PK 03 04`)
-may then have as much plain text as its local header states (the 32-bit size, or the ZIP64
-extra field's when that is `0xffffffff`), at most 4 GiB, and other streams 256 MiB as before.
+all (32-bit decoders refuse with too large if a candidate or the total crosses what one
+allocation holds); a zip entry's stream (at `PK 03 04`) may then have as much plain text as its
+local header states (the 32-bit size, or the ZIP64 extra field's when that is `0xffffffff`), at
+most 4 GiB, and other streams 256 MiB as before. If rejected candidates in a scan read and
+inflate more than 16 times the scanned data plus 4 MiB in all, the scan refuses with too large.
 Encoders set it for a stream's archive entries (segmented layout). Bit 8 (256) adds a skip
 list: base streams the scan of the base (not of the new data) passes over without inflating
 them. It names them among the base's *candidates*: the positions where the scan would try a

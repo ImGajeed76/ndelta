@@ -523,6 +523,7 @@ impl<'a> Hold<'a> {
 
     /// Gives back `bytes` of the outputs charged to this hold ([`Hold::keeper`]), freed before it
     /// is dropped.
+    #[inline(never)]
     pub(crate) fn give(&self, bytes: usize) {
         if self.limited() {
             self.mem.own.fetch_sub(bytes, core::sync::atomic::Ordering::Relaxed);

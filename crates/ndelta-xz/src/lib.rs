@@ -200,16 +200,17 @@ pub fn decode(data: &[u8], limit: usize) -> Option<(usize, Vec<u8>)> {
 #[must_use]
 pub fn decode_within(data: &[u8], limit: usize, over: &mut bool) -> Option<(usize, Vec<u8>)> {
     let mut out = Vec::new();
-    Some((decode_into(data, limit, over, &mut out)?, out))
+    Some((decode_into(data, limit, over, &mut out, &mut 0)?, out))
 }
 
 /// [`decode_within`] into `out` (empty), which holds what was decoded where the stream is none
-/// (a scan counts it: a candidate that is no stream was decoded again from each one inside it).
+/// and `read` holds the input bytes walked (a scan counts both: a candidate that is no stream
+/// was decoded again from each one inside it, including empty blocks that leave `out` empty).
 #[doc(hidden)]
 #[must_use]
 #[inline(never)]
 #[allow(clippy::too_many_lines)]
-pub fn decode_into(data: &[u8], limit: usize, over: &mut bool, out: &mut Vec<u8>) -> Option<usize> {
+pub fn decode_into(data: &[u8], limit: usize, over: &mut bool, out: &mut Vec<u8>, read: &mut usize) -> Option<usize> {
     let header = data.get(..12)?;
     if header[..6] != HEADER_MAGIC || header[6] != 0 || header[7] > 0x0f {
         return None;
@@ -256,6 +257,7 @@ pub fn decode_into(data: &[u8], limit: usize, over: &mut bool, out: &mut Vec<u8>
             return None;
         }
         at += header_len;
+        *read = at;
         let start = out.len();
         let used = decode::Lzma2Decoder::new().decode(data.get(at..)?, out, limit, over)?;
         if compressed_size.is_some_and(|c| c != used as u64)
