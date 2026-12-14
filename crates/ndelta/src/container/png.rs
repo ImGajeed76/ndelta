@@ -181,15 +181,15 @@ impl Joined {
 /// The PNG stream whose first IDAT chunk's type is at `i`, if one of at most `limit` bytes of
 /// plain text is there, and where the scan goes on after it; `joined` keeps the chain joined
 /// for the scan's next candidates (none: a scan ahead on threads).
-pub(super) fn png_stream_at(data: &[u8], i: usize, limit: usize, idat: &Idat, joined: Option<&mut Joined>, over: (&mut bool, &mut usize)) -> Option<(Stream, usize)> {
+pub(super) fn png_stream_at(data: &[u8], i: usize, limit: usize, idat: &Idat, joined: Option<&mut Joined>, (hit, walked): (&mut u8, &mut usize)) -> Option<(Stream, usize)> {
     let k = idat.find(i)?;
     let c = idat.chunks[k];
     if c.len < 2 || !zlib_header(data[i + 4], data[i + 5]) || c.total == NO_CHUNK || c.total < 6 + MIN_STREAM {
         return None;
     }
     let mut own = Joined::NEW;
-    let zlib = if c.next == NO_CHUNK { &data[i + 4..][..c.len] } else { joined.unwrap_or(&mut own).of(data, idat, k, over.1) };
-    let (len, plain) = inflate_walked(&zlib[2..], limit, None, over)?;
+    let zlib = if c.next == NO_CHUNK { &data[i + 4..][..c.len] } else { joined.unwrap_or(&mut own).of(data, idat, k, walked) };
+    let (len, plain) = inflate_walked(&zlib[2..], limit, None, (hit, walked))?;
     let stream = Stream { start: i - 4, len: c.end - (i - 4), plain, kind: Kind::Png, name: None, pdf: false, scanned: i..c.end };
     (len + 6 == zlib.len()).then_some((stream, c.end))
 }

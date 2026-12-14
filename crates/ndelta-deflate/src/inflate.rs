@@ -128,15 +128,19 @@ pub fn inflate_sized(data: &[u8], limit: usize, size: usize) -> Result<Stream<'s
 
 /// Not part of the public API: for `ndelta`'s scan. As [`inflate_sized`] (`size`; `None`: as
 /// [`inflate`]), adding to `walked` the input bytes read and the plain bytes made, where it
-/// fails too (what a candidate that is no stream cost).
+/// fails too (what a candidate that is no stream cost), and setting `oom` where growing the
+/// output failed rather than reaching `limit`.
 ///
 /// # Errors
 /// As [`inflate`].
 #[doc(hidden)]
-pub fn inflate_walked(data: &[u8], limit: usize, size: Option<usize>, walked: &mut usize) -> Result<Stream<'static>, Error> {
+pub fn inflate_walked(data: &[u8], limit: usize, size: Option<usize>, (oom, walked): (&mut bool, &mut usize)) -> Result<Stream<'static>, Error> {
     let mut inflater = Inflater::<false, false>::new(data, limit, size);
     let blocks = inflater.blocks();
     *walked = walked.saturating_add(inflater.bits.pos).saturating_add(inflater.len);
+    if blocks.is_err() && inflater.out.is_empty() {
+        *oom = true;
+    }
     blocks?;
     inflater.finish().map(|r| r.0)
 }
@@ -1329,13 +1333,28 @@ mod walked_tests {
             strategy: crate::zlib::Strategy::Default,
             tool: crate::zlib::Tool::Zlib,
         });
-        let mut walked = 0;
-        let err = inflate_walked(&deflated, 32 << 10, None, &mut walked).expect_err("over-limit inflate must fail");
+        let (mut oom, mut walked) = (false, 0);
+        let err = inflate_walked(&deflated, 32 << 10, None, (&mut oom, &mut walked)).expect_err("over-limit inflate must fail");
         assert_eq!(err, Error::Limit);
+        assert!(!oom, "logical limit must not set oom");
         assert!(walked >= 32 << 10, "expected walked >= 32 KiB on Limit, got {walked}");
-        let mut trunc_walked = 0;
-        let err = inflate_walked(&deflated[..deflated.len() - 4], 64 << 10, None, &mut trunc_walked).expect_err("truncated inflate must fail");
+        let (mut trunc_oom, mut trunc_walked) = (false, 0);
+        let err = inflate_walked(&deflated[..deflated.len() - 4], 64 << 10, None, (&mut trunc_oom, &mut trunc_walked)).expect_err("truncated inflate must fail");
         assert_eq!(err, Error::Truncated);
+        assert!(!trunc_oom, "truncation must not set oom");
         assert!(trunc_walked > 32 << 10, "expected walked > 32 KiB on Truncated, got {trunc_walked}");
+    }
+
+    /// Allocation failure inside `grow` sets `oom` whereas crossing `limit` does not (council r20, Opus E1).
+    #[test]
+    fn inflate_walked_distinguishes_oom_from_logical_limit() {
+        let plain = alloc::vec![b'x'; 64 << 10];
+        let deflated = crate::zlib::deflate(&plain, crate::zlib::Settings::default());
+        crate::faults::fail(0);
+        let (mut oom, mut walked) = (false, 0);
+        let err = inflate_walked(&deflated, 128 << 10, None, (&mut oom, &mut walked)).expect_err("injected OOM must fail");
+        assert_eq!(err, Error::Limit);
+        assert!(oom, "make_room failure must set oom");
+        assert!(walked > 0);
     }
 }

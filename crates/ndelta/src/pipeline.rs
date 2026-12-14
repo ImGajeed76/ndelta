@@ -673,7 +673,7 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
                 let (delta, delta_time) = plain.unwrap_or_else(|| phases::during("plain", 0, || fallback_delta(base, new, choice, options)));
                 let plain_time = decode_time(delta_work(&delta, base.len(), new.len()));
                 let charged = |(expanded, time): &(Vec<u8>, u64)| {
-                    expanded.len() + price.map_or(0, |price| slowdown_charge(expanded.len(), *time, plain_time, price))
+                    expanded.len().saturating_add(price.map_or(0, |price| slowdown_charge(expanded.len(), *time, plain_time, price)))
                 };
                 #[cfg(feature = "containers")]
                 let later = || if pngs { container::encode(base, new, options, false, budget).ok().map(weigh) } else { None };

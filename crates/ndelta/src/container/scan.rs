@@ -206,14 +206,19 @@ impl<'a> Signatures<'a> {
 /// said to hold, a hint for the room to make); `over` set where it holds more.
 #[cfg(test)]
 pub(super) fn inflate(data: &[u8], limit: usize, stated: Option<usize>, over: &mut bool) -> Option<(usize, Vec<u8>)> {
-    inflate_walked(data, limit, stated, (over, &mut 0))
+    let mut hit = 0u8;
+    let r = inflate_walked(data, limit, stated, (&mut hit, &mut 0));
+    *over |= hit != 0;
+    r
 }
 
-/// [`inflate`], adding to `walked` what it read and made, a stream or not.
-pub(super) fn inflate_walked(data: &[u8], limit: usize, stated: Option<usize>, (over, walked): (&mut bool, &mut usize)) -> Option<(usize, Vec<u8>)> {
-    let s = ndelta_deflate::inflate::inflate_walked(data, limit, stated, walked)
-    .map_err(|e| *over |= e == ndelta_deflate::Error::Limit)
-    .ok()?;
+/// [`inflate`], adding to `walked` what it read and made, a stream or not, setting `hit` bit 0
+/// where it holds more than `limit` and bit 1 where growing the output failed.
+pub(super) fn inflate_walked(data: &[u8], limit: usize, stated: Option<usize>, (hit, walked): (&mut u8, &mut usize)) -> Option<(usize, Vec<u8>)> {
+    let mut oom = false;
+    let s = ndelta_deflate::inflate::inflate_walked(data, limit, stated, (&mut oom, walked))
+        .map_err(|e| *hit |= u8::from(e == ndelta_deflate::Error::Limit) | (u8::from(oom) << 1))
+        .ok()?;
     let mut plain = s.plain.into_owned();
     plain.shrink_to_fit();
     Some((s.consumed, plain))
@@ -765,7 +770,7 @@ fn stream_at(
     let other = |len, plain, kind| (Stream { start: i, len, plain, kind, name: None, pdf: false, scanned: i..i + len }, i + len);
     #[allow(clippy::cast_possible_truncation)] // `most.min(cap as u64) <= cap <= usize::MAX`
     let limit = |most: u64| most.min(cap as u64) as usize;
-    let mut hit = false;
+    let mut hit = 0u8;
     let (found, most) = if scan.xz && data[i..].starts_with(XZ_MAGIC) {
         let most = (MAX_XZ_PLAIN as u64).min(left_64);
         (xz_inflate(&data[i..], limit(most), (&mut hit, walked)).map(|(len, plain)| other(len, plain, Kind::Xz)), most)
@@ -789,7 +794,7 @@ fn stream_at(
         let found = found.filter(|f| f.0 >= MIN_STREAM).map(|(len, plain)| (Stream { start, len, plain, kind: Kind::Deflate, name, pdf, scanned: i..start + len }, start + len));
         (found, most)
     };
-    *over |= hit && (cap as u64) < most;
+    *over |= hit >= 2 || (hit != 0 && (cap as u64) < most);
     found
 }
 
@@ -1072,6 +1077,13 @@ mod tests {
         data.extend_from_slice(&[1, 0, 0]);
         assert!(data.len() >= PARALLEL_SCAN);
         let zscan = Scan { zstd: true, ..Scan::default() };
+        // Directly inspect `found_ahead` with 2 workers to confirm `stop` leaves probes untried
+        // (council r20, Astra B2 / Opus N2).
+        let idat = Idat::new(&data).expect("idat");
+        let ahead = found_ahead(&data, zscan, 2, None, &[], &idat);
+        assert_eq!(ahead.len(), k);
+        let tried = ahead.iter().filter(|(_, r)| r.is_some()).count();
+        assert!(tried < k, "expected found_ahead to stop before trying all {k} probes, tried {tried}");
         let t1 = streams_within(&data, zscan, 1, None, &[], usize::MAX).expect("t1 ok");
         let t4 = streams_within(&data, zscan, 4, None, &[], usize::MAX).expect("t4 ok");
         assert_eq!(t1.len(), 1);
@@ -1091,9 +1103,11 @@ mod tests {
         // = 131_071) + 1 byte literal, missing sequences section -> Err(Truncated) after allocating
         // 131_071 literal bytes.
         let unit = [0x28u8, 0xb5, 0x2f, 0xfd, 0x00, 0x38, 37, 0x00, 0x00, 0xfd, 0xff, 0x1f, 0x41];
+        let mut oom = false;
         let mut read = 0usize;
         let mut out = Vec::new();
-        assert!(ndelta_zstd::decode_frame_walked(&unit, (MAX_XZ_PLAIN, MAX_XZ_PLAIN as u64), &mut out, &mut read).is_err());
+        assert!(ndelta_zstd::decode_frame_walked(&unit, (MAX_XZ_PLAIN, MAX_XZ_PLAIN as u64), &mut out, (&mut oom, &mut read)).is_err());
+        assert!(!oom);
         assert!(read >= 131_071, "expected RLE literal bytes in read, got {read}");
         let zscan = Scan { zstd: true, ..Scan::default() };
         // Repeating 100 times (~1.3 KiB) -> ~13 MiB walked > 4 MiB + 16*1.3 KiB -> TooLarge.
@@ -1103,8 +1117,35 @@ mod tests {
         }
     }
 
+    /// Zstd walk accounting must not double-count a prior block's literals when a subsequent
+    /// compressed block has an empty body, and must commit raw block input bytes before reading
+    /// the next block header at EOF (council r20, Astra E1).
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn zstd_empty_compressed_block_and_raw_eof_walk_accounting() {
+        let zscan = Scan { zstd: true, ..Scan::default() };
+        // Case 1: 17 repeats of a 131,071-literal block followed by an empty compressed block
+        // (`05 00 00`). Total work is ~2.23 MiB (<= 4.19 MiB budget), matching reserved block
+        // (`07 00 00`), not ~4.46 MiB from stale literals.
+        let stale = [0x28u8, 0xb5, 0x2f, 0xfd, 0x00, 0x38, 0x2c, 0x00, 0x00, 0xfd, 0xff, 0x1f, 0x41, 0x00, 0x05, 0x00, 0x00].repeat(17);
+        for threads in [1, 4] {
+            assert_eq!(streams_within(&stale, zscan, threads, None, &[], usize::MAX).map(|s| s.len()), Ok(0));
+        }
+        // Case 2: 26 chained 9-byte headers + 6 zeros + nonfinal 128 KiB raw block at EOF.
+        // Input + output across 26 probes is ~6.8 MiB > 6,295,344 allowed -> TooLarge.
+        let mut raw_eof = [0x28u8, 0xb5, 0x2f, 0xfd, 0x00, 0x38, 0x30, 0x00, 0x00].repeat(26);
+        raw_eof.extend_from_slice(&[0u8; 6]);
+        raw_eof.extend_from_slice(&[0x00, 0x00, 0x10]);
+        raw_eof.resize(raw_eof.len() + 131_072, 0);
+        for threads in [1, 4] {
+            assert_eq!(streams_within(&raw_eof, zscan, threads, None, &[], usize::MAX).map(|s| s.len()), Err(Error::TooLarge));
+        }
+    }
+
     /// Failed xz blocks that decode multiple LZMA2 chunks before failing inside `Lzma2Decoder`
-    /// count the consumed chunk input bytes against `walked` (council r19, Astra E1).
+    /// count the consumed chunk input bytes against `walked` (council r19, Astra E1), and
+    /// rejected complete block headers count their header bytes against `walked` (council r20,
+    /// Astra E2).
     #[cfg(feature = "xz")]
     #[test]
     fn xz_lzma2_chunks_count_walked() {
@@ -1123,8 +1164,20 @@ mod tests {
         unit.push(0xe0); // truncated LZMA chunk
         let mut read = 0usize;
         let mut out = Vec::new();
-        let mut over = false;
-        assert!(ndelta_xz::decode_into(&unit, MAX_XZ_PLAIN, &mut over, &mut out, &mut read).is_none());
+        let mut hit = 0u8;
+        assert!(ndelta_xz::decode_into(&unit, MAX_XZ_PLAIN, &mut hit, &mut out, &mut read).is_none());
+        assert_eq!(hit, 0);
         assert!(read >= 2048, "expected LZMA2 chunk bytes in read, got {read}");
+
+        // 6,000 x 13-byte valid xz stream headers + `0xff` (1024-byte block header) = 78,000 B:
+        // >5,900 probes each CRC 1,020 bytes (> 6 MiB > 5,442,304 allowed) -> TooLarge.
+        let mut hdr = vec![0xfd, b'7', b'z', b'X', b'Z', 0, 0, 0];
+        hdr.extend_from_slice(&crc32(&[&[0, 0]]).to_le_bytes());
+        hdr.push(0xff);
+        let data = hdr.repeat(6_000);
+        let xscan = Scan { xz: true, ..Scan::default() };
+        for threads in [1, 4] {
+            assert_eq!(streams_within(&data, xscan, threads, None, &[], usize::MAX).map(|s| s.len()), Err(Error::TooLarge));
+        }
     }
 }

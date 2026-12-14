@@ -4,33 +4,38 @@
 use super::*;
 
 /// Decodes the xz stream at the start of `data`: the bytes it takes and its plain text, if it
-/// is a complete stream of at most `limit` bytes of plain text; `over` set where it holds more.
-/// What it decoded where it is none is added to `walked` (C25, sweep W168: candidates inside an
-/// uncompressed chunk decoded the rest again each, time quadratic in it).
+/// is a complete stream of at most `limit` bytes of plain text; `hit` bit 0 set where it holds
+/// more, bit 1 where growing the output failed. What it decoded where it is none is added to
+/// `walked` (C25, sweep W168: candidates inside an uncompressed chunk decoded the rest again
+/// each, time quadratic in it).
 #[cfg(feature = "xz")]
-pub(super) fn xz_inflate(data: &[u8], limit: usize, (over, walked): (&mut bool, &mut usize)) -> Option<(usize, Vec<u8>)> {
+pub(super) fn xz_inflate(data: &[u8], limit: usize, (hit, walked): (&mut u8, &mut usize)) -> Option<(usize, Vec<u8>)> {
     let mut plain = Vec::new();
-    let len = ndelta_xz::decode_into(data, limit, over, &mut plain, walked);
+    let len = ndelta_xz::decode_into(data, limit, hit, &mut plain, walked);
     walked_on(len, plain, walked)
 }
 
 #[cfg(not(feature = "xz"))]
-pub(super) fn xz_inflate(_: &[u8], _: usize, _: (&mut bool, &mut usize)) -> Option<(usize, Vec<u8>)> {
+pub(super) fn xz_inflate(_: &[u8], _: usize, _: (&mut u8, &mut usize)) -> Option<(usize, Vec<u8>)> {
     None
 }
 
 /// Decodes the zstd frame at the start of `data`: the bytes it takes and its content, if it is
-/// a complete frame of at most `limit` bytes of content; `over` set where it holds more. What it
-/// read and decoded where it is none is added to `walked` (as [`xz_inflate`]: raw and empty blocks).
+/// a complete frame of at most `limit` bytes of content; `hit` bit 0 set where it holds more,
+/// bit 1 where growing the output failed. What it read and decoded where it is none is added to
+/// `walked` (as [`xz_inflate`]: raw and empty blocks).
 #[cfg(feature = "zstd")]
-pub(super) fn zstd_inflate(data: &[u8], limits: (usize, u64), (over, walked): (&mut bool, &mut usize)) -> Option<(usize, Vec<u8>)> {
+pub(super) fn zstd_inflate(data: &[u8], limits: (usize, u64), (hit, walked): (&mut u8, &mut usize)) -> Option<(usize, Vec<u8>)> {
     let mut plain = Vec::new();
-    let len = ndelta_zstd::decode_frame_walked(data, limits, &mut plain, walked).map_err(|e| *over |= e == ndelta_zstd::Error::TooLarge).ok();
+    let mut oom = false;
+    let len = ndelta_zstd::decode_frame_walked(data, limits, &mut plain, (&mut oom, walked))
+        .map_err(|e| *hit |= u8::from(e == ndelta_zstd::Error::TooLarge) | (u8::from(oom) << 1))
+        .ok();
     walked_on(len, plain, walked)
 }
 
 #[cfg(not(feature = "zstd"))]
-pub(super) fn zstd_inflate(_: &[u8], _: (usize, u64), _: (&mut bool, &mut usize)) -> Option<(usize, Vec<u8>)> {
+pub(super) fn zstd_inflate(_: &[u8], _: (usize, u64), _: (&mut u8, &mut usize)) -> Option<(usize, Vec<u8>)> {
     None
 }
 

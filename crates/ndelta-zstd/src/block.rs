@@ -4,7 +4,7 @@
 use alloc::vec::Vec;
 
 use crate::bits::Container;
-use crate::{Error, fse, grow, huffman};
+use crate::{Error, Fail, fse, grow, huffman};
 
 /// Literal lengths' codes from 16: (baseline, extra bits).
 const LL_CODES: [(u32, u32); 20] = [
@@ -51,12 +51,12 @@ impl State {
         start: usize,
         limit: usize,
         block_max: usize,
-    ) -> Result<(), Error> {
+    ) -> Result<(), Fail> {
         let used = self.read_literals(body)?;
         let block_start = out.len();
         self.sequences(&body[used..], out, start, limit, block_max)?;
         if out.len() - block_start > block_max {
-            return Err(Error::Corrupt);
+            return Err(Error::Corrupt.into());
         }
         Ok(())
     }
@@ -64,11 +64,11 @@ impl State {
     /// Reads the literals section into `self.literals`; returns its size.
     #[allow(clippy::disallowed_methods)] // one block's literals: 128 KiB at most
     fn read_literals(&mut self, body: &[u8]) -> Result<usize, Error> {
+        self.literals.clear();
         let b0 = *body.first().ok_or(Error::Truncated)?;
         let kind = b0 & 3;
         let format = (b0 >> 2) & 3;
         let byte = |k: usize| body.get(k).map(|&b| usize::from(b)).ok_or(Error::Truncated);
-        self.literals.clear();
         if kind < 2 {
             let (size, header) = match format {
                 0 | 2 => (usize::from(b0 >> 3), 1),
@@ -125,37 +125,26 @@ impl State {
         (max_symbol, max_log): (usize, u32),
         value: fn(usize) -> (u32, u8),
     ) -> Result<usize, Error> {
-        match mode {
-            0 => {
-                *slot = Some(SeqTable::new(&fse::Table::new(default.0, default.1)?, value));
-                Ok(0)
-            }
+        let (table, used) = match mode {
+            0 => (fse::Table::new(default.0, default.1)?, 0),
             1 => {
                 let symbol = *data.first().ok_or(Error::Truncated)?;
                 if usize::from(symbol) > max_symbol {
                     return Err(Error::Corrupt);
                 }
-                *slot = Some(SeqTable::new(&fse::Table::rle(symbol), value));
-                Ok(1)
+                (fse::Table::rle(symbol), 1)
             }
-            2 => {
-                let (table, used) = fse::Table::read(data, max_symbol, max_log)?;
-                *slot = Some(SeqTable::new(&table, value));
-                Ok(used)
-            }
-            _ => {
-                if slot.is_none() {
-                    return Err(Error::Corrupt);
-                }
-                Ok(0)
-            }
-        }
+            2 => fse::Table::read(data, max_symbol, max_log)?,
+            _ => return if slot.is_some() { Ok(0) } else { Err(Error::Corrupt) },
+        };
+        *slot = Some(SeqTable::new(&table, value));
+        Ok(used)
     }
 
     /// Decodes the sequences section `data` and executes each sequence as it comes (at most
     /// `block_max` bytes).
     #[allow(clippy::disallowed_methods)] // within the room `make_room` made just before; one block's sequences (128 KiB at most)
-    fn sequences(&mut self, data: &[u8], out: &mut Vec<u8>, start: usize, limit: usize, block_max: usize) -> Result<(), Error> {
+    fn sequences(&mut self, data: &[u8], out: &mut Vec<u8>, start: usize, limit: usize, block_max: usize) -> Result<(), Fail> {
         let byte = |k: usize| data.get(k).map(|&b| usize::from(b)).ok_or(Error::Truncated);
         let b0 = byte(0)?;
         let (count, mut at) = match b0 {
@@ -166,23 +155,23 @@ impl State {
         };
         if count == 0 {
             if at != data.len() {
-                return Err(Error::Corrupt);
+                return Err(Error::Corrupt.into());
             }
             grow(out, self.literals.len(), limit)?;
-            crate::make_room(out, self.literals.len()).ok_or(Error::TooLarge)?;
+            crate::make_room(out, self.literals.len()).ok_or(Fail::Oom)?;
             out.extend_from_slice(&self.literals);
             return Ok(());
         }
         let modes = byte(at)? as u8;
         at += 1;
         if modes & 3 != 0 {
-            return Err(Error::Corrupt);
+            return Err(Error::Corrupt.into());
         }
         at += Self::table(&mut self.ll, modes >> 6, &data[at..], (&fse::LL_DEFAULT, 6), (MAX_LL, 9), ll_value)?;
         at += Self::table(&mut self.of, (modes >> 4) & 3, &data[at..], (&fse::OF_DEFAULT, 5), (MAX_OF, 8), of_value)?;
         at += Self::table(&mut self.ml, (modes >> 2) & 3, &data[at..], (&fse::ML_DEFAULT, 6), (MAX_ML, 9), ml_value)?;
         let (Some(ll), Some(of), Some(ml)) = (&self.ll, &self.of, &self.ml) else {
-            return Err(Error::Corrupt);
+            return Err(Error::Corrupt.into());
         };
         let mut bits = Container::new(data.get(at..).ok_or(Error::Truncated)?)?;
         let mut ll_state = bits.read(ll.log) as usize;
@@ -193,57 +182,70 @@ impl State {
         let (ll, of, ml) = (&ll.states[..], &of.states[..], &ml.states[..]);
         let mut reps = self.reps;
         // Room for the block, and slack: copies go sixteen bytes at a time and are cut off.
-        let literals = &mut self.literals;
-        let lit_len = literals.len();
-        literals.resize(lit_len + WILD, 0);
+        let lit_len = self.literals.len();
         let base = out.len();
         let max_end = base + block_max.min(limit.saturating_sub(base));
         // A guess at the block's size (blocks are often much smaller than the largest), widened
         // when a sequence needs more: zeroing the room costs time.
         let mut end = (base + lit_len + count * 32 + 4096).min(max_end);
         // Room made as `resize` would, but fallibly: once a block (C17).
-        crate::make_room(out, end + WILD - base).ok_or(Error::TooLarge)?;
+        crate::make_room(out, end + WILD - base).ok_or(Fail::Oom)?;
+        self.literals.resize(lit_len + WILD, 0);
         out.resize(end + WILD, 0);
-        let (mut at, mut lit) = (base, 0usize);
-        for k in 0..count {
-            // The states index tables of their size (`log` bits, bases below it), so these
-            // never miss; the codes were checked when the tables were read.
-            let (l, o, m) = (ll[ll_state & (ll.len() - 1)], of[of_state & (of.len() - 1)], ml[ml_state & (ml.len() - 1)]);
-            let offset_value = u64::from(o.value) + bits.read(u32::from(o.extra));
-            let match_len = m.value as usize + bits.read(u32::from(m.extra)) as usize;
-            bits.refill();
-            let lit_run = l.value as usize + bits.read(u32::from(l.extra)) as usize;
-            let offset = repeat_offset(&mut reps, offset_value, lit_run)?;
-            if k + 1 < count {
-                ll_state = usize::from(l.next) + bits.read(u32::from(l.bits)) as usize;
-                ml_state = usize::from(m.next) + bits.read(u32::from(m.bits)) as usize;
-                of_state = usize::from(o.next) + bits.read(u32::from(o.bits)) as usize;
+        let mut at = base;
+        let done: Result<(), Fail> = 'seq: {
+            let mut lit = 0usize;
+            for k in 0..count {
+                // The states index tables of their size (`log` bits, bases below it), so these
+                // never miss; the codes were checked when the tables were read.
+                let (l, o, m) = (ll[ll_state & (ll.len() - 1)], of[of_state & (of.len() - 1)], ml[ml_state & (ml.len() - 1)]);
+                let offset_value = u64::from(o.value) + bits.read(u32::from(o.extra));
+                let match_len = m.value as usize + bits.read(u32::from(m.extra)) as usize;
+                bits.refill();
+                let lit_run = l.value as usize + bits.read(u32::from(l.extra)) as usize;
+                let offset = match repeat_offset(&mut reps, offset_value, lit_run) {
+                    Ok(v) => v,
+                    Err(e) => break 'seq Err(e.into()),
+                };
+                if k + 1 < count {
+                    ll_state = usize::from(l.next) + bits.read(u32::from(l.bits)) as usize;
+                    ml_state = usize::from(m.next) + bits.read(u32::from(m.bits)) as usize;
+                    of_state = usize::from(o.next) + bits.read(u32::from(o.bits)) as usize;
+                }
+                bits.refill();
+                if self.record {
+                    self.seqs.push((lit_run as u32, match_len as u32, offset));
+                }
+                if lit_run > lit_len - lit {
+                    break 'seq Err(Error::Corrupt.into());
+                }
+                if lit_run + match_len > end - at {
+                    end = match widen(out, base, end, at + lit_run + match_len, max_end, limit) {
+                        Ok(v) => v,
+                        Err(e) => break 'seq Err(e),
+                    };
+                }
+                at = match copy_sequence(&self.literals, lit, lit_run, out, at, start, offset, match_len) {
+                    Ok(v) => v,
+                    Err(e) => break 'seq Err(e.into()),
+                };
+                lit += lit_run;
             }
-            bits.refill();
-            if self.record {
-                self.seqs.push((lit_run as u32, match_len as u32, offset));
+            self.reps = reps;
+            if !bits.finished() {
+                break 'seq Err(Error::Corrupt.into());
             }
-            if lit_run > lit_len - lit {
-                return Err(Error::Corrupt);
+            let rest = lit_len - lit;
+            if rest > end - at && let Err(e) = widen(out, base, end, at + rest, max_end, limit) {
+                break 'seq Err(e);
             }
-            if lit_run + match_len > end - at {
-                end = widen(out, base, end, at + lit_run + match_len, max_end, limit)?;
-            }
-            at = copy_sequence(literals, lit, lit_run, out, at, start, offset, match_len)?;
-            lit += lit_run;
-        }
-        self.reps = reps;
-        if !bits.finished() {
-            return Err(Error::Corrupt);
-        }
-        let rest = lit_len - lit;
-        if rest > end - at {
-            widen(out, base, end, at + rest, max_end, limit)?;
-        }
-        out[at..at + rest].copy_from_slice(&literals[lit..lit_len]);
-        literals.truncate(lit_len);
-        out.truncate(at + rest);
-        Ok(())
+            out[at..at + rest].copy_from_slice(&self.literals[lit..lit_len]);
+            at += rest;
+            Ok(())
+        };
+        self.literals.truncate(lit_len);
+        out.truncate(at);
+        done
     }
 
 }
@@ -302,13 +304,13 @@ const WILD: usize = 32;
 #[cold]
 #[inline(never)]
 #[allow(clippy::disallowed_methods)] // within the room `make_room` made just before
-fn widen(out: &mut Vec<u8>, base: usize, end: usize, needed: usize, max_end: usize, limit: usize) -> Result<usize, Error> {
+fn widen(out: &mut Vec<u8>, base: usize, end: usize, needed: usize, max_end: usize, limit: usize) -> Result<usize, Fail> {
     if needed > max_end {
-        return Err(if needed > limit { Error::TooLarge } else { Error::Corrupt });
+        return Err(if needed > limit { Error::TooLarge } else { Error::Corrupt }.into());
     }
     let end = max_end.min(needed.max(base + 2 * (end - base)));
     let more = end + WILD - out.len();
-    crate::make_room(out, more).ok_or(Error::TooLarge)?;
+    crate::make_room(out, more).ok_or(Fail::Oom)?;
     out.resize(end + WILD, 0);
     Ok(end)
 }

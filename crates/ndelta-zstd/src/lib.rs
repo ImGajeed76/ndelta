@@ -98,6 +98,29 @@ pub fn decode(data: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
+/// Internal decode failure distinguishing allocation failure (`Oom`) from logical errors
+/// without adding a parameter to `decode_frame_from` or `block::State`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fail {
+    Error(Error),
+    Oom,
+}
+
+impl Fail {
+    fn into_error(self) -> Error {
+        match self {
+            Self::Error(e) => e,
+            Self::Oom => Error::TooLarge,
+        }
+    }
+}
+
+impl From<Error> for Fail {
+    fn from(e: Error) -> Self {
+        Self::Error(e)
+    }
+}
+
 /// Decodes the frame at the start of `data`, appending its content to `out` (at most `limit`
 /// bytes in all); returns the bytes the frame takes.
 ///
@@ -105,20 +128,26 @@ pub fn decode(data: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
 ///
 /// As [`decode`].
 pub fn decode_frame(data: &[u8], limit: usize, out: &mut Vec<u8>) -> Result<usize, Error> {
-    decode_frame_from(data, limit, out, u64::MAX, false, &mut 0)
+    decode_frame_from(data, limit, out, u64::MAX, false, &mut 0).map_err(Fail::into_error)
 }
 
 /// [`decode_frame`], also recording in `read` the input bytes walked before returning (a scan
-/// counts them on failure: empty blocks leave `out` unchanged), and returning [`Error::Corrupt`]
-/// rather than [`Error::TooLarge`] when a declared content size exceeds `most` (the 64-bit format
-/// limit).
+/// counts them on failure: empty blocks leave `out` unchanged), setting `oom` when growing `out`
+/// fails, and returning [`Error::Corrupt`] rather than [`Error::TooLarge`] when a declared content
+/// size exceeds `most` (the 64-bit format limit).
 ///
 /// # Errors
 ///
 /// As [`decode`].
 #[doc(hidden)]
-pub fn decode_frame_walked(data: &[u8], (limit, most): (usize, u64), out: &mut Vec<u8>, read: &mut usize) -> Result<usize, Error> {
-    decode_frame_from(data, limit, out, most, false, read)
+pub fn decode_frame_walked(data: &[u8], (limit, most): (usize, u64), out: &mut Vec<u8>, (oom, read): (&mut bool, &mut usize)) -> Result<usize, Error> {
+    decode_frame_from(data, limit, out, most, false, read).map_err(|e| match e {
+        Fail::Error(e) => e,
+        Fail::Oom => {
+            *oom = true;
+            Error::TooLarge
+        }
+    })
 }
 
 /// Decodes the zstd frame `data` whose matches may also reach into `prefix`, the content the
@@ -144,7 +173,7 @@ pub fn decode_after(prefix: &[u8], data: &[u8], limit: usize) -> Result<Vec<u8>,
     let mut out = Vec::new();
     out.try_reserve_exact(cap).map_err(|_| Error::TooLarge)?;
     out.extend_from_slice(prefix);
-    let used = decode_frame_from(data, limit.saturating_add(prefix.len()), &mut out, u64::MAX, true, &mut 0)?;
+    let used = decode_frame_from(data, limit.saturating_add(prefix.len()), &mut out, u64::MAX, true, &mut 0).map_err(Fail::into_error)?;
     if used != data.len() {
         return Err(Error::Corrupt);
     }
@@ -187,18 +216,18 @@ pub fn content_size(data: &[u8]) -> Result<Option<u64>, Error> {
 /// [`decode_frame`] with matches reaching back to the start of `out` (`after`: to 0, with the
 /// blocks [`compress_after`] writes, each giving a byte but an empty frame's one last raw block).
 #[allow(clippy::disallowed_methods)] // within the room `make_room` made just before (C17)
-fn decode_frame_from(data: &[u8], limit: usize, out: &mut Vec<u8>, most: u64, after: bool, read: &mut usize) -> Result<usize, Error> {
+fn decode_frame_from(data: &[u8], limit: usize, out: &mut Vec<u8>, most: u64, after: bool, read: &mut usize) -> Result<usize, Fail> {
     let magic = u32_le(data, 0)?;
     if magic & 0xFFFF_FFF0 == SKIPPABLE {
         let size = u32_le(data, 4)? as usize;
         let end = 8usize.checked_add(size).ok_or(Error::Corrupt)?;
         if end > data.len() {
-            return Err(Error::Truncated);
+            return Err(Error::Truncated.into());
         }
         return Ok(end);
     }
     if magic != MAGIC {
-        return Err(Error::Corrupt);
+        return Err(Error::Corrupt.into());
     }
     let FrameHeader { mut at, window, content_size, checksum } = frame_header(data)?;
     let window = window.or(content_size).unwrap_or(0);
@@ -207,21 +236,21 @@ fn decode_frame_from(data: &[u8], limit: usize, out: &mut Vec<u8>, most: u64, af
     let refs = if after { 0 } else { start };
     if let Some(size) = content_size {
         if size > most {
-            return Err(Error::Corrupt);
+            return Err(Error::Corrupt.into());
         }
         let size = usize::try_from(size).map_err(|_| Error::TooLarge)?;
         if start.checked_add(size).is_none_or(|end| end > limit) {
-            return Err(Error::TooLarge);
+            return Err(Error::TooLarge.into());
         }
         // Every block takes at least its 3-byte header and gives at most `BLOCK_MAX` bytes: a
         // larger declared size is corrupt (and must not be reserved: a hostile frame's header
         // could ask for any size).
         if size > (data.len() / 3 + 1).saturating_mul(BLOCK_MAX) {
-            return Err(Error::Corrupt);
+            return Err(Error::Corrupt.into());
         }
         // With slack for the block decoder's sixteen-byte copies, so that the last block
         // does not move the whole output.
-        make_room(out, size.saturating_add(64)).ok_or(Error::TooLarge)?;
+        make_room(out, size.saturating_add(64)).ok_or(Fail::Oom)?;
     }
     // Blocks never write past the declared size (they would be corrupt): their room ends there.
     let cap = content_size.map_or(limit, |size| start + size as usize);
@@ -240,57 +269,59 @@ fn decode_frame_from(data: &[u8], limit: usize, out: &mut Vec<u8>, most: u64, af
         match (header >> 1) & 3 {
             0 => {
                 if size > block_max {
-                    return Err(Error::Corrupt);
+                    return Err(Error::Corrupt.into());
                 }
                 let raw = data.get(at..at + size).ok_or(Error::Truncated)?;
                 room(out, size)?;
-                make_room(out, size).ok_or(Error::TooLarge)?;
+                make_room(out, size).ok_or(Fail::Oom)?;
                 out.extend_from_slice(raw);
                 at += size;
+                *read = at;
             }
             1 => {
                 if size > block_max {
-                    return Err(Error::Corrupt);
+                    return Err(Error::Corrupt.into());
                 }
                 let byte = *data.get(at).ok_or(Error::Truncated)?;
                 room(out, size)?;
-                make_room(out, size).ok_or(Error::TooLarge)?;
+                make_room(out, size).ok_or(Fail::Oom)?;
                 out.resize(out.len() + size, byte);
                 at += 1;
+                *read = at;
             }
             2 => {
                 if size > block_max {
-                    return Err(Error::Corrupt);
+                    return Err(Error::Corrupt.into());
                 }
                 let body = data.get(at..at + size).ok_or(Error::Truncated)?;
                 at += size;
                 *read = at;
                 if let Err(e) = state.decode_block(body, out, refs, cap, block_max) {
                     *read = at.saturating_add(state.literals.len());
-                    return Err(if e == Error::TooLarge && content_size.is_some() { Error::Corrupt } else { e });
+                    return Err(if e == Fail::Error(Error::TooLarge) && content_size.is_some() { Fail::Error(Error::Corrupt) } else { e });
                 }
             }
-            _ => return Err(Error::Corrupt),
+            _ => return Err(Error::Corrupt.into()),
         }
         // A 0x90 frame's blocks as compress_after writes them: each gives a byte, but an empty
         // frame's one last raw block.
         if after && out.len() == before && !(last && header & 6 == 0 && before == start) {
-            return Err(Error::Corrupt);
+            return Err(Error::Corrupt.into());
         }
         if last {
             break;
         }
     }
-    *read = at;
     if content_size.is_some_and(|size| size != (out.len() - start) as u64) {
-        return Err(Error::Corrupt);
+        return Err(Error::Corrupt.into());
     }
     if checksum {
         let stored = u32_le(data, at)?;
-        if stored != xxh64(&out[start..], 0) as u32 {
-            return Err(Error::Checksum);
-        }
         at += 4;
+        *read = at;
+        if stored != xxh64(&out[start..], 0) as u32 {
+            return Err(Error::Checksum.into());
+        }
     }
     Ok(at)
 }
@@ -427,6 +458,10 @@ fn frame_header(data: &[u8]) -> Result<FrameHeader, Error> {
 /// not given (C17). The half step alone asked past 4/3 GiB for more than a `Vec` holds, and
 /// musl's `malloc` refuses 2 GiB less 4 KiB: every write then grew exactly (council round 13).
 pub(crate) fn make_room(out: &mut Vec<u8>, n: usize) -> Option<()> {
+    #[cfg(test)]
+    if faults::due() {
+        return None;
+    }
     if out.try_reserve(n).is_err() {
         let mut more = (out.capacity() / 2).min(isize::MAX.unsigned_abs() - out.len());
         while more > n && out.try_reserve_exact(more).is_err() {
@@ -437,6 +472,34 @@ pub(crate) fn make_room(out: &mut Vec<u8>, n: usize) -> Option<()> {
         }
     }
     Some(())
+}
+
+/// Fault injection for unit tests: the `k`-th [`make_room`] on this thread fails.
+#[cfg(test)]
+pub(crate) mod faults {
+    use core::cell::Cell;
+
+    std::thread_local! {
+        static LEFT: Cell<usize> = const { Cell::new(usize::MAX) };
+    }
+
+    pub(crate) fn fail(k: usize) {
+        LEFT.with(|l| l.set(k));
+    }
+
+    pub(super) fn due() -> bool {
+        LEFT.with(|l| match l.get() {
+            usize::MAX => false,
+            0 => {
+                l.set(usize::MAX);
+                true
+            }
+            k => {
+                l.set(k - 1);
+                false
+            }
+        })
+    }
 }
 
 /// Checks that `out` may grow by `more` bytes within `limit`.
@@ -464,5 +527,65 @@ mod block_starts_tests {
         assert_eq!(starts.first().map(|&(_, dec)| dec), Some(0));
         // block_sequences(0) still returns the sequences of block 0 cleanly.
         assert_ne!(block_sequences(&compressed, 0).len(), 0);
+    }
+
+    /// Allocation failures set `oom` and keep `Error::TooLarge` even when `content_size` is
+    /// declared, while logical limits leave `oom` false (council r20, Opus E1).
+    #[test]
+    fn decode_frame_walked_distinguishes_oom_from_logical_limit() {
+        // Declared content size = 64, single raw block of 64 bytes.
+        let mut declared = alloc::vec![0x28u8, 0xb5, 0x2f, 0xfd, 0x20, 64, 0x01, 0x02, 0];
+        declared.extend_from_slice(&[b'A'; 64]);
+        let (mut oom, mut read, mut out) = (false, 0, Vec::new());
+        assert_eq!(decode_frame_walked(&declared, (32, 1 << 20), &mut out, (&mut oom, &mut read)), Err(Error::TooLarge));
+        assert!(!oom, "logical limit must not set oom");
+
+        // OOM during declared content_size reservation.
+        faults::fail(0);
+        let (mut oom, mut read, mut out) = (false, 0, Vec::new());
+        assert_eq!(decode_frame_walked(&declared, (1024, 1 << 20), &mut out, (&mut oom, &mut read)), Err(Error::TooLarge));
+        assert!(oom, "allocation failure on declared frame must set oom");
+
+        // OOM inside compressed block with declared content_size must stay TooLarge (not Corrupt).
+        // Single-segment frame declaring content_size = 16 with one compressed block (16 RLE
+        // literals, 0 sequences; body size 3 <= block_max 16).
+        let compressed = [
+            0x28u8, 0xb5, 0x2f, 0xfd, 0x20, 16,
+            (3 << 3) | 5, 0x00, 0x00,
+            (16 << 3) | 1, b'h',
+            0x00,
+        ];
+        assert_eq!(content_size(&compressed), Ok(Some(16)));
+        // Fail the 2nd make_room call (1st is content_size header reserve, 2nd is inside block::sequences).
+        faults::fail(1);
+        let (mut oom, mut read, mut out) = (false, 0, Vec::new());
+        assert_eq!(decode_frame_walked(&compressed, (4096, 1 << 20), &mut out, (&mut oom, &mut read)), Err(Error::TooLarge));
+        assert!(oom, "allocation failure inside compressed block must set oom and stay TooLarge");
+    }
+
+    /// A sequence error after scratch resizing must truncate both `out` and `literals` so no
+    /// zeroed scratch or `WILD` slack leaks into `walked` (council r20, Astra E1).
+    #[test]
+    fn decode_frame_walked_sequence_error_strips_scratch_padding() {
+        // Compressed block: 1 raw literal ('A'), 1 sequence with RLE tables (ll=0, of=0, ml=0 ->
+        // offset_value=1, match_len=3, lit_run=0) and bad offset (at=0 < offset=1 -> Corrupt
+        // inside copy_sequence, right after resizing `out` to 4096 + 32 + 32 + 1 and `literals`
+        // to 1 + 32).
+        // Header: magic + fhd=0x00 + wd=0x00 + block(last=1,type=2,size=8) = 0x45, 0, 0.
+        // Body (8 bytes):
+        //   literals: raw 1-byte header (size=1 -> 1<<3 = 0x08), literal b'A'
+        //   sequences: count=1 (0x01), modes=0x54 (ll=RLE(1), of=RLE(1), ml=RLE(1)),
+        //              ll_sym=0, of_sym=0, ml_sym=0, bitstream=0x01 (sentinel bit, 0 bits payload).
+        let frame = [
+            0x28u8, 0xb5, 0x2f, 0xfd, 0x00, 0x00,
+            (8 << 3) | 5, 0x00, 0x00,
+            0x08, b'A',
+            0x01, 0x54, 0x00, 0x00, 0x00, 0x01,
+        ];
+        let (mut oom, mut read, mut out) = (false, 0, Vec::new());
+        assert_eq!(decode_frame_walked(&frame, (1 << 20, 1 << 20), &mut out, (&mut oom, &mut read)), Err(Error::Corrupt));
+        assert!(!oom);
+        assert_eq!(out.len(), 0, "scratch padding must be truncated on sequence error");
+        assert_eq!(read, frame.len() + 1, "WILD padding must be stripped from literals (expected frame + 1 literal)");
     }
 }

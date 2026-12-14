@@ -169,7 +169,7 @@ fn elf_segments(data: &[u8], protect_reads: bool) -> Option<(usize, Vec<(usize, 
 fn macho_segments(data: &[u8]) -> Option<(usize, Vec<(usize, usize)>)> {
     let count = usize::try_from(u32_at(data, 16)?).ok()?;
     let size = usize::try_from(u32_at(data, 20)?).ok()?;
-    let mut end = size.checked_add(32)?;
+    let mut end = size.saturating_add(32);
     let mut segments = Vec::new();
     let mut at = 32;
     for _ in 0..count.min(4096) {
@@ -188,7 +188,7 @@ fn macho_segments(data: &[u8]) -> Option<(usize, Vec<(usize, usize)>)> {
         if len < 8 {
             break;
         }
-        at = at.checked_add(len)?;
+        at = at.saturating_add(len);
     }
     Some((end, segments))
 }
@@ -281,7 +281,7 @@ fn macho_x86_sections(data: &[u8]) -> Option<Vec<(usize, usize)>> {
         if len < 8 {
             break;
         }
-        at = at.checked_add(len)?;
+        at = at.saturating_add(len);
     }
     Some(ranges)
 }
@@ -367,7 +367,7 @@ pub(crate) fn x86_target_end(data: &[u8]) -> usize {
             }
             end = end.max(address.saturating_add(memory));
         }
-        usize::try_from(end.checked_sub(code?)?).ok()
+        Some(usize::try_from(end.checked_sub(code?)?).unwrap_or(usize::MAX))
     };
     let cap = data.len().saturating_mul(2).saturating_add(1 << 26);
     image().unwrap_or(0).min(cap).max(data.len())
@@ -1080,7 +1080,7 @@ fn has_rela(data: &[u8]) -> bool {
 #[derive(Debug)]
 struct Relocated {
     kind: u64,
-    sections: Vec<(usize, usize, usize)>,
+    sections: Vec<(u64, usize, usize)>,
     headers: (usize, usize),
     /// The end of the last word taken, from the end of the last RELA table on.
     last: usize,
@@ -1099,11 +1099,15 @@ impl Relocated {
         let mut sections = Vec::new();
         for header in (0..count).map(|k| shoff + k * entsize) {
             // SHF_WRITE; PROGBITS, INIT_ARRAY, FINI_ARRAY, PREINIT_ARRAY.
-            if u64_at(data, header + 8)? & 1 != 0 && matches!(u32_at(data, header + 4)?, 1 | 14..=16) {
-                let (addr, offset, size) = (u64_at(data, header + 0x10)?, u64_at(data, header + 0x18)?, u64_at(data, header + 0x20)?);
+            if u64::from_le_bytes(data.read(header + 8)?) & 1 != 0 && matches!(u32_at(data, header + 4)?, 1 | 14..=16) {
+                let (addr, offset, size) = (
+                    u64::from_le_bytes(data.read(header + 0x10)?),
+                    u64_at(data, header + 0x18)?,
+                    u64_at(data, header + 0x20)?,
+                );
                 // In address order, as linkers write them (others are left out, without a sort).
-                let apart = sections.last().is_none_or(|&(a, _, n): &(usize, usize, usize)| a + n <= addr);
-                if apart && offset.checked_add(size).is_some_and(|e| e <= data.size()) && addr.checked_add(size).is_some() {
+                let apart = sections.last().is_none_or(|&(a, _, n): &(u64, usize, usize)| a + n as u64 <= addr);
+                if apart && offset.checked_add(size).is_some_and(|e| e <= data.size()) && addr.checked_add(size as u64).is_some() {
                     #[allow(clippy::disallowed_methods)] // at most 65,535: a 16-bit count of section headers
                     sections.push((addr, offset, size));
                 }
@@ -1120,16 +1124,18 @@ impl Relocated {
         if field(8) & 0xffff_ffff != self.kind {
             return None;
         }
-        let addr = usize::try_from(field(0)).ok()?;
+        let addr = field(0);
         let k = self.sections.partition_point(|s| s.0 <= addr).checked_sub(1)?;
         let (start, offset, size) = self.sections[k];
         // Within the section first, whose offset and size the data holds: then the word's offset
         // cannot overflow (an address near 2^64 did in overflow-checked builds; council round 17,
         // Opus2 L1).
-        if addr - start > size.checked_sub(8)? {
+        if addr - start > size.checked_sub(8)? as u64 {
             return None;
         }
-        let (at, end) = (offset + (addr - start), offset + (addr - start) + 8);
+        #[allow(clippy::cast_possible_truncation)] // `addr - start <= size - 8 <= usize::MAX`
+        let delta = (addr - start) as usize;
+        let (at, end) = (offset + delta, offset + delta + 8);
         (at >= self.last && (end <= self.headers.0 || at >= self.headers.1))
             .then(|| {
                 self.last = end;
@@ -4122,5 +4128,94 @@ mod tests {
         assert_eq!(&eround[..0x68], &elf[..0x68]);
         arm64(&mut eround, false);
         assert_eq!(eround, elf);
+    }
+
+    /// Last-command `cmdsize = 0xffffffff` must not discard prior ranges on 32-bit targets,
+    /// `x86_target_end` must not fall back to `data.len()` when `end - code > u32::MAX`, and
+    /// ELF64 `Relocated` must handle 64-bit section addresses and flags identically across
+    /// pointer widths (council r20, Astra F1).
+    #[test]
+    fn macho_last_command_overflow_matches_across_widths() {
+        // Exact 108-byte Filter 1 splice from council r20 Astra F1:
+        // `20 01` (Filter 1) + `05 17` (insert 104 bytes) + 104-byte Mach-O ARM64 payload.
+        let mut payload = vec![0u8; 104];
+        payload[0..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+        payload[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes());
+        payload[16..20].copy_from_slice(&1u32.to_le_bytes());
+        payload[20..24].copy_from_slice(&0u32.to_le_bytes());
+        payload[32..36].copy_from_slice(&0x19u32.to_le_bytes());
+        payload[36..40].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+        payload[72..80].copy_from_slice(&96u64.to_le_bytes());
+        payload[80..88].copy_from_slice(&4u64.to_le_bytes());
+        payload[92..96].copy_from_slice(&4u32.to_le_bytes());
+        payload[96..100].copy_from_slice(&0x9400_0018u32.to_le_bytes());
+        let mut delta = vec![0x20, 0x01, 0x05, 0x17];
+        delta.extend_from_slice(&payload);
+        let decoded = crate::decode(&[] as &[u8], &delta).expect("Filter 1 splice must decode");
+        assert_eq!(decoded.len(), 104);
+        assert_eq!(u32::from_le_bytes(decoded[96..100].try_into().unwrap()), 0x9400_0000);
+
+        // x86-64 Mach-O with one LC_SEGMENT_64 whose cmdsize = 0xffffffff and one instruction section.
+        let mut x86 = vec![0u8; 256];
+        x86[0..8].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe, 0x07, 0x00, 0x00, 0x01]);
+        x86[16..20].copy_from_slice(&1u32.to_le_bytes());
+        x86[32..36].copy_from_slice(&0x19u32.to_le_bytes());
+        x86[36..40].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+        x86[32 + 64..32 + 68].copy_from_slice(&1u32.to_le_bytes()); // nsects = 1
+        let sec = 32 + 72;
+        x86[sec + 40..sec + 48].copy_from_slice(&32u64.to_le_bytes()); // size = 32
+        x86[sec + 48..sec + 52].copy_from_slice(&200u32.to_le_bytes()); // offset = 200
+        x86[sec + 64..sec + 68].copy_from_slice(&0x8000_0000u32.to_le_bytes()); // S_ATTR_PURE_INSTRUCTIONS
+        assert_eq!(x86_code_ranges(&x86), vec![(200, 232)]);
+
+        // x86-64 ELF64 where address span `end - code > u32::MAX` must clamp to `cap`, not `data.len()`.
+        let mut elf = vec![0u8; 128];
+        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        elf[18..20].copy_from_slice(&62u16.to_le_bytes());
+        elf[0x20..0x28].copy_from_slice(&64u64.to_le_bytes());
+        elf[0x36..0x38].copy_from_slice(&56u16.to_le_bytes());
+        elf[0x38..0x3a].copy_from_slice(&1u16.to_le_bytes());
+        elf[64..68].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        elf[68..72].copy_from_slice(&1u32.to_le_bytes()); // PF_X
+        elf[64 + 8..64 + 16].copy_from_slice(&0u64.to_le_bytes()); // p_offset
+        elf[64 + 16..64 + 24].copy_from_slice(&0x1000u64.to_le_bytes()); // p_vaddr
+        elf[64 + 40..64 + 48].copy_from_slice(&0x2_0000_0000u64.to_le_bytes()); // p_memsz > u32::MAX
+        assert_eq!(x86_target_end(&elf), elf.len() * 2 + (1 << 26));
+
+        // ELF64 Relocated: high-64-bit virtual address (>= 4 GiB) is matched and non-writable
+        // high-bit sh_flags (0x1_0000_0000) is NOT treated as writable on 32-bit targets.
+        let mut rel_elf = vec![0u8; 512];
+        rel_elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        rel_elf[0x12..0x14].copy_from_slice(&62u16.to_le_bytes());
+        rel_elf[0x28..0x30].copy_from_slice(&256u64.to_le_bytes()); // e_shoff = 256
+        rel_elf[0x3a..0x3c].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize = 64
+        rel_elf[0x3c..0x3e].copy_from_slice(&3u16.to_le_bytes()); // e_shnum = 3
+        // Section 0: SHT_RELA (4) at offset 64, size 24, entsize 24.
+        let s0 = 256;
+        rel_elf[s0 + 4..s0 + 8].copy_from_slice(&4u32.to_le_bytes());
+        rel_elf[s0 + 0x18..s0 + 0x20].copy_from_slice(&64u64.to_le_bytes());
+        rel_elf[s0 + 0x20..s0 + 0x28].copy_from_slice(&24u64.to_le_bytes());
+        rel_elf[s0 + 0x38..s0 + 0x40].copy_from_slice(&24u64.to_le_bytes());
+        // Section 1: non-writable PROGBITS with sh_flags = 1 << 32 (bit 0 clear).
+        let s1 = 256 + 64;
+        rel_elf[s1 + 4..s1 + 8].copy_from_slice(&1u32.to_le_bytes());
+        rel_elf[s1 + 8..s1 + 16].copy_from_slice(&(1u64 << 32).to_le_bytes());
+        rel_elf[s1 + 0x10..s1 + 0x18].copy_from_slice(&0x1000u64.to_le_bytes());
+        rel_elf[s1 + 0x18..s1 + 0x20].copy_from_slice(&128u64.to_le_bytes());
+        rel_elf[s1 + 0x20..s1 + 0x28].copy_from_slice(&16u64.to_le_bytes());
+        // Section 2: writable PROGBITS at virtual address 0x2_0000_0000 (> u32::MAX), file offset 160.
+        let s2 = 256 + 128;
+        rel_elf[s2 + 4..s2 + 8].copy_from_slice(&1u32.to_le_bytes());
+        rel_elf[s2 + 8..s2 + 16].copy_from_slice(&1u64.to_le_bytes());
+        rel_elf[s2 + 0x10..s2 + 0x18].copy_from_slice(&0x2_0000_0000u64.to_le_bytes());
+        rel_elf[s2 + 0x18..s2 + 0x20].copy_from_slice(&160u64.to_le_bytes());
+        rel_elf[s2 + 0x20..s2 + 0x28].copy_from_slice(&16u64.to_le_bytes());
+        // RELA entry at 64: r_offset = 0x2_0000_0000, r_info = 8 (R_X86_64_RELATIVE), r_addend = 0x1234.
+        rel_elf[64..72].copy_from_slice(&0x2_0000_0000u64.to_le_bytes());
+        rel_elf[72..80].copy_from_slice(&8u64.to_le_bytes());
+        rel_elf[80..88].copy_from_slice(&0x1234u64.to_le_bytes());
+        let mut r = Relocated::of(&rel_elf[..]).expect("Relocated must parse");
+        assert_eq!(r.sections, vec![(0x2_0000_0000, 160, 16)]);
+        assert_eq!(r.word(&rel_elf[64..88]), Some(160));
     }
 }

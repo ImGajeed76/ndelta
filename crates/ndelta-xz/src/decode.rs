@@ -120,9 +120,10 @@ impl Lzma2Decoder {
     }
 
     /// Decodes the LZMA2 data at the start of `data`, appending to `out` (at most `limit`
-    /// bytes in all, `over` set where a chunk would take it past); the bytes of `data` it took.
+    /// bytes in all, `over` bit 0 set where a chunk would take it past, bit 1 set where growing
+    /// `out` failed); the bytes of `data` it took.
     #[allow(clippy::disallowed_methods)] // within the room made for the chunk before its writes (C17)
-    pub(crate) fn decode(&mut self, data: &[u8], out: &mut Vec<u8>, limit: usize, over: &mut bool) -> Option<usize> {
+    pub(crate) fn decode(&mut self, data: &[u8], out: &mut Vec<u8>, limit: usize, over: &mut u8) -> Option<usize> {
         let mut at = 0;
         let mut first = true;
         // After a dictionary reset, an LZMA chunk must reset the state and give properties.
@@ -149,9 +150,12 @@ impl Lzma2Decoder {
                     need_props = true;
                 }
                 let bytes = data.get(at..at + size)?;
-                // Room past what a `Vec` holds (or what memory gives) is past the limit too.
-                if out.len() + size > limit || crate::make_room(out, size).is_none() {
-                    *over = true;
+                if out.len() + size > limit {
+                    *over |= 1;
+                    return None;
+                }
+                if crate::make_room(out, size).is_none() {
+                    *over |= 2;
                     return None;
                 }
                 out.extend_from_slice(bytes);
@@ -187,8 +191,12 @@ impl Lzma2Decoder {
             self.read = at;
             // Room for the whole chunk at once (at most 2 MiB): the symbols' writes then never
             // grow `out` (grown by doubling, it panicked past 1 GiB on 32-bit targets, C17).
-            if out.len() + unpacked > limit || crate::make_room(out, unpacked).is_none() {
-                *over = true;
+            if out.len() + unpacked > limit {
+                *over |= 1;
+                return None;
+            }
+            if crate::make_room(out, unpacked).is_none() {
+                *over |= 2;
                 return None;
             }
             let end = out.len() + unpacked;

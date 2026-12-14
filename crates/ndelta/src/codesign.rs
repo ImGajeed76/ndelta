@@ -140,15 +140,16 @@ fn macho(data: &[u8], start: usize, end: usize, tables: &mut Vec<Table>) -> Opti
     let mut at = header;
     let mut signature = None;
     for _ in 0..le32(image, 16)?.min(4096) {
+        let cmd = le32(image, at)?;
         let len = le32(image, at + 4)?;
         // LC_CODE_SIGNATURE: the signature's offset and size.
-        if le32(image, at)? == 0x1d {
+        if cmd == 0x1d {
             signature = Some((le32(image, at + 8)?, le32(image, at + 12)?));
         }
         if len < 8 {
             break;
         }
-        at = at.checked_add(len)?;
+        at = at.saturating_add(len);
     }
     let (offset, size) = signature?;
     let blob = image.get(offset..offset.checked_add(size)?)?;
@@ -670,5 +671,16 @@ pub(crate) mod tests {
         let mut nested = good[..good.len() - inner.len()].to_vec();
         nested.extend_from_slice(&good);
         assert!(crate::decode_one(&base, &nested, crate::Lim::none(usize::MAX)).is_err());
+    }
+
+    /// An `LC_CODE_SIGNATURE` load command as the final command with `cmdsize = 0xffffffff` must
+    /// keep its signature table on 32-bit targets just as on 64-bit (matching council r20, Astra F1).
+    #[test]
+    fn macho_last_command_overflow_preserves_signature() {
+        let mut image = signed(5, 4, 0);
+        // Set ncmds = 1 and cmdsize of the sole LC_CODE_SIGNATURE command (at offset 32) to 0xffffffff.
+        image[16..20].copy_from_slice(&1u32.to_le_bytes());
+        image[36..40].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+        assert_eq!(super::tables(&image).len(), 1);
     }
 }

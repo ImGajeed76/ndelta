@@ -2134,10 +2134,16 @@ and its plain text is at most 256 MiB (and at most what is left of 1 GiB over al
 so far; scan flag 128 changes these, see version 3), it is a stream: the scan continues after its last compressed byte. Otherwise the scan
 continues at `i + 1`. Only positions holding `1f` or `P` are tried, and the scan stops once 1
 GiB of plain text has been found. If rejected candidates in a scan read, join, and inflate more
-than 16 times the scanned data plus 4 MiB in all, the scan refuses with too large (counting for
-each rejected candidate its decoded bytes and input read — deflate through its bit buffer, xz
-through each block header and LZMA2 chunk, zstd through each block header, body, and decoded
-literals — plus, for PNG, the bytes copied when joining its `IDAT` chunks).
+than 16 times the scanned data plus 4 MiB in all, the scan refuses with too large. The reference
+decoder counts, for each rejected candidate, its decoded bytes and input read — deflate through its
+bit-buffer cursor (including refill look-ahead), xz through each complete block header, LZMA2 chunk,
+block padding, and block check (leaving the cursor at the last completed block through index and
+footer validation), zstd through each block header, raw/RLE/compressed body, content checksum, and
+the failing compressed block's decoded literals — plus, for PNG, the bytes copied when
+materializing a chain of `IDAT` chunks (zero when continuing the previously joined chain, the full
+chain length including any reused tail otherwise). Because refill look-ahead and cache hits depend
+on the decoder, the exact byte count at this refusal boundary is implementation-defined; normal
+inputs stay far below it.
 
 **Expanded base:** the base followed by the plain texts of its streams, in order.
 

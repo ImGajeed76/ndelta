@@ -262,7 +262,7 @@ pub(super) fn cannot_pay(least: usize, layer: u64, (budget, plain_time): (usize,
         return false;
     }
     // Its inner delta decodes in about the plain one's time: the layer's is the difference.
-    let floor = least + crate::rebuild_charge(least, layer / 1000, plain_time);
+    let floor = least.saturating_add(crate::rebuild_charge(least, layer / 1000, plain_time));
     floor >= budget && floor.saturating_mul(crate::CONTAINER_SURE) > new_len
 }
 
@@ -306,5 +306,12 @@ mod tests {
         assert_eq!(inner_floor(360 << 20), 54 << 20);
         let max_expected = usize::try_from(u64::MAX / 100).unwrap_or(usize::MAX);
         assert_eq!(inner_floor(u64::MAX), max_expected);
+    }
+
+    /// `cannot_pay` saturates when `rebuild_charge` reaches `usize::MAX` on 32-bit targets rather
+    /// than overflowing `least + rebuild_charge(...)` (council r20, Astra F2).
+    #[test]
+    fn cannot_pay_saturates_rebuild_charge_overflow() {
+        assert!(cannot_pay(90 << 20, 1_120_000_000_000, (8, 15_000_000), 16_797_578));
     }
 }

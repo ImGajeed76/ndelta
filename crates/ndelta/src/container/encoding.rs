@@ -351,8 +351,8 @@ fn ranges_len(scan: Scan, skips: &[u8]) -> usize {
 /// wherever found, `NDT_SKIPPRINT=1` prints each.
 fn skips_pay((len, ranges): (usize, usize), (time, plain_time): (u64, u64), saved: u64) -> bool {
     let other = len.saturating_sub(ranges);
-    let with = len + crate::rebuild_charge(len, time.saturating_sub(plain_time), plain_time);
-    let without = other + crate::rebuild_charge(other, (time + saved / 1000).saturating_sub(plain_time), plain_time);
+    let with = len.saturating_add(crate::rebuild_charge(len, time.saturating_sub(plain_time), plain_time));
+    let without = other.saturating_add(crate::rebuild_charge(other, time.saturating_add(saved / 1000).saturating_sub(plain_time), plain_time));
     #[cfg(ndelta_knobs)]
     if crate::tune::get("SKIPPRINT", 0) == 1 {
         std::eprintln!("SKIPPAY len {len} ranges {ranges} time {time} saved {saved} plain {plain_time}: {with} against {without}");
@@ -475,19 +475,16 @@ mod tests {
 
     /// A PNG stream's 4-byte chunk length precedes its `IDAT` signature and can overlap the tail
     /// of a preceding gzip stream by 1–4 bytes; the encoder must leave the overlapping PNG stream
-    /// raw rather than panicking on backwards slice `raw_from..s.start` (council r19, Astra A2).
+    /// raw rather than panicking on backwards slice `raw_from..s.start` (council r19 Astra A2;
+    /// stored 64-byte IDAT payload so the scan actually admits both streams, council r20 Astra B1).
     #[test]
     fn overlapping_png_after_gzip_encodes_without_panic() {
-        let png_plain = vec![b'P'; 256];
-        let png_deflate = ndelta_deflate::zlib::deflate(&png_plain, ndelta_deflate::zlib::Settings {
-            level: 6,
-            mem_level: 8,
-            window_bits: 15,
-            strategy: ndelta_deflate::zlib::Strategy::Default,
-            tool: ndelta_deflate::zlib::Tool::Zlib,
-        });
-        let mut zlib = vec![0x78, 0x9c];
-        zlib.extend_from_slice(&png_deflate);
+        let png_plain = vec![b'P'; 64];
+        let png_len = u16::try_from(png_plain.len()).expect("fits u16");
+        let mut zlib = vec![0x78, 0x01, 0x01];
+        zlib.extend_from_slice(&png_len.to_le_bytes());
+        zlib.extend_from_slice(&(!png_len).to_le_bytes());
+        zlib.extend_from_slice(&png_plain);
         zlib.extend_from_slice(&adler32(&png_plain).to_be_bytes());
         let zlen_be = u32::try_from(zlib.len()).expect("fits u32").to_be_bytes();
         let zcrc = crc32(&[b"IDAT", &zlib]).to_be_bytes();
@@ -506,6 +503,11 @@ mod tests {
             new.extend_from_slice(b"IDAT");
             new.extend_from_slice(&zlib);
             new.extend_from_slice(&zcrc);
+            let found = streams_within(&new, Scan { png: true, ..Scan::default() }, 1, None, &[], usize::MAX).expect("scan ok");
+            assert_eq!(found.len(), 2, "overlap={overlap} must find both gzip and PNG streams");
+            assert!(matches!(found[0].kind, Kind::Deflate));
+            assert!(matches!(found[1].kind, Kind::Png));
+            assert_eq!(found[0].start + found[0].len, found[1].start + overlap, "overlap={overlap}");
             let base = vec![0u8; new.len()];
             let delta = crate::encode_with(&base, &new, Options::level(3).threads(1));
             assert_eq!(crate::decode(&base, &delta).expect("decode ok"), new, "overlap={overlap}");

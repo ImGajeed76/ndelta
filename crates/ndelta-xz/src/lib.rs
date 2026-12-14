@@ -140,10 +140,42 @@ fn write_varint(out: &mut Vec<u8>, mut value: u64) {
 /// what a `Vec` holds ("capacity overflow": on 32-bit targets, doubling past 1 GiB) and aborts
 /// where the memory is not given (C16).
 fn make_room(out: &mut Vec<u8>, n: usize) -> Option<()> {
+    #[cfg(test)]
+    if faults::due() {
+        return None;
+    }
     if out.try_reserve(n).is_err() {
         make_room_past_doubling(out, n)?;
     }
     Some(())
+}
+
+/// Fault injection for unit tests: the `k`-th [`make_room`] on this thread fails.
+#[cfg(test)]
+mod faults {
+    use core::cell::Cell;
+
+    std::thread_local! {
+        static LEFT: Cell<usize> = const { Cell::new(usize::MAX) };
+    }
+
+    pub(crate) fn fail(k: usize) {
+        LEFT.with(|l| l.set(k));
+    }
+
+    pub(super) fn due() -> bool {
+        LEFT.with(|l| match l.get() {
+            usize::MAX => false,
+            0 => {
+                l.set(usize::MAX);
+                true
+            }
+            k => {
+                l.set(k - 1);
+                false
+            }
+        })
+    }
 }
 
 /// Makes room in `out` for `n` bytes more where doubling it cannot: by half its capacity up to
@@ -200,17 +232,21 @@ pub fn decode(data: &[u8], limit: usize) -> Option<(usize, Vec<u8>)> {
 #[must_use]
 pub fn decode_within(data: &[u8], limit: usize, over: &mut bool) -> Option<(usize, Vec<u8>)> {
     let mut out = Vec::new();
-    Some((decode_into(data, limit, over, &mut out, &mut 0)?, out))
+    let mut hit = 0u8;
+    let len = decode_into(data, limit, &mut hit, &mut out, &mut 0);
+    *over |= hit != 0;
+    Some((len?, out))
 }
 
 /// [`decode_within`] into `out` (empty), which holds what was decoded where the stream is none
 /// and `read` holds the input bytes walked (a scan counts both: a candidate that is no stream
-/// was decoded again from each one inside it, including empty blocks that leave `out` empty).
+/// was decoded again from each one inside it, including empty blocks that leave `out` empty);
+/// `over` sets bit 0 on logical `limit` and bit 1 when growing `out` fails.
 #[doc(hidden)]
 #[must_use]
 #[inline(never)]
 #[allow(clippy::too_many_lines)]
-pub fn decode_into(data: &[u8], limit: usize, over: &mut bool, out: &mut Vec<u8>, read: &mut usize) -> Option<usize> {
+pub fn decode_into(data: &[u8], limit: usize, over: &mut u8, out: &mut Vec<u8>, read: &mut usize) -> Option<usize> {
     let header = data.get(..12)?;
     if header[..6] != HEADER_MAGIC || header[6] != 0 || header[7] > 0x0f {
         return None;
@@ -229,6 +265,7 @@ pub fn decode_into(data: &[u8], limit: usize, over: &mut bool, out: &mut Vec<u8>
         }
         let header_len = (usize::from(size_byte) + 1) * 4;
         let block_header = data.get(at..at + header_len)?;
+        *read = at + header_len;
         if check::crc32(0, &block_header[..header_len - 4]) != u32_at(block_header, header_len - 4)? {
             return None;
         }
@@ -257,7 +294,6 @@ pub fn decode_into(data: &[u8], limit: usize, over: &mut bool, out: &mut Vec<u8>
             return None;
         }
         at += header_len;
-        *read = at;
         let start = out.len();
         let mut lzma = decode::Lzma2Decoder::new();
         let done = lzma.decode(data.get(at..)?, out, limit, over);
@@ -271,17 +307,19 @@ pub fn decode_into(data: &[u8], limit: usize, over: &mut bool, out: &mut Vec<u8>
         at += used;
         // Block padding to a multiple of four.
         while (at - 12) % 4 != 0 {
-            if *data.get(at)? != 0 {
+            let b = *data.get(at)?;
+            at += 1;
+            *read = at;
+            if b != 0 {
                 return None;
             }
-            at += 1;
         }
         let stored = data.get(at..at + check_len)?;
+        at += check_len;
+        *read = at;
         if stored != check_of(check, &out[start..])?.as_slice() {
             return None;
         }
-        at += check_len;
-        *read = at;
         blocks += 1;
     }
     // The index: each record against its block's sizes, read again from the block's header and
@@ -1022,5 +1060,47 @@ mod growth_tests {
         let data = encode::lzma2(&plain, encode::Options::preset(0, false), usize::MAX, false, &mut None).expect("kept");
         assert!(data.len() > len);
         assert_eq!(data.last(), Some(&0));
+    }
+
+    /// `decode_into` reports allocation failure (bit 1) separately from logical `limit` (bit 0),
+    /// and `decode_within` folds both into `over` (council r20, Opus E1).
+    #[test]
+    fn decode_into_distinguishes_oom_from_logical_limit() {
+        let plain = b"xz allocation vs limit check".repeat(40);
+        let xz = encode(&plain, Params { level: 0, extreme: false, check: 1, block_size: 0 }).expect("encode ok");
+        let (mut hit, mut out, mut read) = (0u8, Vec::new(), 0);
+        assert!(decode_into(&xz, 16, &mut hit, &mut out, &mut read).is_none());
+        assert_eq!(hit, 1, "logical limit: hit={hit}");
+        faults::fail(0);
+        let (mut hit, mut out, mut read) = (0u8, Vec::new(), 0);
+        assert!(decode_into(&xz, plain.len() * 2, &mut hit, &mut out, &mut read).is_none());
+        assert_eq!(hit, 2, "allocation failure: hit={hit}");
+        faults::fail(0);
+        let mut combined = false;
+        assert!(decode_within(&xz, plain.len() * 2, &mut combined).is_none());
+        assert!(combined, "decode_within must fold oom into over");
+    }
+
+    /// Rejected complete xz block headers and failed block checks still advance `read` (council r20, Astra E2).
+    #[test]
+    fn decode_into_counts_rejected_block_header_and_check() {
+        let mut bad_header = vec![0xfd, b'7', b'z', b'X', b'Z', 0, 0, 0];
+        bad_header.extend_from_slice(&check::crc32(0, &[0, 0]).to_le_bytes());
+        bad_header.push(0xff); // 1024-byte block header
+        bad_header.resize(12 + 1024, 0xaa);
+        let (mut hit, mut out, mut read) = (0u8, Vec::new(), 0);
+        assert!(decode_into(&bad_header, 1 << 20, &mut hit, &mut out, &mut read).is_none());
+        assert_eq!(read, 12 + 1024);
+
+        // Corrupt the CRC32 block check of a valid xz stream: `read` must pass the check bytes.
+        let mut bad_check = encode(b"hello xz check", Params { level: 0, extreme: false, check: 1, block_size: 0 }).expect("encode ok");
+        let (mut hit, mut out, mut read) = (0u8, Vec::new(), 0);
+        let full = decode_into(&bad_check, 1 << 20, &mut hit, &mut out, &mut read).expect("valid xz");
+        assert_eq!(full, bad_check.len());
+        let check_end = read;
+        bad_check[check_end - 1] ^= 0xff;
+        let (mut hit, mut out, mut read) = (0u8, Vec::new(), 0);
+        assert!(decode_into(&bad_check, 1 << 20, &mut hit, &mut out, &mut read).is_none());
+        assert_eq!(read, check_end);
     }
 }
