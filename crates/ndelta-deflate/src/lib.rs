@@ -132,7 +132,7 @@ impl core::fmt::Display for Error {
         f.write_str(match self {
             Self::Truncated => "deflate stream truncated",
             Self::Corrupt => "not a deflate stream",
-            Self::Limit => "deflate stream inflates beyond the limit",
+            Self::Limit => "deflate output exceeds limit or out of memory",
         })
     }
 }

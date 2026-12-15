@@ -1556,20 +1556,22 @@ pub(crate) fn macho_unwind_tables(data: &(impl Bytes + ?Sized)) -> Option<MachoU
     let count = usize::try_from(u32_at(data, 16)?).ok()?;
     let commands_end = usize::try_from(u32_at(data, 20)?).ok()?.checked_add(32).filter(|&e| e <= data.size())?;
     let (mut base, mut info, mut frames, mut except) = (None, None, None, None);
-    let mut at = 32;
+    let mut at = 32usize;
     for _ in 0..count.min(4096) {
-        let (Some(cmd), Some(len)) = (u32_at(data, at), u32_at(data, at + 4).and_then(|l| usize::try_from(l).ok())) else { break };
-        if len < 8 || at.saturating_add(len) > commands_end {
+        if at.checked_add(8).is_none_or(|e| e > commands_end) {
             break;
         }
+        let (Some(cmd), Some(len)) = (u32_at(data, at), u32_at(data, at + 4).and_then(|l| usize::try_from(l).ok())) else { break };
+        let Some(next) = at.checked_add(len).filter(|&e| len >= 8 && e <= commands_end) else {
+            break;
+        };
         if cmd == 0x19 && len >= 72 {
             if data.read::<16>(at + 8)? == TEXT && base.is_none() {
                 base = Some(u64::from_le_bytes(data.read(at + 24)?));
             }
             let sections = usize::try_from(u32_at(data, at + 64)?).ok()?;
             for k in 0..sections.min((len - 72) / 80) {
-                // Past the address space on 32-bit targets: past the data, as on 64-bit.
-                let section = at.checked_add(72 + 80 * k)?;
+                let section = at + 72 + 80 * k;
                 let (name, segment) = (data.read::<16>(section)?, data.read::<16>(section + 16)?);
                 let slot = match &name {
                     b"__unwind_info\0\0\0" if segment == TEXT => &mut info,
@@ -1585,7 +1587,7 @@ pub(crate) fn macho_unwind_tables(data: &(impl Bytes + ?Sized)) -> Option<MachoU
                 }
             }
         }
-        at += len;
+        at = next;
     }
     let (start, end, _) = info?;
     let apart = |a: (usize, usize), b: (usize, usize)| a.1 <= b.0 || b.1 <= a.0;
@@ -1994,29 +1996,16 @@ impl Undo {
             }
             #[allow(clippy::disallowed_methods)] // one
             MACHO_TABLES => tables.extend(macho_unwind_tables(data).map(|m| (m.span().0, m.span().1, Table::Macho(m)))),
-            PE_TABLES => {
-                // The whole data's undoing reads the exception table's headers after restoring
-                // the base relocations: both are read here, if those are none of these headers.
+            PE_TABLES | PE_UNWIND => {
+                // The whole data's undoing reads the exception table's (and, for PE_UNWIND, the
+                // unwind data's) headers after restoring the base relocations: all are read here,
+                // if those are none of these headers. When `PE_UNWIND` has an exception table but
+                // no unwind layout (`pe_layout` is `None`), whole-output undoing still restores
+                // `.pdata` via `pe_tables`, so schedule `Table::Pdata` here too.
                 let relocations = pe_directory(data, 5);
                 let reads = Reads { data, over: relocations, hit: core::cell::Cell::new(false) };
-                let pdata = pdata_range(&reads);
-                if let Some((s, e)) = relocations {
-                    if reads.hit.get() {
-                        return None;
-                    }
-                    #[allow(clippy::disallowed_methods)] // one
-                    tables.push((s, e, Table::Relocations));
-                }
-                #[allow(clippy::disallowed_methods)] // one
-                tables.extend(pdata.map(|(s, e)| (s, e, Table::Pdata)));
-                tables.sort_unstable_by_key(|t| t.0);
-            }
-            PE_UNWIND => {
-                // As for the PE tables, and the unwind data's headers too; the exception table
-                // is restored with the unwind data, which reads it.
-                let relocations = pe_directory(data, 5);
-                let reads = Reads { data, over: relocations, hit: core::cell::Cell::new(false) };
-                let layout = pe_layout(&reads);
+                let layout = (table_filter(choice.filter) == PE_UNWIND).then(|| pe_layout(&reads)).flatten();
+                let pdata = if layout.is_none() { pdata_range(&reads) } else { None };
                 if let Some((s, e)) = relocations {
                     if reads.hit.get() {
                         return None;
@@ -2028,6 +2017,9 @@ impl Undo {
                     #[allow(clippy::disallowed_methods)] // one
                     tables.push((layout.span.0, layout.span.1, Table::PeUnwind));
                     pe = Some(layout);
+                } else if let Some((s, e)) = pdata {
+                    #[allow(clippy::disallowed_methods)] // one
+                    tables.push((s, e, Table::Pdata));
                 }
                 tables.sort_unstable_by_key(|t| t.0);
             }
@@ -4249,28 +4241,48 @@ mod tests {
         assert_eq!(pdata_range(&f1[..]), None);
         assert!(pe_layout(&f1[..]).is_none());
 
-        // Directory 5 requires optional header >= 160; an optional header of 152 covers dir 3
-        // (>= 144) but must reject dir 5 so neither Filter 7 nor Filter 13 reads past it.
-        let mut f1_dir5 = vec![0u8; 320];
-        f1_dir5[0..2].copy_from_slice(b"MZ");
-        f1_dir5[60..64].copy_from_slice(&64u32.to_le_bytes());
-        f1_dir5[64..68].copy_from_slice(b"PE\0\0");
-        f1_dir5[68..70].copy_from_slice(&0x8664u16.to_le_bytes());
-        f1_dir5[70..72].copy_from_slice(&1u16.to_le_bytes());
-        f1_dir5[84..86].copy_from_slice(&152u16.to_le_bytes()); // table at 88 + 152 = 240, ends 280
-        f1_dir5[88..90].copy_from_slice(&0x20bu16.to_le_bytes());
-        f1_dir5[196..200].copy_from_slice(&6u32.to_le_bytes()); // 6 directories
-        // Dir 3 at 88 + 136 = 224: RVA 4096, size 12 -> maps into section raw 280..292.
-        f1_dir5[224..228].copy_from_slice(&4096u32.to_le_bytes());
-        f1_dir5[228..232].copy_from_slice(&12u32.to_le_bytes());
-        // Dir 5 at 88 + 152 = 240 (inside section table!): must be rejected because optional < 160.
-        f1_dir5[240 + 12..240 + 16].copy_from_slice(&4096u32.to_le_bytes());
-        f1_dir5[240 + 16..240 + 20].copy_from_slice(&24u32.to_le_bytes());
-        f1_dir5[240 + 20..240 + 24].copy_from_slice(&280u32.to_le_bytes());
-        assert_eq!(pe_directory(&f1_dir5[..], 3), Some((280, 292)));
-        assert_eq!(pe_directory(&f1_dir5[..], 5), None);
-        let layout = pe_layout(&f1_dir5[..]).expect("dir 3 is valid");
-        assert_eq!(layout.fixed, vec![(0, 280), (280, 292)]);
+        // Directory 5 requires optional header >= 160; populate bytes 240..248 (dir 5 at
+        // header + 152) with a mappable RVA and size so the check itself — not a zero RVA —
+        // rejects optional < 160 and accepts optional == 160.
+        let make_dir5_case = |optional: u16| {
+            let mut buf = vec![0u8; 320];
+            buf[0..2].copy_from_slice(b"MZ");
+            buf[60..64].copy_from_slice(&64u32.to_le_bytes());
+            buf[64..68].copy_from_slice(b"PE\0\0");
+            buf[68..70].copy_from_slice(&0x8664u16.to_le_bytes());
+            buf[70..72].copy_from_slice(&1u16.to_le_bytes());
+            buf[84..86].copy_from_slice(&optional.to_le_bytes());
+            buf[88..90].copy_from_slice(&0x20bu16.to_le_bytes());
+            buf[196..200].copy_from_slice(&6u32.to_le_bytes()); // 6 directories
+            // Dir 3 at 88 + 136 = 224: RVA 4096, size 12.
+            buf[224..228].copy_from_slice(&4096u32.to_le_bytes());
+            buf[228..232].copy_from_slice(&12u32.to_le_bytes());
+            // Dir 5 at 88 + 152 = 240: mappable RVA 4096, size 24 (overlaps section header Name
+            // bytes when optional < 160).
+            buf[240..244].copy_from_slice(&4096u32.to_le_bytes());
+            buf[244..248].copy_from_slice(&24u32.to_le_bytes());
+            let table = 88 + usize::from(optional);
+            let table_end = table + 40;
+            buf[table + 12..table + 16].copy_from_slice(&4096u32.to_le_bytes());
+            buf[table + 16..table + 20].copy_from_slice(&24u32.to_le_bytes());
+            buf[table + 20..table + 24].copy_from_slice(&u32::try_from(table_end).unwrap().to_le_bytes());
+            (buf, table_end)
+        };
+        for optional in [152u16, 159u16] {
+            let (buf, table_end) = make_dir5_case(optional);
+            assert_eq!(pe_directory(&buf[..], 3), Some((table_end, table_end + 12)));
+            assert_eq!(pe_directory(&buf[..], 5), None);
+            let layout = pe_layout(&buf[..]).expect("dir 3 is valid");
+            assert_eq!(layout.fixed, vec![(0, table_end), (table_end, table_end + 12)]);
+        }
+        let (buf160, table_end160) = make_dir5_case(160);
+        assert_eq!(pe_directory(&buf160[..], 3), Some((table_end160, table_end160 + 12)));
+        assert_eq!(pe_directory(&buf160[..], 5), Some((table_end160, table_end160 + 24)));
+        let layout160 = pe_layout(&buf160[..]).expect("dir 3 and dir 5 both valid at optional = 160");
+        assert_eq!(
+            layout160.fixed,
+            vec![(0, table_end160), (table_end160, table_end160 + 12), (table_end160, table_end160 + 24)]
+        );
 
         // Ordinary level-1 round trip with byte 255 changed to 1: both `encode_with` and
         // `encode_with_mut` must round-trip byte-for-byte and leave caller buffers unchanged.
@@ -4370,5 +4382,214 @@ mod tests {
         delta.extend_from_slice(&payload);
         let decoded = crate::decode(&[] as &[u8], &delta).expect("Filter 16 F3 splice must decode");
         assert_eq!(decoded, payload);
+    }
+
+    /// Filter 13 (`PE_UNWIND`) must restore `.pdata` identically across whole-buffer, stream,
+    /// mutable stream, and mapped stream decoders even when `pdata_range` succeeds and
+    /// `pe_layout` returns `None` (e.g. `.pdata` inside an executable section with no non-code
+    /// section before its end; council r22, Astra F1).
+    #[test]
+    fn pe_unwind_streamed_restores_pdata_without_unwind_layout() {
+        let mut img = vec![0u8; 65_536];
+        img[0..2].copy_from_slice(b"MZ");
+        img[60..64].copy_from_slice(&64u32.to_le_bytes());
+        img[64..68].copy_from_slice(b"PE\0\0");
+        img[68..70].copy_from_slice(&0x8664u16.to_le_bytes());
+        img[70..72].copy_from_slice(&1u16.to_le_bytes()); // 1 section
+        img[84..86].copy_from_slice(&240u16.to_le_bytes()); // standard optional header
+        img[88..90].copy_from_slice(&0x20bu16.to_le_bytes());
+        img[196..200].copy_from_slice(&16u32.to_le_bytes());
+        // Data directory 3 (.pdata) at 88 + 136 = 224: RVA 0x1000, size 24 (2 entries).
+        img[224..228].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[228..232].copy_from_slice(&24u32.to_le_bytes());
+        // Single executable section (IMAGE_SCN_MEM_EXECUTE = 0x2000_0000) at 88 + 240 = 328,
+        // table_end = 368, raw offset = 384, raw size = 128 -> `pdata_range` is `Some((384, 408))`
+        // while `pe_layout` finds no non-code section before 408 and returns `None`.
+        let sec = 328;
+        img[sec + 8..sec + 12].copy_from_slice(&128u32.to_le_bytes());
+        img[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[sec + 16..sec + 20].copy_from_slice(&128u32.to_le_bytes());
+        img[sec + 20..sec + 24].copy_from_slice(&384u32.to_le_bytes());
+        img[sec + 36..sec + 40].copy_from_slice(&0x2000_0000u32.to_le_bytes());
+        // Coded `.pdata` entry 0: (a = 0x1000, b = 0x40, c = 0x2000) -> restored second word is 0x1040.
+        img[384..388].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[388..392].copy_from_slice(&0x40u32.to_le_bytes());
+        img[392..396].copy_from_slice(&0x2000u32.to_le_bytes());
+
+        assert_eq!(pdata_range(&img[..]), Some((384, 408)));
+        assert!(pe_layout(&img[..]).is_none());
+
+        let choice = Choice { filter: PE_UNWIND, go: [0, 0] };
+        let mut expected = img.clone();
+        choice.apply(&mut expected, 1, false);
+        assert_eq!(u32::from_le_bytes(expected[388..392].try_into().unwrap()), 0x1040);
+
+        #[cfg(feature = "std")]
+        {
+            let mut rng = Rng(0x243f_6a88_85a3_08d3);
+            assert!(Undo::plan(choice, &img[..]).is_some());
+            assert_eq!(streamed(choice, &img, &mut rng), expected);
+
+            // Build a 1-part segmented Filter 13 delta (`20 0d` + segmented core) against a
+            // non-empty base (same image, so Filter 13 also exercises base filtering/restoration).
+            let write_varint = |out: &mut Vec<u8>, mut v: u64| loop {
+                let mut b = (v & 0x7f) as u8;
+                v >>= 7;
+                if v != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if v == 0 {
+                    break;
+                }
+            };
+            let make_segmented = |payload: &[u8], base_len: usize| {
+                let mut delta = vec![FILTER_BYTE, u8::try_from(PE_UNWIND).unwrap()];
+                crate::framing::segmented_header(&mut delta, base_len as u64, payload.len() as u64);
+                delta.push(16); // segment_log = 16 (64 KiB; 1 segment covers 65,536 bytes)
+                let body_len = payload.len() as u64 + 6;
+                write_varint(&mut delta, 0); // cursor = 0
+                write_varint(&mut delta, (body_len << 2) | 2); // layout = 2 (archive group)
+                write_varint(&mut delta, 1); // units = 1
+                write_varint(&mut delta, 2);
+                delta.extend_from_slice(&[0x00, 0x05, 0x00, 0x0c, 0x00, 0x00]);
+                delta.extend_from_slice(payload);
+                delta
+            };
+
+            let base = img.clone();
+            let delta = make_segmented(&img, base.len());
+            assert_eq!(crate::decode(&base, &delta).unwrap(), expected);
+
+            let mut out_stream = Vec::new();
+            crate::decode_stream(&base, &delta[..], &mut out_stream, crate::DecodeOptions::default()).unwrap();
+            assert_eq!(out_stream, expected);
+
+            let mut base_mut = base.clone();
+            let mut out_mut = Vec::new();
+            crate::decode_stream_mut(&mut base_mut, &delta[..], &mut out_mut, crate::DecodeOptions::default()).unwrap();
+            assert_eq!(out_mut, expected);
+            assert_eq!(base_mut, base, "decode_stream_mut must restore caller base");
+
+            let mut base_mapped = base.clone();
+            let mut out_mapped = Vec::new();
+            crate::decode_mapped_mut(&mut base_mapped, &delta, &mut out_mapped, crate::DecodeOptions::default()).unwrap();
+            assert_eq!(out_mapped, expected);
+            assert_eq!(base_mapped, base, "decode_mapped_mut must restore caller base");
+
+            // Also cover disjoint and overlapping base relocations (dir 5) when `pe_layout` is None.
+            for (reloc_rva, expect_plan) in [(0x1020u32, true), (0x1004u32, false)] {
+                let mut img_rel = img.clone();
+                img_rel[240..244].copy_from_slice(&reloc_rva.to_le_bytes());
+                img_rel[244..248].copy_from_slice(&12u32.to_le_bytes());
+                let rel_off = 384 + (reloc_rva - 0x1000) as usize;
+                img_rel[rel_off..rel_off + 4].copy_from_slice(&0x2000u32.to_le_bytes());
+                img_rel[rel_off + 4..rel_off + 8].copy_from_slice(&12u32.to_le_bytes());
+                img_rel[rel_off + 8..rel_off + 10].copy_from_slice(&0xa010u16.to_le_bytes());
+                img_rel[rel_off + 10..rel_off + 12].copy_from_slice(&0xa008u16.to_le_bytes());
+                assert!(pe_layout(&img_rel[..]).is_none());
+                assert_eq!(Undo::plan(choice, &img_rel[..]).is_some(), expect_plan);
+
+                let d = make_segmented(&img_rel, 0);
+                let exp = crate::decode(&[] as &[u8], &d).unwrap();
+                let mut out_m = Vec::new();
+                crate::decode_stream_mut(&mut [], &d[..], &mut out_m, crate::DecodeOptions::default()).unwrap();
+                assert_eq!(out_m, exp);
+            }
+        }
+    }
+
+    /// `macho_unwind_tables` must not overflow or wrap `at` when `data.size()` reaches
+    /// `u32::MAX` on 32-bit targets (possible in `decode_stream_mut` via `Decoded::size()`;
+    /// council r22, Neon F1).
+    #[test]
+    fn macho_unwind_tables_32bit_cursor_overflow_matches_across_widths() {
+        struct SparseMacho<'a> {
+            head: &'a [u8],
+            size: usize,
+        }
+        impl Bytes for SparseMacho<'_> {
+            fn size(&self) -> usize {
+                self.size
+            }
+            fn read<const N: usize>(&self, at: usize) -> Option<[u8; N]> {
+                if at.checked_add(N)? > self.size {
+                    return None;
+                }
+                let mut out = [0u8; N];
+                if at < self.head.len() {
+                    let n = (self.head.len() - at).min(N);
+                    out[..n].copy_from_slice(&self.head[at..at + n]);
+                }
+                Some(out)
+            }
+        }
+
+        let make_header = |count: u32, cmd_len: u32| {
+            let mut h = vec![0u8; 256];
+            h[0..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+            h[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes()); // ARM64
+            h[16..20].copy_from_slice(&count.to_le_bytes());
+            h[20..24].copy_from_slice(&0xffff_ffdfu32.to_le_bytes()); // commands_end = 0xffff_ffff
+            // Command 0 at offset 32: cmd = 0, len = cmd_len.
+            h[32..36].copy_from_slice(&0u32.to_le_bytes());
+            h[36..40].copy_from_slice(&cmd_len.to_le_bytes());
+            h
+        };
+
+        let size = usize::try_from(u32::MAX).unwrap();
+        // Variant A: `at = 32, len = 0xffff_ffff` (saturating_add saturated to commands_end).
+        let h_a = make_header(1, 0xffff_ffff);
+        assert!(macho_unwind_tables(&SparseMacho { head: &h_a, size }).is_none());
+        // Variant B: `count = 2, len = 0xffff_ffdf` (advances `at` to `0xffff_ffff`, next `at + 4` overflows).
+        let h_b = make_header(2, 0xffff_ffdf);
+        assert!(macho_unwind_tables(&SparseMacho { head: &h_b, size }).is_none());
+
+        #[cfg(feature = "std")]
+        {
+            // Full `decode_stream_mut` reproducer from council r22 Neon F1 (~65.5 KiB delta,
+            // declaring `new_len = 0xffff_ffff`): must return `Err(InvalidData(Corrupt))` cleanly
+            // without panicking on overflow-checked 32-bit builds.
+            let write_varint = |out: &mut Vec<u8>, mut v: u64| loop {
+                let mut b = (v & 0x7f) as u8;
+                v >>= 7;
+                if v != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if v == 0 {
+                    break;
+                }
+            };
+            for (count, cmd_len) in [(1u32, 0xffff_ffffu32), (2, 0xffff_ffdf)] {
+                let mut seg0 = vec![0u8; 65_536];
+                seg0[..256].copy_from_slice(&make_header(count, cmd_len));
+                let mut delta = vec![FILTER_BYTE, u8::try_from(MACHO_TABLES).unwrap()];
+                // `new_len = 0xffff_ffff`, `base_len = 0` -> `head = ((0xffff_ffff << 1) << 4) | 10`.
+                write_varint(&mut delta, ((0xffff_ffffu64 << 1) << 4) | (crate::LAYOUT_SEGMENTED << 2) | 0b10);
+                delta.push(16); // segment_log = 16 (64 KiB, count = 65_536)
+                // Entry 0: 1 unit, archive group carrying seg0.
+                write_varint(&mut delta, 0);
+                write_varint(&mut delta, ((65_536u64 + 6) << 2) | 2);
+                write_varint(&mut delta, 1);
+                write_varint(&mut delta, 2);
+                delta.extend_from_slice(&[0x00, 0x05, 0x00, 0x0c, 0x00, 0x00]);
+                delta.extend_from_slice(&seg0);
+                // Entry 1: remaining 65,535 units with empty body (fails cleanly as Corrupt).
+                write_varint(&mut delta, 0);
+                write_varint(&mut delta, 2);
+                write_varint(&mut delta, 65_535);
+                write_varint(&mut delta, 2);
+
+                let err = crate::decode_stream_mut(
+                    &mut [],
+                    &delta[..],
+                    std::io::sink(),
+                    crate::DecodeOptions::default().threads(1).max_memory(Some(1 << 20)),
+                )
+                .expect_err("truncated entry 1 must fail cleanly without overflow panic");
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            }
+        }
     }
 }

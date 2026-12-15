@@ -59,7 +59,7 @@ impl core::fmt::Display for Error {
         f.write_str(match self {
             Self::Truncated => "zstd data is truncated",
             Self::Corrupt => "zstd data is corrupt",
-            Self::TooLarge => "zstd output exceeds the allowed size",
+            Self::TooLarge => "zstd output exceeds limit or out of memory",
             Self::Unsupported => "zstd frame is unsupported (needs a dictionary or window above 2 GiB)",
             Self::Checksum => "zstd content checksum does not match",
         })

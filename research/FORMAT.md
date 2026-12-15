@@ -2260,9 +2260,9 @@ named u64 word becomes its difference from the entry's addend (wrapping), before
 then the base relocations: data directory 5 of a PE32+ image (`MZ`, `PE\0\0` at the u32 at
 0x3c, optional header magic 0x20b, optional header size at least 160, more than 5 directories;
 the directory's RVA and size at optional header + 152 and + 156), located in the file through
-the section whose virtual range (the larger of its virtual and raw sizes) holds the RVA, cut
-to that section's raw data and the file, and starting no earlier than the end of the section
-table. Blocks from its
+the first section in header order whose virtual range (the larger of its virtual and raw sizes)
+holds the RVA and yields a nonempty file range after cutting to that section's raw data and the
+file and starting no earlier than the end of the section table. Blocks from its
 start: u32 page, u32 block size (at least 8, ending within the directory, else the walk
 stops), then u16 entries to the block's end (a last odd byte stays). Each block's page becomes
 its difference from the previous block's (wrapping, the first from 0); in each entry the low
@@ -2679,12 +2679,13 @@ u32 at 0x3c reads `PE\0\0` with machine `0x8664`, the optional header magic `0x2
 header size at least 144, and at least 4 data directories, the count a u32 at optional header
 + 108): the exception table is data directory 3 (RVA and size, u32 at optional header + 136
 and + 140). Its file
-range: the first section (40-byte entries after the optional header, whose size is the u16
-at PE header + 20; section count the u16 at PE header + 6) whose virtual address (u32 at
-+12) is at most the RVA and whose `max(virtual size (+8), raw size (+16))` exceeds the
-difference, at raw offset (+20) plus the difference; it ends at the size, the section's
-raw end or the data's end, whichever comes first, cut to whole 12-byte entries, and starts
-no earlier than the end of the section table. Each entry is three u32 (start, end, unwind
+range: the first section in header order (40-byte entries after the optional header, whose size
+is the u16 at PE header + 20; section count the u16 at PE header + 6) whose virtual address
+(u32 at +12) is at most the RVA, whose `max(virtual size (+8), raw size (+16))` exceeds the
+difference, and whose clipped file range — starting at `max(raw offset (+20) + difference, end
+of section table)` and ending at the least of `raw offset + difference + size`, the section's
+raw end, and the data's end — is nonempty; that range is then cut down to whole 12-byte
+entries. Each entry is three u32 (start, end, unwind
 data); forward, with `e` and `u` the previous entry's end and unwind (0 before the
 first): start becomes `start - e`, end becomes `end - start`, unwind becomes `unwind - u`
 (32-bit wrapping). Back reverses this in order.
