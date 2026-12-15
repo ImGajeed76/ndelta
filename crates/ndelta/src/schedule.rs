@@ -63,9 +63,16 @@ pub(crate) fn decodes_on_one_thread(new: &[u8], segment: usize) -> bool {
 /// per-segment times); text and fonts of a few MB mostly stay on one thread.
 pub(crate) const THREAD_WORK: usize = 8_000_000;
 
+/// Saturating weighted sum of `(weight, count)` pairs plus `base`, divided by 1000.
+#[inline(never)]
+fn weighted(terms: &[(u64, u64)], base: u64) -> u64 {
+    terms.iter().fold(base, |acc, &(w, n)| acc.saturating_add(w.saturating_mul(n))) / 1000
+}
+
 /// About how long one core takes to decode a segment of `len` bytes coded as `body` in
 /// `layout`, in nanoseconds: by bytes rebuilt and bytes of coded body, whose costs differ by how
 /// the body is coded.
+#[inline(never)]
 pub(crate) fn segment_work(layout: u64, body: &[u8], len: usize) -> u64 {
     let (per_byte, per_coded) = match layout {
         // The approximate form codes its literals apart (rANS, decoded before the operations):
@@ -73,8 +80,14 @@ pub(crate) fn segment_work(layout: u64, body: &[u8], len: usize) -> u64 {
         // `NDT_LITWORK=0` charges them as before.
         LAYOUT_FAST => match fast::approx_literals(body).filter(|_| tune::get("LITWORK", 1) == 1) {
             Some((literals, coded)) if literals <= len && coded <= body.len() => {
-                let copied = (len - literals) as u64;
-                return (FAST_WORK * copied + FAST_CODED_WORK * (body.len() - coded) as u64 + FAST_LITERAL_WORK * literals as u64) / 1000;
+                return weighted(
+                    &[
+                        (FAST_WORK, (len - literals) as u64),
+                        (FAST_CODED_WORK, (body.len() - coded) as u64),
+                        (FAST_LITERAL_WORK, literals as u64),
+                    ],
+                    0,
+                );
             }
             _ => (FAST_WORK, FAST_CODED_WORK),
         },
@@ -88,7 +101,7 @@ pub(crate) fn segment_work(layout: u64, body: &[u8], len: usize) -> u64 {
         },
         _ => (INLINE_WORK, INLINE_CODED_WORK),
     };
-    (per_byte * len as u64 + per_coded * body.len() as u64) / 1000
+    weighted(&[(per_byte, len as u64), (per_coded, body.len() as u64)], 0)
 }
 
 /// About how long one core takes to decode a segment of `len` bytes coded as `body` in `layout`
@@ -97,6 +110,7 @@ pub(crate) fn segment_work(layout: u64, body: &[u8], len: usize) -> u64 {
 /// fits, the fast layout's literals coded with the base's words, and the separated layout's
 /// literals apart from its operations. [`segment_work`] stays what decoding threads are counted
 /// from. Research: `NDT_SEGTIME=0` takes [`segment_work`].
+#[inline(never)]
 pub(crate) fn segment_time(layout: u64, body: &[u8], len: usize) -> u64 {
     if tune::get("SEGTIME", 1) == 0 {
         return segment_work(layout, body, len);
@@ -106,11 +120,14 @@ pub(crate) fn segment_time(layout: u64, body: &[u8], len: usize) -> u64 {
         LAYOUT_FAST => match fast::form(body) {
             Some(fast::Form::Plain { words, fitted }) => {
                 let [per_byte, per_coded, word_tables, per_table, segment] = FAST_TIME;
-                (per_byte * len64 + per_coded * body.len() as u64 + word_tables * u64::from(words) + per_table * fitted as u64 + segment) / 1000
+                weighted(
+                    &[(per_byte, len64), (per_coded, body.len() as u64), (word_tables, u64::from(words)), (per_table, fitted as u64)],
+                    segment,
+                )
             }
             Some(fast::Form::Second) => {
                 let [per_byte, per_coded, segment] = FAST2_TIME;
-                (per_byte * len64 + per_coded * body.len() as u64 + segment) / 1000
+                weighted(&[(per_byte, len64), (per_coded, body.len() as u64)], segment)
             }
             _ => segment_work(layout, body, len),
         },
@@ -122,7 +139,7 @@ pub(crate) fn segment_time(layout: u64, body: &[u8], len: usize) -> u64 {
                 let [per_byte, per_op, per_literal, segment] = DIFF_TIME;
                 let literals = usize::try_from(literals).unwrap_or(usize::MAX).min(len);
                 let ops = body.len().saturating_sub(literals) as u64;
-                (per_byte * len64 + per_op * ops + per_literal * literals as u64 + segment) / 1000
+                weighted(&[(per_byte, len64), (per_op, ops), (per_literal, literals as u64)], segment)
             }
             Some((mode, literals, used)) if !mode.approximates() && !mode.inline() => {
                 let [per_byte, per_op, per_coded, per_block, segment] = SEPARATED_TIME;
@@ -130,7 +147,7 @@ pub(crate) fn segment_time(layout: u64, body: &[u8], len: usize) -> u64 {
                 let ops = body.len().saturating_sub(literals) as u64;
                 let coded = rans::coded_symbols(body, used, literals);
                 let blocks = coded.div_ceil(rans::BLOCK) as u64;
-                (per_byte * len64 + per_op * ops + per_coded * coded as u64 + per_block * blocks + segment) / 1000
+                weighted(&[(per_byte, len64), (per_op, ops), (per_coded, coded as u64), (per_block, blocks)], segment)
             }
             _ => segment_work(layout, body, len),
         },
@@ -185,20 +202,21 @@ const FAST_LITERAL_WORK: u64 = 444;
 /// not model (containers, transforms) is taken to decode as fast as the fast layout, so that a
 /// slower decode is not taken for one whose time is not known (a Go program's container delta at level 3 decoded at 3.2 cycles a
 /// byte: prometheus 3.13.4 -> 3.15.0, Mach-O ARM64).
+#[inline(never)]
 pub(crate) fn delta_work(delta: &[u8], base_len: usize, new_len: usize) -> u64 {
-    kernel_work(new_len) + layout_work(delta, base_len, new_len)
+    kernel_work(new_len).saturating_add(layout_work(delta, base_len, new_len))
 }
 
 /// The kernel's work for `new_len` bytes of output, nanoseconds ([`encode::KERNEL_FRESH_COST`],
 /// all of it in fresh memory, at 4.5 cycles a nanosecond). Research: `NDT_KWORK` (picoseconds a byte; 0: none).
 fn kernel_work(new_len: usize) -> u64 {
     let per_byte = tune::get("KWORK", encode::KERNEL_FRESH_COST * 1000 * 2 / 9 / 16) as u64;
-    per_byte * new_len as u64 / 1000
+    per_byte.saturating_mul(new_len as u64) / 1000
 }
 
 /// [`delta_work`] without the kernel's.
 fn layout_work(delta: &[u8], base_len: usize, new_len: usize) -> u64 {
-    let unknown = FAST_WORK * new_len as u64 / 1000;
+    let unknown = FAST_WORK.saturating_mul(new_len as u64) / 1000;
     let delta = match delta.split_first() {
         Some((&filter::FILTER_BYTE, rest)) => match filter::split(rest) {
             Ok((choice, inner)) if filter::in_place(choice.filter) => inner,
@@ -218,7 +236,9 @@ fn layout_work(delta: &[u8], base_len: usize, new_len: usize) -> u64 {
         return segment_time(layout, body, new_len);
     }
     segment_parts(base_len, body, new_len).map_or(unknown, |(segment, parts)| {
-        parts.iter().map(|&(_, layout, body, units)| segment_time(layout, body, units.saturating_mul(segment))).sum()
+        parts
+            .iter()
+            .fold(0u64, |acc, &(_, layout, body, units)| acc.saturating_add(segment_time(layout, body, units.saturating_mul(segment))))
     })
 }
 

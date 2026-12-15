@@ -722,11 +722,11 @@ fn pe_unwind_in(data: &mut [u8], at: usize, layout: &PeLayout, (forward, dry): (
         let (rva, first) = ((key >> 32) as u32, layout.pdata.0 + 12 * (key as u32 as usize));
         let Some(o) = layout.at(rva, 4) else { continue };
         let (flags, codes) = (data[o - at] >> 3, usize::from(data[o - at + 2]));
-        let q = o + 4 + 2 * ((codes + 1) & !1);
+        let body = 4 + 2 * ((codes + 1) & !1);
         let extra = if flags & 3 != 0 { 8 } else if flags & 4 != 0 { 12 } else { 0 };
-        if layout.at(rva, q - o + extra).is_some() {
+        if layout.at(rva, body + extra).is_some() {
             #[allow(clippy::disallowed_methods)] // within the room made
-            records.push((o, q, extra, word(data, first)));
+            records.push((o, o + body, extra, word(data, first)));
         }
     }
     let pieces = Pieces::new(collected(records.iter().map(|r| Pieces::key((r.0, r.1 + r.2))))?, false);
@@ -827,7 +827,7 @@ fn pe_info(data: &mut [u8], at: usize, (layout, records, headers): (&PeLayout, &
     }
     let rewritten = apart(&ranges, &layout.fixed) && !maps.iter().any(|m| records.overlap((m.0, m.1), None) || headers.overlap((m.0, m.1), None));
     let maps = maps.iter().filter(|m| rewritten && m.3 != usize::MAX);
-    let Some(rest) = left.checked_sub(maps.clone().fold(24, |n, m| n + m.1 - m.0)) else { return false };
+    let Some(rest) = left.checked_sub(maps.clone().fold(24usize, |n, m| n.saturating_add(m.1 - m.0))) else { return false };
     *left = rest;
     for &(start, end, size, field) in maps {
         fields(data, (start, end), size, field, begin);
@@ -1330,7 +1330,7 @@ fn column_steps(table: &mut [u8], entry: usize, forward: bool) {
 
 /// The disjoint ranges `a` and `b` of `data`, each mutable.
 fn two_ranges(data: &mut [u8], a: core::ops::Range<usize>, b: core::ops::Range<usize>) -> (&mut [u8], &mut [u8]) {
-    if a.start < b.start {
+    if a.end <= b.start {
         let (x, y) = data.split_at_mut(b.start);
         (&mut x[a], &mut y[..b.len()])
     } else {
@@ -2049,7 +2049,7 @@ impl Undo {
                     tables.get(k).is_some_and(|t| t.0 < start + len)
                 })
             });
-            if shared || (relocated.is_some() && go.is_some()) {
+            if shared || (relocated.is_some() && choice.filter & GO_FUNCS != 0) {
                 return None;
             }
             relocated
@@ -4548,8 +4548,9 @@ mod tests {
         #[cfg(feature = "std")]
         {
             // Full `decode_stream_mut` reproducer from council r22 Neon F1 (~65.5 KiB delta,
-            // declaring `new_len = 0xffff_ffff`): must return `Err(InvalidData(Corrupt))` cleanly
-            // without panicking on overflow-checked 32-bit builds.
+            // declaring `new_len = 0xffff_ffff`): `Undo::plan` runs `macho_unwind_tables` on
+            // segment 0 without overflowing on 32-bit, then `undo_hold` rejects the 4 GiB widest
+            // part under the 1 MiB memory limit with `Error::TooLarge`.
             let write_varint = |out: &mut Vec<u8>, mut v: u64| loop {
                 let mut b = (v & 0x7f) as u8;
                 v >>= 7;
@@ -4575,7 +4576,7 @@ mod tests {
                 write_varint(&mut delta, 2);
                 delta.extend_from_slice(&[0x00, 0x05, 0x00, 0x0c, 0x00, 0x00]);
                 delta.extend_from_slice(&seg0);
-                // Entry 1: remaining 65,535 units with empty body (fails cleanly as Corrupt).
+                // Entry 1: remaining 65,535 units with empty body (makes widest part exceed 1 MiB).
                 write_varint(&mut delta, 0);
                 write_varint(&mut delta, 2);
                 write_varint(&mut delta, 65_535);
@@ -4587,9 +4588,332 @@ mod tests {
                     std::io::sink(),
                     crate::DecodeOptions::default().threads(1).max_memory(Some(1 << 20)),
                 )
-                .expect_err("truncated entry 1 must fail cleanly without overflow panic");
+                .expect_err("oversized widest part must fail cleanly with TooLarge after Undo::plan");
                 assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+                assert_eq!(err.get_ref().and_then(|e| e.downcast_ref::<Error>()), Some(&Error::TooLarge));
             }
         }
+    }
+
+    /// When both `ADDENDS` and `GO_FUNCS` are active on an ELF image, a relocated word can alter
+    /// the Go header so `go_functab` only matches after addend restoration. `Undo::plan` must fall
+    /// back to whole-output undo rather than silently skipping the Go inverse (council r23, Astra F1).
+    #[test]
+    fn elf_addends_with_go_funcs_restores_go_when_reloc_alters_header() {
+        const SEG: usize = 65_536;
+        // Build an ELF64 with section headers at 0x40, RELA at 0x10000, and a disjoint writable
+        // PROGBITS section at 0x20000 holding a Go 1.20+ header + function table whose count word
+        // at `go_off + 8` is targeted by a RELA entry with addend 2.
+        let mut plain = vec![0u8; 3 * SEG];
+        plain[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        plain[0x12..0x14].copy_from_slice(&62u16.to_le_bytes()); // x86-64
+        plain[0x28..0x30].copy_from_slice(&0x40u64.to_le_bytes()); // e_shoff
+        plain[0x3a..0x3c].copy_from_slice(&64u16.to_le_bytes());
+        plain[0x3c..0x3e].copy_from_slice(&4u16.to_le_bytes()); // null, RELA, PROGBITS(W), STRTAB
+        plain[0x3e..0x40].copy_from_slice(&3u16.to_le_bytes());
+
+        let rela_off = SEG;
+        let data_off = 2 * SEG;
+        let data_vaddr = 0x20000u64;
+        let go_off = data_off;
+        // Section 1: SHT_RELA (1 entry targeting `data_vaddr + 8`, addend = 2).
+        let sh1 = 0x40 + 64;
+        plain[sh1 + 4..sh1 + 8].copy_from_slice(&4u32.to_le_bytes());
+        plain[sh1 + 0x18..sh1 + 0x20].copy_from_slice(&(rela_off as u64).to_le_bytes());
+        plain[sh1 + 0x20..sh1 + 0x28].copy_from_slice(&24u64.to_le_bytes());
+        plain[sh1 + 0x38..sh1 + 0x40].copy_from_slice(&24u64.to_le_bytes());
+        // Section 2: SHT_PROGBITS | SHF_WRITE covering `data_off..data_off + 512`.
+        let sh2 = 0x40 + 128;
+        plain[sh2 + 4..sh2 + 8].copy_from_slice(&1u32.to_le_bytes());
+        plain[sh2 + 8..sh2 + 16].copy_from_slice(&1u64.to_le_bytes()); // SHF_WRITE
+        plain[sh2 + 0x10..sh2 + 0x18].copy_from_slice(&data_vaddr.to_le_bytes());
+        plain[sh2 + 0x18..sh2 + 0x20].copy_from_slice(&(data_off as u64).to_le_bytes());
+        plain[sh2 + 0x20..sh2 + 0x28].copy_from_slice(&512u64.to_le_bytes());
+        // Section 3: SHT_STRTAB at 0x200.
+        let sh3 = 0x40 + 192;
+        plain[sh3 + 4..sh3 + 8].copy_from_slice(&3u32.to_le_bytes());
+        plain[sh3 + 0x18..sh3 + 0x20].copy_from_slice(&0x200u64.to_le_bytes());
+        plain[sh3 + 0x20..sh3 + 0x28].copy_from_slice(&16u64.to_le_bytes());
+
+        // RELA entry: r_offset = data_vaddr + 8 (`go_off + 8`), r_info = R_X86_64_RELATIVE (8), r_addend = 2.
+        plain[rela_off..rela_off + 8].copy_from_slice(&(data_vaddr + 8).to_le_bytes());
+        plain[rela_off + 8..rela_off + 16].copy_from_slice(&8u64.to_le_bytes());
+        plain[rela_off + 16..rela_off + 24].copy_from_slice(&2u64.to_le_bytes());
+
+        // Valid Go 1.20+ header at `go_off` with count = 2 (equals r_addend, so forward addend
+        // subtraction zeroes `go_off + 8` and hides the Go table before addends are restored).
+        plain[go_off..go_off + 8].copy_from_slice(&[0xf1, 0xff, 0xff, 0xff, 0, 0, 1, 8]);
+        plain[go_off + 8..go_off + 16].copy_from_slice(&2u64.to_le_bytes()); // count = 2
+        for (k, off) in [(3usize, 72u64), (4, 72), (5, 72), (6, 72), (7, 80)] {
+            plain[go_off + 8 + 8 * k..go_off + 16 + 8 * k].copy_from_slice(&off.to_le_bytes());
+        }
+        // Function table at `go_off + 80` (3 entries = 24 bytes): nonzero first code offset so
+        // skipping the Go inverse leaves entry 1 visibly wrong.
+        let ft = go_off + 80;
+        plain[ft..ft + 4].copy_from_slice(&0x100u32.to_le_bytes());
+        plain[ft + 4..ft + 8].copy_from_slice(&24u32.to_le_bytes());
+        plain[ft + 8..ft + 12].copy_from_slice(&0x250u32.to_le_bytes());
+        plain[ft + 12..ft + 16].copy_from_slice(&64u32.to_le_bytes());
+        plain[ft + 16..ft + 20].copy_from_slice(&0x400u32.to_le_bytes());
+
+        let write_varint = |out: &mut Vec<u8>, mut v: u64| loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        };
+
+        for base_filter in [ELF_RELA, ELF_TABLES] {
+            let choice = Choice { filter: base_filter | (ADDENDS << 1) | GO_FUNCS, go: [0, go_off] };
+            let mut coded = plain.clone();
+            choice.apply(&mut coded, 1, true);
+            // Confirm forward filtering zeroed `go_off + 8` so early `go_functab` returns `None`.
+            assert_eq!(u64::from_le_bytes(coded[go_off + 8..go_off + 16].try_into().unwrap()), 0);
+            assert!(go_functab(&coded[..], go_off).is_none());
+            // `Undo::plan` must decline incremental undo because `relocated` and `GO_FUNCS` are both active.
+            #[cfg(feature = "std")]
+            assert!(Undo::plan(choice, &coded[..]).is_none());
+
+            let mut delta = vec![FILTER_BYTE];
+            write(choice, &mut delta);
+            write_varint(&mut delta, ((coded.len() as u64) << 5) | (crate::LAYOUT_SEGMENTED << 2) | 0b10);
+            delta.push(16); // segment_log = 16 (64 KiB, 3 segments)
+            for k in 0..3 {
+                let seg = &coded[k * SEG..(k + 1) * SEG];
+                let entry = crate::encode_with(&[] as &[u8], seg, crate::Options::level(1));
+                write_varint(&mut delta, 0);
+                write_varint(&mut delta, (((entry.len() + 1) as u64) << 2) | crate::LAYOUT_SEGMENTED);
+                write_varint(&mut delta, 1);
+                write_varint(&mut delta, crate::LAYOUT_SEGMENTED);
+                delta.push(0); // base slice len = 0
+                delta.extend_from_slice(&entry);
+            }
+
+            let decoded = crate::decode(&[] as &[u8], &delta).unwrap();
+            assert_eq!(decoded, plain);
+            assert_eq!(u32::from_le_bytes(decoded[ft + 8..ft + 12].try_into().unwrap()), 0x250);
+
+            #[cfg(feature = "std")]
+            for threads in [1usize, 2] {
+                let opts = crate::DecodeOptions::default().threads(threads);
+                let mut stream_out = Vec::new();
+                crate::decode_stream(&[] as &[u8], &delta[..], &mut stream_out, opts).unwrap();
+                assert_eq!(stream_out, plain);
+
+                let mut mut_out = Vec::new();
+                let mut empty_base = Vec::new();
+                crate::decode_stream_mut(&mut empty_base, &delta[..], &mut mut_out, opts).unwrap();
+                assert_eq!(mut_out, plain);
+
+                let mut mapped_out = Vec::new();
+                crate::decode_mapped_mut(&mut empty_base, &delta, &mut mapped_out, opts).unwrap();
+                assert_eq!(mapped_out, plain);
+            }
+        }
+    }
+
+    /// `two_ranges` and both unwind filters (`ELF_TABLES` and `MACHO_TABLES`) must handle
+    /// equal-start disjoint ranges where one or both slices are empty without panicking in
+    /// debug or release builds (council r23, Astra F2).
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn two_ranges_and_unwind_filters_handle_equal_start_empty_ranges() {
+        let mut buf = [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+        {
+            let (a, b) = two_ranges(&mut buf, 4..4, 4..10);
+            assert_eq!(a, []);
+            assert_eq!(b, &[4, 5, 6, 7, 8, 9]);
+        }
+        {
+            let (a, b) = two_ranges(&mut buf, 4..10, 4..4);
+            assert_eq!(a, &[4, 5, 6, 7, 8, 9]);
+            assert_eq!(b, []);
+        }
+        {
+            let (a, b) = two_ranges(&mut buf, 4..4, 4..4);
+            assert!(a.is_empty() && b.is_empty());
+        }
+        {
+            let (a, b) = two_ranges(&mut buf, 0..4, 4..10);
+            assert_eq!(a, &[0, 1, 2, 3]);
+            assert_eq!(b, &[4, 5, 6, 7, 8, 9]);
+        }
+        {
+            let (a, b) = two_ranges(&mut buf, 4..10, 0..4);
+            assert_eq!(a, &[4, 5, 6, 7, 8, 9]);
+            assert_eq!(b, &[0, 1, 2, 3]);
+        }
+
+        let write_varint = |out: &mut Vec<u8>, mut v: u64| loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        };
+        let wrap_segmented = |filter_id: u64, payload: &[u8]| {
+            let entry = crate::encode_with(&[] as &[u8], payload, crate::Options::level(1));
+            let mut delta = vec![FILTER_BYTE, u8::try_from(filter_id).unwrap()];
+            write_varint(&mut delta, ((payload.len() as u64) << 5) | (crate::LAYOUT_SEGMENTED << 2) | 0b10);
+            delta.push(16); // 64 KiB
+            write_varint(&mut delta, 0);
+            write_varint(&mut delta, (((entry.len() + 1) as u64) << 2) | crate::LAYOUT_SEGMENTED);
+            write_varint(&mut delta, 1);
+            write_varint(&mut delta, crate::LAYOUT_SEGMENTED);
+            delta.push(0); // base slice len = 0
+            delta.extend_from_slice(&entry);
+            delta
+        };
+
+        // 1. ELF unwind (`ELF_TABLES`): 12-byte `.eh_frame_hdr` at `hdr..hdr+12` touching
+        //    `.eh_frame` at `hdr+12..hdr+64` -> `u.table == frames.0` (0-entry clamped table).
+        let mut elf = vec![0u8; 4096];
+        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        elf[0x12..0x14].copy_from_slice(&62u16.to_le_bytes());
+        elf[0x28..0x30].copy_from_slice(&0x40u64.to_le_bytes());
+        elf[0x3a..0x3c].copy_from_slice(&64u16.to_le_bytes());
+        elf[0x3c..0x3e].copy_from_slice(&4u16.to_le_bytes());
+        elf[0x3e..0x40].copy_from_slice(&3u16.to_le_bytes());
+        let names_off = 0x200usize;
+        let names = b"\0.eh_frame_hdr\0.eh_frame\0";
+        elf[names_off..names_off + names.len()].copy_from_slice(names);
+        let hdr_off = 0x300usize;
+        let frames_off = hdr_off + 12;
+        // Section 1: `.eh_frame_hdr` (12 bytes)
+        let sh1 = 0x40 + 64;
+        elf[sh1..sh1 + 4].copy_from_slice(&1u32.to_le_bytes());
+        elf[sh1 + 4..sh1 + 8].copy_from_slice(&1u32.to_le_bytes());
+        elf[sh1 + 0x10..sh1 + 0x18].copy_from_slice(&0x1000u64.to_le_bytes());
+        elf[sh1 + 0x18..sh1 + 0x20].copy_from_slice(&(hdr_off as u64).to_le_bytes());
+        elf[sh1 + 0x20..sh1 + 0x28].copy_from_slice(&12u64.to_le_bytes());
+        // Section 2: `.eh_frame` starting right at `hdr_off + 12` (64 bytes)
+        let sh2 = 0x40 + 128;
+        elf[sh2..sh2 + 4].copy_from_slice(&15u32.to_le_bytes());
+        elf[sh2 + 4..sh2 + 8].copy_from_slice(&1u32.to_le_bytes());
+        elf[sh2 + 0x10..sh2 + 0x18].copy_from_slice(&0x100cu64.to_le_bytes());
+        elf[sh2 + 0x18..sh2 + 0x20].copy_from_slice(&(frames_off as u64).to_le_bytes());
+        elf[sh2 + 0x20..sh2 + 0x28].copy_from_slice(&64u64.to_le_bytes());
+        // Section 3: `.shstrtab`
+        let sh3 = 0x40 + 192;
+        elf[sh3 + 4..sh3 + 8].copy_from_slice(&3u32.to_le_bytes());
+        elf[sh3 + 0x18..sh3 + 0x20].copy_from_slice(&(names_off as u64).to_le_bytes());
+        elf[sh3 + 0x20..sh3 + 0x28].copy_from_slice(&(names.len() as u64).to_le_bytes());
+        elf[hdr_off..hdr_off + 4].copy_from_slice(&[1, 0x1b, 0x03, 0x3b]);
+
+        let u = unwind_tables(&elf[..]).expect("ELF unwind tables recognized");
+        assert_eq!((u.table, u.entries, u.frames), (frames_off, 0, (frames_off, frames_off + 64)));
+        let elf_delta = wrap_segmented(ELF_TABLES, &elf);
+        assert_eq!(crate::decode(&[] as &[u8], &elf_delta).unwrap(), elf);
+        #[cfg(feature = "std")]
+        {
+            let mut out = Vec::new();
+            crate::decode_stream_mut(&mut [], &elf_delta[..], &mut out, crate::DecodeOptions::default().threads(1)).unwrap();
+            assert_eq!(out, elf);
+        }
+
+        // 2. Mach-O unwind (`MACHO_TABLES`): empty `__unwind_info` (`0x200..0x200`) at the start
+        //    of nonempty `__eh_frame` (`0x200..0x240`).
+        let mut macho = vec![0u8; 4096];
+        macho[0..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+        macho[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes());
+        macho[16..20].copy_from_slice(&1u32.to_le_bytes()); // ncmds = 1
+        let cmd_len = 72u32 + 2 * 80;
+        macho[20..24].copy_from_slice(&cmd_len.to_le_bytes()); // sizeofcmds
+        macho[32..36].copy_from_slice(&0x19u32.to_le_bytes()); // LC_SEGMENT_64
+        macho[36..40].copy_from_slice(&cmd_len.to_le_bytes());
+        macho[40..46].copy_from_slice(b"__TEXT");
+        macho[56..64].copy_from_slice(&0x1_0000_0000u64.to_le_bytes()); // vmaddr
+        macho[96..100].copy_from_slice(&2u32.to_le_bytes()); // nsects = 2
+        // Section 0: `__unwind_info`, offset = 0x200, size = 0.
+        let s0 = 32 + 72;
+        macho[s0..s0 + 13].copy_from_slice(b"__unwind_info");
+        macho[s0 + 16..s0 + 22].copy_from_slice(b"__TEXT");
+        macho[s0 + 40..s0 + 48].copy_from_slice(&0u64.to_le_bytes());
+        macho[s0 + 48..s0 + 52].copy_from_slice(&0x200u32.to_le_bytes());
+        // Section 1: `__eh_frame`, offset = 0x200, size = 64.
+        let s1 = s0 + 80;
+        macho[s1..s1 + 10].copy_from_slice(b"__eh_frame");
+        macho[s1 + 16..s1 + 22].copy_from_slice(b"__TEXT");
+        macho[s1 + 32..s1 + 40].copy_from_slice(&0x1_0000_0200u64.to_le_bytes());
+        macho[s1 + 40..s1 + 48].copy_from_slice(&64u64.to_le_bytes());
+        macho[s1 + 48..s1 + 52].copy_from_slice(&0x200u32.to_le_bytes());
+
+        let m = macho_unwind_tables(&macho[..]).expect("Mach-O unwind tables recognized");
+        assert_eq!(m.info, (0x200, 0x200));
+        assert_eq!(m.frames, Some((0x200, 0x240, 0x1_0000_0200)));
+        let macho_delta = wrap_segmented(MACHO_TABLES, &macho);
+        assert_eq!(crate::decode(&[] as &[u8], &macho_delta).unwrap(), macho);
+        #[cfg(feature = "std")]
+        {
+            let mut out = Vec::new();
+            crate::decode_stream_mut(&mut [], &macho_delta[..], &mut out, crate::DecodeOptions::default().threads(1)).unwrap();
+            assert_eq!(out, macho);
+        }
+    }
+
+    /// `pe_unwind_in` and `pe_info` must not overflow 32-bit `usize` arithmetic when operating on
+    /// a short streamed tail slice whose logical file origin `at` is near `usize::MAX`
+    /// (council r23, Astra F5).
+    #[test]
+    fn pe_unwind_in_near_usize_max_origin_does_not_overflow() {
+        let rva_base = 0x1000u32;
+        let make_layout = |origin: usize| PeLayout {
+            sections: vec![PeSection { address: rva_base, raw: origin, raw_size: 256, code: false }],
+            pdata: (origin + 244, origin + 256),
+            fixed: vec![(0, 64), (origin + 244, origin + 256)],
+            span: (origin, origin + 256),
+        };
+
+        // Case 1: record at `o = origin + 240`, `codes = 255` -> relative body length is 516,
+        // so `o + body` would overflow `usize` if formed before `layout.at` when `origin` is
+        // `usize::MAX - 256` (on both 32-bit and 64-bit).
+        for origin in [u32::MAX as usize - 256, usize::MAX - 256] {
+            let layout = make_layout(origin);
+            let mut tail1 = vec![0u8; 256];
+            tail1[244..248].copy_from_slice(&0x2000u32.to_le_bytes()); // begin
+            tail1[248..252].copy_from_slice(&0x2010u32.to_le_bytes()); // end
+            tail1[252..256].copy_from_slice(&(rva_base + 240).to_le_bytes()); // unwind RVA -> o = origin + 240
+            tail1[240] = 1; // version 1, flags 0
+            tail1[242] = 255; // codes = 255 -> body = 516
+            let before1 = tail1.clone();
+            assert_eq!(pe_unwind_in(&mut tail1, origin, &layout, (false, false), 256), Ok(true));
+            assert_eq!(tail1, before1);
+        }
+
+        // Case 2: valid unwind record + `FuncInfo` whose 8-byte unwind map ends at `origin + 244`
+        // (`u32::MAX - 12`, which is `usize::MAX - 12` on 32-bit, within 23 bytes of `usize::MAX`),
+        // exercising `n.saturating_add(m.1 - m.0)` in `pe_info` without `Pieces::key` saturating.
+        let origin = u32::MAX as usize - 256;
+        let layout = make_layout(origin);
+        let mut tail2 = vec![0u8; 256];
+        // .pdata entry at 244..256 pointing to unwind record at offset 0 (`rva_base`).
+        tail2[244..248].copy_from_slice(&0x3000u32.to_le_bytes()); // function begin
+        tail2[248..252].copy_from_slice(&0x3100u32.to_le_bytes()); // function end
+        tail2[252..256].copy_from_slice(&rva_base.to_le_bytes()); // unwind record at offset 0
+        // Unwind record at 0..12: flags = 1 (EHANDLER -> extra = 8), codes = 0, FuncInfo RVA at +8.
+        tail2[0] = (1 << 3) | 1;
+        tail2[4..8].copy_from_slice(&0x4000u32.to_le_bytes()); // handler RVA
+        tail2[8..12].copy_from_slice(&(rva_base + 64).to_le_bytes()); // FuncInfo RVA -> offset 64
+        // FuncInfo at 64..104: magic 0x1993_0522, 1 unwind-map entry at offset 236..244 (`origin + 236..origin + 244`).
+        tail2[64..68].copy_from_slice(&0x1993_0522u32.to_le_bytes());
+        tail2[68..72].copy_from_slice(&1u32.to_le_bytes()); // unwind map count = 1
+        tail2[72..76].copy_from_slice(&(rva_base + 236).to_le_bytes()); // unwind map RVA -> offset 236..244
+        // Unwind map entry at 236..244 (action at +4 = 0x3080).
+        tail2[240..244].copy_from_slice(&0x3080u32.to_le_bytes());
+
+        let orig2 = tail2.clone();
+        assert_eq!(pe_unwind_in(&mut tail2, origin, &layout, (true, false), 256), Ok(true));
+        assert_ne!(tail2, orig2, "FuncInfo and map should be rewritten");
+        assert_eq!(pe_unwind_in(&mut tail2, origin, &layout, (false, false), 256), Ok(true));
+        assert_eq!(tail2, orig2, "forward + inverse round-trip near u32::MAX / 32-bit usize::MAX must match");
     }
 }

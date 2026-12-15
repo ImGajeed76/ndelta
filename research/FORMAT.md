@@ -2319,11 +2319,14 @@ command shorter than 8 bytes or ending past them ends the walk) give, through `L
 commands (0x19, at least 72 bytes): the base address `B`, `vmaddr` (u64 at +24) of the first
 segment named `__TEXT` (16 bytes at +8, NUL-padded), and, among each command's sections
 (count u32 at +64, at most `(cmdsize - 72) / 80`, 80 bytes each from +72), the first of
-segment `__TEXT` (16 bytes at +16) named `__unwind_info` and the first named `__eh_frame` (16
-bytes at +0): `addr` u64 at +32, file range from `offset` (u32 at +48) over `size` (u64 at
-+40). Each of the two found must lie within the file at or after the load commands (and every
-field read must lie in the file), a `__unwind_info` and `B` are needed, else the image stays
-as it is; an `__eh_frame` overlapping `__unwind_info` is left out.
+segment `__TEXT` (16 bytes at +16) named `__unwind_info`, the first named `__eh_frame`, and
+the first named `__gcc_except_tab` (16 bytes at +0): `addr` u64 at +32, file range from
+`offset` (u32 at +48) over `size` (u64 at +40). Each of the three found must lie within the
+file at or after the load commands (and every field read must lie in the file), a
+`__unwind_info` and `B` are needed, else the image stays as it is (even though
+`__gcc_except_tab` is not rewritten by filter 12); an `__eh_frame` overlapping `__unwind_info`
+is left out, and for call-site tables a `__gcc_except_tab` overlapping `__unwind_info` or any
+kept `__eh_frame` is left out.
 
 `__unwind_info` (offsets from its start, u32 fields): if its version (at 0) is 1 and its
 first-level index (offset at 20, count `c` at 24, 12-byte entries: function offset, page

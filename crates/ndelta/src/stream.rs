@@ -1325,6 +1325,7 @@ std::thread_local! {
     static TEST_WORKER_PANIC: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
     static TEST_UNDO_STATS: core::cell::Cell<(usize, Option<bool>)> = const { core::cell::Cell::new((0, None)) };
     static TEST_HOLD_SEGMENT: core::cell::Cell<Option<(usize, usize)>> = const { core::cell::Cell::new(None) };
+    static TEST_HOLD_REACHED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
 /// Decodes the segments `parts` of `size` bytes of filtered data against `base` (filtered),
@@ -1333,7 +1334,7 @@ std::thread_local! {
 /// data comes are undone on all of it at the end. With `sign`, the workers hash the pages of
 /// the segments they decode, and the pages the undoing changes are hashed again as written.
 #[allow(clippy::too_many_lines)]
-#[allow(clippy::disallowed_methods)] // one a segment in flight (as far ahead as the threads), and `held` within the room made just before
+#[allow(clippy::disallowed_methods)] // one a segment in flight (as far ahead as the threads), `plan_seen` (at most 32), and `held` within the room made just before
 fn undo_in_order(
     base: &[u8],
     choice: filter::Choice,
@@ -1348,10 +1349,11 @@ fn undo_in_order(
         choice.filter & filter::ARM64_CODE == 0
             && matches!(filter::table_filter(choice.filter), 0 | filter::ELF_RELA | filter::PE_TABLES | filter::ELF_TABLES | filter::MACHO_TABLES | filter::PE_UNWIND)
     });
-    let work = parts.iter().map(|&(_, layout, body, units)| {
-        crate::segment_work(layout, body, units.saturating_mul(segment)) + hash_work(sign, units.saturating_mul(segment))
+    let work = parts.iter().fold(0u64, |acc, &(_, layout, body, units)| {
+        let bytes = units.saturating_mul(segment);
+        acc.saturating_add(crate::segment_work(layout, body, bytes)).saturating_add(hash_work(sign, bytes))
     });
-    let mut threads = crate::decode_threads(parts.len(), (parts.len(), work.sum()));
+    let mut threads = crate::decode_threads(parts.len(), (parts.len(), work));
     let mut ahead = decode_ahead(threads, segment);
     // The longest segment.
     let widest = parts.iter().map(|p| p.3).max().unwrap_or(0).saturating_mul(segment).min(size);
@@ -1383,13 +1385,20 @@ fn undo_in_order(
     let mut plan_seen = Vec::new();
     let mut need = Some(0usize);
     #[cfg(test)]
-    let (mut plan_calls, ready_count) = (0usize, core::sync::atomic::AtomicUsize::new(0));
+    let (mut plan_calls, ready_count, hold_reached) = (
+        0usize,
+        core::sync::atomic::AtomicUsize::new(0),
+        core::sync::atomic::AtomicBool::new(false),
+    );
     #[cfg(test)]
-    TEST_UNDO_STATS.set((0, None));
+    {
+        TEST_UNDO_STATS.set((0, None));
+        TEST_HOLD_REACHED.set(false);
+    }
     let (mut held, mut held_at, mut next) = (Vec::new(), 0, 0);
     let (jobs, queue) = mpsc::channel::<usize>();
     let queue = Mutex::new(queue);
-    std::thread::scope(|scope| -> io::Result<()> {
+    let scope_res = std::thread::scope(|scope| -> io::Result<()> {
         // Dropped on any return, which ends the workers.
         let jobs = jobs;
         let (results, decoded) = mpsc::channel();
@@ -1402,9 +1411,10 @@ fn undo_in_order(
             invalid(earlier.unwrap_or(e))
         };
         'segments: while next < parts.len() {
-            // On this thread once one is left, but never while segments are with a worker: those
-            // are taken below first.
-            if threads == 1 && decoding == 0 {
+            // On this thread once one is left, or while planning under a memory limit so non-header
+            // segments are never decoded before `undo_hold` is acquired, but never while segments
+            // are with a worker: those are taken below first.
+            if (threads == 1 || (lim.limited() && plan.is_none())) && decoding == 0 {
                 let k = order.pop_front().ok_or_else(|| invalid(Error::Corrupt))?;
                 let part = decode(k).map_err(|e| first_fault(k, e, &ready, next))?;
                 ready.insert(k, part);
@@ -1418,7 +1428,8 @@ fn undo_in_order(
                         let (queue, results, decode) = (&queue, results.clone(), &decode);
                         let asked = crate::asked();
                         #[cfg(test)]
-                        let (panic_on, hold_seg, ready_count) = (TEST_WORKER_PANIC.get(), TEST_HOLD_SEGMENT.get(), &ready_count);
+                        let (panic_on, hold_seg, ready_count, hold_reached) =
+                            (TEST_WORKER_PANIC.get(), TEST_HOLD_SEGMENT.get(), &ready_count, &hold_reached);
                         let spawned = std::thread::Builder::new().spawn_scoped(scope, move || {
                             let _guard = PanicGuard(&results);
                             let _threads = crate::ThreadsScope::new(asked);
@@ -1434,6 +1445,9 @@ fn undo_in_order(
                                             && std::time::Instant::now() < deadline
                                         {
                                             std::thread::sleep(std::time::Duration::from_millis(1));
+                                        }
+                                        if ready_count.load(core::sync::atomic::Ordering::Acquire) >= wait_for {
+                                            hold_reached.store(true, core::sync::atomic::Ordering::Release);
                                         }
                                     }
                                 }
@@ -1497,16 +1511,10 @@ fn undo_in_order(
                     // span with a segment after it ([`filter::Undo::span`]) where a segment's
                     // room does not hold them (reserved once, the segment's buffer still held).
                     Some(u) if lim.limited() => {
-                        // The segments in flight finish first: a take beside the hold would
-                        // wait for it forever. Archive entries, which hold memory of their
-                        // own, are then decoded one at a time, on this thread.
-                        while decoding > 0 {
-                            let Some((k, part)) = decoded.recv().map_err(|_| invalid(Error::Corrupt))? else {
-                                return Err(invalid(Error::Corrupt));
-                            };
-                            decoding -= 1;
-                            ready.insert(k, part.map_err(|e| first_fault(k, e, &ready, next))?);
-                        }
+                        // With a memory limit, header segments decoded sequentially on this
+                        // thread, so no worker is in flight before `undo_hold` is acquired.
+                        // Archive entries, which hold memory of their own, stay on this thread.
+                        debug_assert_eq!(decoding, 0);
                         if parts.iter().any(|p| p.1 == crate::LAYOUT_SEGMENTED) {
                             threads = 1;
                         }
@@ -1536,7 +1544,13 @@ fn undo_in_order(
                 next += 1;
                 if let Some(undo) = undo {
                     let adv_lim = undo_hold.get().map_or(lim, |h| h.lim(lim.out));
-                    let done = undo.advance(&mut held, held_at, size, adv_lim).map_err(invalid)?.min(held_at + held.len()) - held_at;
+                    let done = {
+                        let _working = starter.enter();
+                        undo.advance(&mut held, held_at, size, adv_lim)
+                    }
+                    .map_err(invalid)?
+                    .min(held_at + held.len())
+                        - held_at;
                     if let Some(sign) = sign {
                         sign.forget(undo.changed.clone());
                     }
@@ -1556,7 +1570,10 @@ fn undo_in_order(
             }
         }
         Ok(())
-    })?;
+    });
+    #[cfg(test)]
+    TEST_HOLD_REACHED.set(hold_reached.load(core::sync::atomic::Ordering::Acquire));
+    scope_res?;
     drop(undo_hold);
     match plan {
         Some(None) => {
@@ -1746,7 +1763,7 @@ fn decode_stream_signed(
 
 /// The hashing of `sign` on `len` bytes, in nanoseconds of one core, as [`crate::segment_work`].
 fn hash_work(sign: Option<&Signing>, len: usize) -> u64 {
-    sign.map_or(0, |_| crate::codesign::HASH_WORK * len as u64 / 1000)
+    sign.map_or(0, |_| crate::codesign::HASH_WORK.saturating_mul(len as u64) / 1000)
 }
 
 /// How many segments of `segment` bytes `threads` threads decode ahead of the writing: a
@@ -1773,11 +1790,11 @@ fn read_ahead<'a>(
     sign: Option<&Signing>,
 ) -> (VecDeque<Segment<'a>>, u64, Option<io::Error>) {
     let cap = if crate::asked_threads() == 0 { crate::decode_thread_cap(segments) } else { 1 };
-    let (mut first, mut work) = (VecDeque::new(), 0);
+    let (mut first, mut work) = (VecDeque::new(), 0u64);
     while cap > 1 && first.len() < segments.min(2 * cap) {
         match next() {
             Ok(Some(job)) => {
-                work += crate::segment_work(job.1, &job.2, job.3) + hash_work(sign, job.3);
+                work = work.saturating_add(crate::segment_work(job.1, &job.2, job.3)).saturating_add(hash_work(sign, job.3));
                 first.push_back(job);
             }
             Ok(None) => break,
@@ -2780,23 +2797,32 @@ mod tests {
             let (calls, incremental) = TEST_UNDO_STATS.get();
             assert_eq!(incremental, Some(true), "threads={threads} hold={hold:?} must keep incremental undo");
             assert_eq!(calls, 3, "threads={threads} hold={hold:?} must plan only on segments 0, 39, 38");
+            if hold.is_some() {
+                assert!(TEST_HOLD_REACHED.get(), "controlled worker hold must observe its threshold");
+            }
         }
     }
 
-    /// `undo_in_order` planning at the 32-segment boundary must produce the exact same
-    /// incremental vs whole-output decision — and therefore the exact same `max_memory` outcome —
-    /// across thread counts and controlled worker completion orders (council r22, Astra F2).
+    /// `undo_in_order` planning at the 32-segment boundary and `undo_hold` memory-limit checks
+    /// must produce identical outcomes across thread counts and worker completion orders
+    /// (council r22 Astra F2; council r23 Neon F1 / Astra F3 / Opus E1 / Astra B3).
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn undo_in_order_memory_limit_independent_of_worker_order() {
         const SEG: usize = 65_536;
         const N_RELA: usize = 512;
         const N_DATA: usize = 512;
         const N_SHDR: usize = N_RELA + N_DATA + 1;
-        // Budget between single-segment room (65,600 B) and incremental undo's hold (90,200 B):
-        // incremental undo fails with `TooLarge`, while whole-output fallback succeeds.
-        const BUDGET: usize = 81_920;
+        // Incremental undo hold is 90,200 B (24,576 RELA + 65,624 span); each archive-entry
+        // segment charges `room(65_536) = 65_600` B.
+        // - 81,920 B: below hold -> incremental fails `TooLarge`, whole-output fallback succeeds.
+        // - 131,072 B: in [90,200, 155,800) -> hold succeeds, part 2 inside hold fails `TooLarge`.
+        // - 155,800 B: exact inclusive boundary (`90,200 + 65,600`) -> incremental succeeds.
+        const BUDGET_BELOW_HOLD: usize = 81_920;
+        const BUDGET_IN_WINDOW: usize = 131_072;
+        const BUDGET_EXACT_FIT: usize = 155_800;
 
-        let build = |name_segs: usize| {
+        let build = |name_segs: usize, corrupt_seg2: bool| {
             let segs = 3 + name_segs;
             let mut elf = vec![0u8; segs * SEG];
             elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
@@ -2845,54 +2871,265 @@ mod tests {
                 write_varint(&mut delta, word);
                 write_varint(&mut delta, 1);
                 write_varint(&mut delta, 2);
-                delta.extend_from_slice(&[0x00, 0x05, 0x00, 0x0c, 0x00, 0x00]);
+                if corrupt_seg2 && k == 2 {
+                    delta.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+                } else {
+                    delta.extend_from_slice(&[0x00, 0x05, 0x00, 0x0c, 0x00, 0x00]);
+                }
                 delta.extend_from_slice(&elf[k * SEG..(k + 1) * SEG]);
             }
             (delta, data_base)
         };
 
-        // Case A: 30 name segments -> 32 needed header segments (0, 1, 3..=32). Must keep
-        // incremental undo and return `Error::TooLarge` on 1, 2, and 8 threads even when
-        // segment 3 is delayed until all 32 other segments (including unrelated part 2) finish.
-        let (delta32, _) = build(30);
-        for (threads, hold) in [(1, None), (2, None), (2, Some((3, 32))), (8, Some((3, 32)))] {
+        let (delta32, data_base32) = build(30, false);
+        let expected32 = crate::decode(&[] as &[u8], &delta32).unwrap();
+        assert_eq!(u64::from_le_bytes(expected32[data_base32..data_base32 + 8].try_into().unwrap()), 0x1289);
+
+        // Verify controlled worker-order hold actually fires under unlimited parallel planning.
+        {
             let _clear = ClearHold;
-            TEST_HOLD_SEGMENT.set(hold);
+            TEST_HOLD_SEGMENT.set(Some((3, 32)));
+            let mut out = Vec::new();
+            let mut empty_base = Vec::new();
+            decode_stream_mut(&mut empty_base, &delta32[..], &mut out, DecodeOptions::default().threads(8)).unwrap();
+            assert_eq!(out, expected32);
+            assert_eq!(TEST_UNDO_STATS.get(), (32, Some(true)));
+            assert!(TEST_HOLD_REACHED.get(), "segment 3 hold must reach 32 ready segments");
+        }
+
+        // Case A: 30 name segments -> 32 needed header segments (0, 1, 3..=32).
+        // Under both 81,920 B (below hold) and 131,072 B (in [90,200, 155,800)), all thread counts
+        // must fail identically with `TooLarge`; at 155,800 B, all thread counts must succeed.
+        for budget in [BUDGET_BELOW_HOLD, BUDGET_IN_WINDOW] {
+            for threads in [1usize, 2, 8] {
+                let mut out = Vec::new();
+                let mut empty_base = Vec::new();
+                let err = decode_stream_mut(
+                    &mut empty_base,
+                    &delta32[..],
+                    &mut out,
+                    DecodeOptions::default().threads(threads).max_memory(Some(budget)),
+                )
+                .expect_err("must fail with TooLarge across all thread counts");
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(err.get_ref().and_then(|e| e.downcast_ref::<Error>()), Some(&Error::TooLarge));
+                assert_eq!(TEST_UNDO_STATS.get(), (32, Some(true)), "budget={budget} threads={threads}");
+            }
+        }
+        for threads in [1usize, 2, 8] {
+            let mut out = Vec::new();
+            let mut empty_base = Vec::new();
+            let written = decode_stream_mut(
+                &mut empty_base,
+                &delta32[..],
+                &mut out,
+                DecodeOptions::default().threads(threads).max_memory(Some(BUDGET_EXACT_FIT)),
+            )
+            .expect("exact inclusive boundary 155,800 B must succeed on all thread counts");
+            assert_eq!(written, expected32.len() as u64);
+            assert_eq!(out, expected32);
+            assert_eq!(TEST_UNDO_STATS.get(), (32, Some(true)), "threads={threads}");
+        }
+
+        // Corrupt segment 2 at BUDGET_BELOW_HOLD: `undo_hold` fails before segment 2 is decoded on
+        // every thread count, so error kind is `TooLarge` (not `Corrupt`) on 1, 2, and 8 threads.
+        let (delta32_corrupt, _) = build(30, true);
+        for threads in [1usize, 2, 8] {
             let mut out = Vec::new();
             let mut empty_base = Vec::new();
             let err = decode_stream_mut(
                 &mut empty_base,
-                &delta32[..],
+                &delta32_corrupt[..],
                 &mut out,
-                DecodeOptions::default().threads(threads).max_memory(Some(BUDGET)),
+                DecodeOptions::default().threads(threads).max_memory(Some(BUDGET_BELOW_HOLD)),
             )
-            .expect_err("32 needed header segments must fail with TooLarge under 81,920 B budget");
+            .expect_err("hold rejection must precede decoding segment 2");
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-            assert_eq!(err.get_ref().and_then(|e| e.downcast_ref::<Error>()), Some(&Error::TooLarge));
-            assert_eq!(TEST_UNDO_STATS.get(), (32, Some(true)), "threads={threads} hold={hold:?}");
+            assert_eq!(
+                err.get_ref().and_then(|e| e.downcast_ref::<Error>()),
+                Some(&Error::TooLarge),
+                "threads={threads} must report TooLarge like 1 thread"
+            );
         }
 
         // Case B: 31 name segments -> 33 needed header segments (0, 1, 3..=33). Must hit the
         // 32-segment cap, fall back to whole-output undo, and succeed identically on 1, 2, and 8
-        // threads even when segment 1 is held until every other segment (0, 2, 3..=33) is ready.
-        let (delta33, data_base) = build(31);
+        // threads.
+        let (delta33, data_base) = build(31, false);
         let expected = crate::decode(&[] as &[u8], &delta33).unwrap();
         assert_eq!(u64::from_le_bytes(expected[data_base..data_base + 8].try_into().unwrap()), 0x1289);
-        for (threads, hold) in [(1, None), (2, None), (2, Some((1, 33))), (8, Some((1, 33)))] {
+        {
             let _clear = ClearHold;
-            TEST_HOLD_SEGMENT.set(hold);
+            TEST_HOLD_SEGMENT.set(Some((1, 33)));
+            let mut out = Vec::new();
+            let mut empty_base = Vec::new();
+            decode_stream_mut(&mut empty_base, &delta33[..], &mut out, DecodeOptions::default().threads(8)).unwrap();
+            assert_eq!(out, expected);
+            assert_eq!(TEST_UNDO_STATS.get(), (32, Some(false)));
+            assert!(TEST_HOLD_REACHED.get(), "segment 1 hold must reach 33 ready segments");
+        }
+        for threads in [1usize, 2, 8] {
             let mut out = Vec::new();
             let mut empty_base = Vec::new();
             let written = decode_stream_mut(
                 &mut empty_base,
                 &delta33[..],
                 &mut out,
-                DecodeOptions::default().threads(threads).max_memory(Some(BUDGET)),
+                DecodeOptions::default().threads(threads).max_memory(Some(BUDGET_BELOW_HOLD)),
             )
             .expect("33 needed header segments must fall back to whole-output undo and succeed");
             assert_eq!(written, expected.len() as u64);
             assert_eq!(out, expected);
-            assert_eq!(TEST_UNDO_STATS.get(), (32, Some(false)), "threads={threads} hold={hold:?}");
+            assert_eq!(TEST_UNDO_STATS.get(), (32, Some(false)), "threads={threads}");
+        }
+    }
+
+    /// Ordinary multi-segment `PE_TABLES` deltas with `LAYOUT_SEPARATED` segments must also
+    /// honour `DecodeOptions::max_memory` single-thread equivalence across 1, 2, and 8 threads
+    /// (council r23, Neon F1 Reproducers A & B).
+    #[test]
+    fn undo_in_order_pe_separated_memory_limit_matches_one_thread() {
+        const SEG: usize = 65_536;
+        const PDATA_LEN: u32 = 40_008; // 3,334 * 12 bytes -> undo_hold = 40_008 + 64 + 65_536 = 105_608
+
+        let build_pe = |segs: usize, sep_seg: usize| {
+            let mut pe = vec![0u8; segs * SEG];
+            pe[0..2].copy_from_slice(b"MZ");
+            pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+            let p = 0x80usize;
+            pe[p..p + 4].copy_from_slice(b"PE\0\0");
+            pe[p + 4..p + 6].copy_from_slice(&0x8664u16.to_le_bytes()); // AMD64
+            pe[p + 6..p + 8].copy_from_slice(&1u16.to_le_bytes()); // 1 section
+            pe[p + 20..p + 22].copy_from_slice(&240u16.to_le_bytes()); // standard PE32+ optional header
+            let opt = p + 24;
+            pe[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+            pe[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+            // Data directory 3 (.pdata): RVA = 0x20000, size = PDATA_LEN.
+            pe[opt + 136..opt + 140].copy_from_slice(&0x20000u32.to_le_bytes());
+            pe[opt + 140..opt + 144].copy_from_slice(&PDATA_LEN.to_le_bytes());
+            // Section 0: virtual 0x20000, size PDATA_LEN, raw = 2 * SEG.
+            let sh = opt + 240;
+            pe[sh + 8..sh + 12].copy_from_slice(&PDATA_LEN.to_le_bytes());
+            pe[sh + 12..sh + 16].copy_from_slice(&0x20000u32.to_le_bytes());
+            pe[sh + 16..sh + 20].copy_from_slice(&PDATA_LEN.to_le_bytes());
+            pe[sh + 20..sh + 24].copy_from_slice(&u32::try_from(2 * SEG).unwrap().to_le_bytes());
+            // Non-trivial .pdata entries so undo rewrites bytes.
+            pe[2 * SEG..2 * SEG + 4].copy_from_slice(&1u32.to_le_bytes());
+            pe[2 * SEG + 12..2 * SEG + 16].copy_from_slice(&2u32.to_le_bytes());
+
+            // Fill the separated segment with i.i.d. 5-bit bytes so level 4 emits
+            // `LAYOUT_SEPARATED` (`LiteralMode::Raw`) with 65,536 literals (`lim.take(65_536)`).
+            let sep_bytes: Vec<u8> = noise(SEG, 77).into_iter().map(|b| b & 31).collect();
+            pe[sep_seg * SEG..(sep_seg + 1) * SEG].copy_from_slice(&sep_bytes);
+
+            let mut delta = vec![filter::FILTER_BYTE, u8::try_from(filter::PE_TABLES).unwrap()];
+            segmented_header(&mut delta, 0, pe.len() as u64);
+            delta.push(16); // 64 KiB
+            for k in 0..segs {
+                let seg = &pe[k * SEG..(k + 1) * SEG];
+                let level = if k == sep_seg { 4 } else { 1 };
+                let encoded = crate::encode_with(&[] as &[u8], seg, Options::level(level));
+                assert_eq!(encoded[0] & 3, 0b10);
+                let (head, used) = crate::read_varint(&encoded).unwrap();
+                let (layout, _) = crate::parse_header(head);
+                let body = &encoded[used..];
+                if k == sep_seg {
+                    assert_eq!(layout, crate::LAYOUT_SEPARATED);
+                    let (lhead, _) = crate::read_varint(body).unwrap();
+                    let lit_count = lhead >> crate::codec::MODE_BITS;
+                    assert!(lit_count > 60_000 && lit_count <= SEG as u64, "lit_count={lit_count}");
+                } else {
+                    assert_ne!(layout, crate::LAYOUT_SEPARATED);
+                    assert_ne!(layout, crate::LAYOUT_SEGMENTED);
+                }
+                write_varint(&mut delta, 0);
+                write_varint(&mut delta, ((body.len() as u64) << 2) | layout);
+                delta.extend_from_slice(body);
+            }
+            delta
+        };
+
+        // Reproducer A (3 segments, seg 1 separated) and Reproducer B (5 segments, seg 4 separated):
+        // undo_hold = 105,608 B; separated literals = 65,536 B; sum = 171,144 B.
+        for (segs, sep_seg) in [(3usize, 1usize), (5, 4)] {
+            let delta = build_pe(segs, sep_seg);
+            let expected = crate::decode(&[] as &[u8], &delta).unwrap();
+            assert_eq!(u32::from_le_bytes(expected[2 * SEG + 12..2 * SEG + 16].try_into().unwrap()), 3);
+
+            // Budget 150,000 B < 171,144 B: must fail with TooLarge on 1, 2, and 8 threads.
+            for threads in [1usize, 2, 8] {
+                let mut out = Vec::new();
+                let err = decode_stream_mut(
+                    &mut [],
+                    &delta[..],
+                    &mut out,
+                    DecodeOptions::default().threads(threads).max_memory(Some(150_000)),
+                )
+                .expect_err("separated segment under undo_hold must fail with TooLarge");
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(err.get_ref().and_then(|e| e.downcast_ref::<Error>()), Some(&Error::TooLarge));
+            }
+
+            // Budget 171,144 B (exact fit): must succeed on 1, 2, and 8 threads.
+            for threads in [1usize, 2, 8] {
+                let mut out = Vec::new();
+                let written = decode_stream_mut(
+                    &mut [],
+                    &delta[..],
+                    &mut out,
+                    DecodeOptions::default().threads(threads).max_memory(Some(171_144)),
+                )
+                .expect("exact inclusive boundary 171,144 B must succeed");
+                assert_eq!(written, expected.len() as u64);
+                assert_eq!(out, expected);
+            }
+        }
+    }
+
+    /// Decode work and time estimators must saturate rather than overflowing `u64` on large
+    /// declared lengths (including 64-bit `new_len` up to `2^59 - 1`, council r23, Astra F4).
+    #[test]
+    fn decode_work_estimators_saturate_without_overflow() {
+        let huge = usize::MAX;
+        let past_inline_cap = usize::try_from(u64::MAX / 113 + 1).unwrap_or(usize::MAX);
+        for len in [past_inline_cap, huge] {
+            for layout in [crate::LAYOUT_INLINE, crate::LAYOUT_SEPARATED, crate::LAYOUT_FAST] {
+                let _ = crate::segment_work(layout, &[], len);
+                let _ = crate::segment_time(layout, &[], len);
+            }
+            let _ = crate::delta_work(&[], 0, len);
+        }
+        // Signed `hash_work` saturates cleanly too.
+        let sign = Signing::new(&[], 0).unwrap();
+        assert_eq!(hash_work(Some(&sign), huge), (huge as u64).saturating_mul(2700) / 1000);
+
+        // End-to-end 64-bit `decode_stream_mut` with declared `new_len > u64::MAX / 113`: must
+        // return `Err(InvalidData)` cleanly on both explicit 1-thread and auto-thread modes
+        // without panicking in `undo_in_order` or `read_ahead` work estimation.
+        #[cfg(target_pointer_width = "64")]
+        {
+            let huge_len = (u64::MAX / 113) + 65_536;
+            let seg = 1usize << 16;
+            let units = huge_len.div_ceil(seg as u64);
+            let mut delta = vec![filter::FILTER_BYTE, u8::try_from(filter::PE_TABLES).unwrap()];
+            segmented_header(&mut delta, 0, huge_len);
+            delta.push(16);
+            // Single entry covering `units` units with empty body.
+            write_varint(&mut delta, 0);
+            write_varint(&mut delta, 2); // LAYOUT_SEGMENTED, 0-byte body
+            write_varint(&mut delta, units);
+            write_varint(&mut delta, 2);
+
+            for threads in [0usize, 1] {
+                let err = decode_stream_mut(
+                    &mut [],
+                    &delta[..],
+                    io::sink(),
+                    DecodeOptions::default().threads(threads).max_memory(Some(1 << 20)),
+                )
+                .expect_err("huge declared length must fail cleanly without overflow");
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            }
         }
     }
 }

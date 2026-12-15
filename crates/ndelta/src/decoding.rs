@@ -197,7 +197,9 @@ fn decode_segmented(base: &[u8], data: &[u8], new_len: usize, mut out: Vec<u8>, 
         places.push(sync::Lock::new(Some(place)));
         rest = after;
     }
-    let work = parts.iter().map(|&(_, layout, body, units)| segment_work(layout, body, units.saturating_mul(segment))).sum();
+    let work = parts
+        .iter()
+        .fold(0u64, |acc, &(_, layout, body, units)| acc.saturating_add(segment_work(layout, body, units.saturating_mul(segment))));
     // Archive entries hold memory of their own: inside layers holding some, one at a time.
     let threads = if lim.holding() && parts.iter().any(|p| p.1 == LAYOUT_SEGMENTED) { 1 } else { decode_threads(parts.len(), (parts.len(), work)) };
     let done = parallel(parts.len(), threads, |k| {
