@@ -2139,11 +2139,11 @@ decoder counts, for each rejected candidate, its decoded bytes and input read �
 bit-buffer cursor (including refill look-ahead), xz through each complete block header, LZMA2 chunk,
 block padding, and block check (leaving the cursor at the last completed block through index and
 footer validation), zstd through each block header, raw/RLE/compressed body, content checksum, and
-the failing compressed block's decoded literals — plus, for PNG, the bytes copied when
-materializing a chain of `IDAT` chunks (zero when continuing the previously joined chain, the full
-chain length including any reused tail otherwise). Because refill look-ahead and cache hits depend
-on the decoder, the exact byte count at this refusal boundary is implementation-defined; normal
-inputs stay far below it.
+the failing compressed block's initialized literal and output-scratch buffers (excluding
+sequence-copy slack) — plus, for PNG, the bytes copied when materializing a chain of `IDAT` chunks
+(zero when continuing the previously joined chain, the full chain length including any reused tail
+otherwise). Because refill look-ahead and cache hits depend on the decoder, the exact byte count at
+this refusal boundary is implementation-defined; normal inputs stay far below it.
 
 **Expanded base:** the base followed by the plain texts of its streams, in order.
 
@@ -2258,10 +2258,11 @@ named u64 word becomes its difference from the entry's addend (wrapping), before
 
 **Filter 7 (PE tables)**: filter 2's rewriting of the exception table (if the image has one),
 then the base relocations: data directory 5 of a PE32+ image (`MZ`, `PE\0\0` at the u32 at
-0x3c, optional header magic 0x20b, more than 5 directories; the directory's RVA and size at
-optional header + 152 and + 156), located in the file through the section whose virtual
-range (the larger of its virtual and raw sizes) holds the RVA, cut to that section's raw data
-and the file, and starting no earlier than the end of the section table. Blocks from its
+0x3c, optional header magic 0x20b, optional header size at least 160, more than 5 directories;
+the directory's RVA and size at optional header + 152 and + 156), located in the file through
+the section whose virtual range (the larger of its virtual and raw sizes) holds the RVA, cut
+to that section's raw data and the file, and starting no earlier than the end of the section
+table. Blocks from its
 start: u32 page, u32 block size (at least 8, ending within the directory, else the walk
 stops), then u16 entries to the block's end (a last odd byte stays). Each block's page becomes
 its difference from the previous block's (wrapping, the first from 0); in each entry the low
@@ -2674,9 +2675,10 @@ other kinds by their tag and the contents of the entries they name.
 
 
 **Filter 2's rewriting (`.pdata`; retired as a filter, part of filter 7)**, for data that is an x86-64 PE32+ image (`MZ`, the PE header at the
-u32 at 0x3c reads `PE\0\0` with machine `0x8664`, the optional header magic `0x20b`, and
-at least 4 data directories, the count a u32 at optional header + 108): the exception
-table is data directory 3 (RVA and size, u32 at optional header + 136 and + 140). Its file
+u32 at 0x3c reads `PE\0\0` with machine `0x8664`, the optional header magic `0x20b`, optional
+header size at least 144, and at least 4 data directories, the count a u32 at optional header
++ 108): the exception table is data directory 3 (RVA and size, u32 at optional header + 136
+and + 140). Its file
 range: the first section (40-byte entries after the optional header, whose size is the u16
 at PE header + 20; section count the u16 at PE header + 6) whose virtual address (u32 at
 +12) is at most the RVA and whose `max(virtual size (+8), raw size (+16))` exceeds the

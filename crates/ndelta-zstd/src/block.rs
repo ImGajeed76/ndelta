@@ -31,6 +31,8 @@ pub(crate) struct State {
     ml: Option<SeqTable>,
     reps: [usize; 3],
     pub(crate) literals: Vec<u8>,
+    /// Output scratch zeroed past decoded bytes on a failed compressed block (without `WILD`).
+    pub(crate) zeroed: usize,
     /// The block's sequences (literal length, match length, offset), kept when `record`.
     #[cfg_attr(not(any(test, ndelta_research)), allow(dead_code))] // read by the research walk only
     pub(crate) seqs: Vec<(u32, u32, usize)>,
@@ -39,7 +41,7 @@ pub(crate) struct State {
 
 impl State {
     pub(crate) fn new() -> Self {
-        Self { huffman: None, ll: None, of: None, ml: None, reps: [1, 4, 8], literals: Vec::new(), seqs: Vec::new(), record: false }
+        Self { huffman: None, ll: None, of: None, ml: None, reps: [1, 4, 8], literals: Vec::new(), zeroed: 0, seqs: Vec::new(), record: false }
     }
 
     /// Decodes the compressed block `body`, appending to `out` (whose frame starts at
@@ -52,6 +54,7 @@ impl State {
         limit: usize,
         block_max: usize,
     ) -> Result<(), Fail> {
+        self.zeroed = 0;
         let used = self.read_literals(body)?;
         let block_start = out.len();
         self.sequences(&body[used..], out, start, limit, block_max)?;
@@ -244,6 +247,9 @@ impl State {
             Ok(())
         };
         self.literals.truncate(lit_len);
+        if done.is_err() {
+            self.zeroed = end - at;
+        }
         out.truncate(at);
         done
     }

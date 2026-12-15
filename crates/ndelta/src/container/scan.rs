@@ -1180,4 +1180,34 @@ mod tests {
             assert_eq!(streams_within(&data, xscan, threads, None, &[], usize::MAX).map(|s| s.len()), Err(Error::TooLarge));
         }
     }
+
+    /// Failed zstd compressed-block probes that zero output scratch before failing on the first
+    /// sequence must charge the initialized output scratch (excluding `WILD` slack) to the scan
+    /// walk budget (council r21, Astra E2).
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn zstd_failed_probe_output_scratch_counts_walked() {
+        // Exact 17-byte probe from council r21 Astra E2: 128 KiB window, 0 literals, 4,096
+        // sequences with three RLE tables (symbol 0) that fail immediately on repeat offset 4
+        // after zeroing 131,072 + WILD output bytes.
+        let probe = [0x28u8, 0xb5, 0x2f, 0xfd, 0x00, 0x38, 0x45, 0x00, 0x00, 0x00, 0x90, 0x00, 0x54, 0x00, 0x00, 0x00, 0x01];
+        let (mut oom, mut read, mut out) = (false, 0, Vec::new());
+        assert_eq!(
+            ndelta_zstd::decode_frame_walked(&probe, (1 << 20, 1 << 20), &mut out, (&mut oom, &mut read)),
+            Err(ndelta_zstd::Error::Corrupt)
+        );
+        assert!(!oom);
+        assert_eq!(out.len(), 0);
+        assert_eq!(read, probe.len() + 131_072);
+
+        let zscan = Scan { zstd: true, ..Scan::default() };
+        // 31 repeats charge 31 * 131,089 = 4,063,759 <= 4,202,736 -> Ok(0).
+        let below = probe.repeat(31);
+        // 40 repeats charge 40 * 131,089 = 5,243,560 > 4,205,184 -> Err(Error::TooLarge).
+        let above = probe.repeat(40);
+        for threads in [1, 4] {
+            assert_eq!(streams_within(&below, zscan, threads, None, &[], usize::MAX).map(|s| s.len()), Ok(0));
+            assert_eq!(streams_within(&above, zscan, threads, None, &[], usize::MAX).map(|s| s.len()), Err(Error::TooLarge));
+        }
+    }
 }

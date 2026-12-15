@@ -1298,7 +1298,7 @@ impl filter::Bytes for Decoded<'_> {
     }
 
     fn read<const N: usize>(&self, at: usize) -> Option<[u8; N]> {
-        if at.checked_add(N)? > self.size {
+        if self.missing.get().is_some() || at.checked_add(N)? > self.size {
             return None;
         }
         let mut bytes = [0u8; N];
@@ -1374,6 +1374,7 @@ fn undo_in_order(
     let mut ready = std::collections::BTreeMap::new();
     // `None` while the headers are read; then how the filter is undone (`None`: at the end).
     let mut plan: Option<Option<filter::Undo>> = None;
+    let mut plan_tries = 0usize;
     let (mut held, mut held_at, mut next) = (Vec::new(), 0, 0);
     let (jobs, queue) = mpsc::channel::<usize>();
     let queue = Mutex::new(queue);
@@ -1447,8 +1448,9 @@ fn undo_in_order(
             }
             if plan.is_none() {
                 let view = Decoded { ready: &ready, starts: &starts, size, missing: core::cell::Cell::new(None) };
-                let undo = filter::Undo::plan(choice, &view);
+                let undo = if plan_tries < 32 { filter::Undo::plan(choice, &view) } else { None };
                 if let Some(at) = view.missing.get() {
+                    plan_tries += 1;
                     let k = starts.partition_point(|&s| s <= at) - 1;
                     if let Some(i) = order.iter().position(|&j| j == k) {
                         order.remove(i);
@@ -2573,5 +2575,104 @@ mod tests {
         }));
         assert!(res.is_err(), "undo_in_order writer panic must propagate");
         assert!(base_mut == base, "InPlace must restore base after writer panic");
+    }
+
+    /// Segmented ELF64 Filter 11 + addends undo must short-circuit `Decoded::read` after the
+    /// first missing byte, bound repeated `Undo::plan` retries before falling back to whole-output
+    /// undo, and check table/section overlaps without a quadratic scan (council r21, Astra E1).
+    #[test]
+    fn segmented_elf_undo_plan_bounds_retries_and_overlap_checks() {
+        // 41 x 64 KiB segments (2.56 MiB): ELF64 headers span segments 0..2, RELA + writable
+        // sections live in segment 2, and a 38-segment string table starts at segment 3 with
+        // section headers `0..38` pointing to distinct segments `j * 65536` (> 32 retry cap).
+        const SEG: usize = 65_536;
+        const SEGS: usize = 41;
+        const N_RELA: usize = 512;
+        const N_DATA: usize = 512;
+        const N_SHDR: usize = N_RELA + N_DATA + 1;
+        let mut elf = vec![0u8; SEGS * SEG];
+        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        elf[0x12..0x14].copy_from_slice(&62u16.to_le_bytes()); // x86-64
+        elf[0x28..0x30].copy_from_slice(&64u64.to_le_bytes()); // e_shoff
+        elf[0x3a..0x3c].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        elf[0x3c..0x3e].copy_from_slice(&u16::try_from(N_SHDR).unwrap().to_le_bytes()); // e_shnum
+        elf[0x3e..0x40].copy_from_slice(&u16::try_from(N_SHDR - 1).unwrap().to_le_bytes()); // e_shstrndx
+
+        let rela_base = 2 * SEG;
+        for i in 0..N_RELA {
+            let sh = 64 + i * 64;
+            if i < 38 {
+                elf[sh..sh + 4].copy_from_slice(&u32::try_from(i * SEG).unwrap().to_le_bytes());
+            }
+            elf[sh + 4..sh + 8].copy_from_slice(&4u32.to_le_bytes()); // SHT_RELA
+            elf[sh + 0x18..sh + 0x20].copy_from_slice(&((rela_base + i * 24) as u64).to_le_bytes());
+            elf[sh + 0x20..sh + 0x28].copy_from_slice(&24u64.to_le_bytes());
+            elf[sh + 0x38..sh + 0x40].copy_from_slice(&24u64.to_le_bytes());
+        }
+        let data_base = rela_base + N_RELA * 24;
+        for i in 0..N_DATA {
+            let sh = 64 + (N_RELA + i) * 64;
+            elf[sh + 4..sh + 8].copy_from_slice(&1u32.to_le_bytes()); // SHT_PROGBITS
+            elf[sh + 8..sh + 16].copy_from_slice(&1u64.to_le_bytes()); // SHF_WRITE
+            elf[sh + 0x10..sh + 0x18].copy_from_slice(&((0x10000 + i * 8) as u64).to_le_bytes());
+            elf[sh + 0x18..sh + 0x20].copy_from_slice(&((data_base + i * 8) as u64).to_le_bytes());
+            elf[sh + 0x20..sh + 0x28].copy_from_slice(&8u64.to_le_bytes());
+        }
+        // Final section: 38-segment string table starting at segment 3 (all NULs).
+        let sh_str = 64 + (N_SHDR - 1) * 64;
+        elf[sh_str + 4..sh_str + 8].copy_from_slice(&3u32.to_le_bytes()); // SHT_STRTAB
+        elf[sh_str + 0x18..sh_str + 0x20].copy_from_slice(&((3 * SEG) as u64).to_le_bytes());
+        elf[sh_str + 0x20..sh_str + 0x28].copy_from_slice(&((38 * SEG) as u64).to_le_bytes());
+        // Put one active R_X86_64_RELATIVE relocation + target word so undo actually rewrites bytes.
+        elf[rela_base..rela_base + 8].copy_from_slice(&0x10000u64.to_le_bytes());
+        elf[rela_base + 8..rela_base + 16].copy_from_slice(&8u64.to_le_bytes());
+        elf[rela_base + 16..rela_base + 24].copy_from_slice(&0x1234u64.to_le_bytes());
+        elf[data_base..data_base + 8].copy_from_slice(&0x0000_0055u64.to_le_bytes());
+
+        // Direct check: `Decoded::read` short-circuits once a missing byte is recorded, and
+        // `Undo::plan` succeeds cleanly when all bytes are present (and declines if a section
+        // overlaps a table).
+        let choice = filter::Choice { filter: filter::ELF_TABLES | (filter::ADDENDS << 1), go: [0, 0] };
+        let starts: Vec<usize> = (0..SEGS).map(|k| k * SEG).collect();
+        let mut ready = std::collections::BTreeMap::new();
+        ready.insert(0, elf[0..SEG].to_vec());
+        ready.insert(1, elf[SEG..2 * SEG].to_vec());
+        let view = Decoded { ready: &ready, starts: &starts, size: elf.len(), missing: core::cell::Cell::new(None) };
+        let _ = filter::Undo::plan(choice, &view);
+        assert_eq!(view.missing.get(), Some(3 * SEG));
+        // A read into an already-present segment must short-circuit once `missing` is set.
+        assert_eq!(filter::Bytes::read::<4>(&view, 0), None);
+
+        assert!(filter::Undo::plan(choice, &elf[..]).is_some());
+        let mut overlapping = elf.clone();
+        // Point writable section 0 onto RELA section 0 -> `partition_point` detects overlap.
+        let sh_d0 = 64 + N_RELA * 64;
+        overlapping[sh_d0 + 0x18..sh_d0 + 0x20].copy_from_slice(&(rela_base as u64).to_le_bytes());
+        assert!(filter::Undo::plan(choice, &overlapping[..]).is_none());
+
+        // Build exact segmented delta wrapped in `20 4b` (Filter 11 + new-side addends):
+        // empty base, 41 archive-group segments of 65,536 bytes each (`00 05 00 0c 00 00` + data).
+        let mut delta = vec![filter::FILTER_BYTE, u8::try_from(choice.filter).unwrap()];
+        segmented_header(&mut delta, 0, elf.len() as u64);
+        delta.push(16); // segment_log = 16 (64 KiB)
+        let word = ((SEG as u64 + 6) << 2) | 2;
+        for k in 0..SEGS {
+            write_varint(&mut delta, 0); // cursor = 0
+            write_varint(&mut delta, word);
+            write_varint(&mut delta, 1); // units = 1
+            write_varint(&mut delta, 2); // layout = 2 (archive group)
+            delta.extend_from_slice(&[0x00, 0x05, 0x00, 0x0c, 0x00, 0x00]);
+            delta.extend_from_slice(&elf[k * SEG..(k + 1) * SEG]);
+        }
+
+        let expected = crate::decode(&[] as &[u8], &delta).unwrap();
+        assert_eq!(u64::from_le_bytes(expected[data_base..data_base + 8].try_into().unwrap()), 0x1289);
+        for threads in [1, 2] {
+            let mut out = Vec::new();
+            let mut empty_base = Vec::new();
+            let written = decode_stream_mut(&mut empty_base, &delta[..], &mut out, DecodeOptions::default().threads(threads)).unwrap();
+            assert_eq!(written, expected.len() as u64);
+            assert_eq!(out, expected);
+        }
     }
 }

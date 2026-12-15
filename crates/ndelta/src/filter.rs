@@ -421,10 +421,8 @@ pub(crate) fn x86_field_in(window: &[u8; 7], f: usize, len: usize) -> bool {
 /// The file range of the exception table (`.pdata`: `RUNTIME_FUNCTION` entries of 12 bytes)
 /// of an x86-64 PE image, whole entries only.
 fn pdata_range(data: &(impl Bytes + ?Sized)) -> Option<(usize, usize)> {
-    // Inside the data (on 32-bit targets `pe + 4` could pass the address space; past the data
-    // the next read fails the same way).
-    let pe = usize::try_from(u32_at(data, 0x3c)?).ok().filter(|&p| p < data.size())?;
-    if u16_at(data, pe + 4)? != 0x8664 {
+    let pe = usize::try_from(u32_at(data, 0x3c)?).ok()?;
+    if u16_at(data, pe.checked_add(4)?)? != 0x8664 {
         return None;
     }
     let (start, end) = pe_directory(data, 3)?;
@@ -436,20 +434,22 @@ fn pe_directory(data: &(impl Bytes + ?Sized), k: usize) -> Option<(usize, usize)
     if data.read(0)? != *b"MZ" {
         return None;
     }
-    // Inside the data (on 32-bit targets `pe + 4` could pass the address space; past the data
-    // the next read fails the same way).
-    let pe = usize::try_from(u32_at(data, 0x3c)?).ok().filter(|&p| p < data.size())?;
+    let pe = usize::try_from(u32_at(data, 0x3c)?).ok()?;
+    let header = pe.checked_add(24)?;
     if data.read(pe)? != *b"PE\0\0" {
         return None;
     }
     let (sections, optional) = (u16_at(data, pe + 6)?, u16_at(data, pe + 20)?);
-    let header = pe + 24;
+    if optional < 120 + 8 * k {
+        return None;
+    }
+    let table = header.checked_add(optional)?;
+    let table_end = table.checked_add(40 * sections)?;
     if u16_at(data, header)? != 0x20b || usize::try_from(u32_at(data, header + 108)?).ok()? <= k {
         return None;
     }
     let rva = usize::try_from(u32_at(data, header + 112 + 8 * k)?).ok()?;
     let size = usize::try_from(u32_at(data, header + 116 + 8 * k)?).ok()?;
-    let table = header + optional;
     (0..sections).find_map(|k| {
         let at = table + 40 * k;
         let virtual_size = usize::try_from(u32_at(data, at + 8)?).ok()?;
@@ -461,11 +461,11 @@ fn pe_directory(data: &(impl Bytes + ?Sized), k: usize) -> Option<(usize, usize)
         }
         let start = raw.checked_add(rva - address)?;
         let end = start
-            .checked_add(size)?
-            .min(raw.checked_add(raw_size)?)
+            .saturating_add(size)
+            .min(raw.saturating_add(raw_size))
             .min(data.size());
         // The headers that locate the table must stay as they are.
-        let start = start.max(table + 40 * sections);
+        let start = start.max(table_end);
         (start < end).then_some((start, end))
     })
 }
@@ -1824,7 +1824,7 @@ fn go_functab(data: &(impl Bytes + ?Sized), at: usize) -> Option<(usize, usize)>
         && offsets[0] >= 72
         && offsets.is_sorted()
         && end <= data.size() - at)
-        .then_some((at + offsets[4], count))
+        .then(|| (at + offsets[4], count))
 }
 
 /// The first 8-aligned [`go_functab`] header in `data`.
@@ -2052,7 +2052,10 @@ impl Undo {
         } else {
             let relocated = Relocated::of(data);
             let shared = relocated.as_ref().is_some_and(|r| {
-                tables.iter().any(|t| r.sections.iter().any(|s| s.1 < t.1 && t.0 < s.1 + s.2))
+                r.sections.iter().any(|&(_, start, len)| {
+                    let k = tables.partition_point(|t| t.1 <= start);
+                    tables.get(k).is_some_and(|t| t.0 < start + len)
+                })
             });
             if shared || (relocated.is_some() && go.is_some()) {
                 return None;
@@ -4217,5 +4220,155 @@ mod tests {
         let mut r = Relocated::of(&rel_elf[..]).expect("Relocated must parse");
         assert_eq!(r.sections, vec![(0x2_0000_0000, 160, 16)]);
         assert_eq!(r.word(&rel_elf[64..88]), Some(160));
+    }
+
+    /// A PE optional header too small to hold the directory count and requested directory entry
+    /// must be rejected so Filter 7 and Filter 13 never overwrite the metadata needed to restore
+    /// the input or mutate caller-owned slices (council r21, Astra F1).
+    #[test]
+    fn pe_undersized_optional_header_protects_metadata_and_inputs() {
+        // Exact 256-byte F1 fixture from council r21 Astra F1 (`optional = 2`, section `90..130`,
+        // directory 3 at `220..232` pointing at itself).
+        let mut f1 = vec![0u8; 256];
+        f1[0..2].copy_from_slice(b"MZ");
+        f1[60..64].copy_from_slice(&64u32.to_le_bytes());
+        f1[64..68].copy_from_slice(b"PE\0\0");
+        f1[68..70].copy_from_slice(&0x8664u16.to_le_bytes());
+        f1[70..72].copy_from_slice(&1u16.to_le_bytes());
+        f1[84..86].copy_from_slice(&2u16.to_le_bytes());
+        f1[88..90].copy_from_slice(&0x20bu16.to_le_bytes());
+        f1[102..106].copy_from_slice(&4096u32.to_le_bytes());
+        f1[106..110].copy_from_slice(&12u32.to_le_bytes());
+        f1[110..114].copy_from_slice(&220u32.to_le_bytes());
+        f1[196..200].copy_from_slice(&4u32.to_le_bytes());
+        f1[220..224].copy_from_slice(&1u32.to_le_bytes());
+        f1[224..228].copy_from_slice(&4096u32.to_le_bytes());
+        f1[228..232].copy_from_slice(&12u32.to_le_bytes());
+
+        assert_eq!(pe_directory(&f1[..], 3), None);
+        assert_eq!(pdata_range(&f1[..]), None);
+        assert!(pe_layout(&f1[..]).is_none());
+
+        // Directory 5 requires optional header >= 160; an optional header of 152 covers dir 3
+        // (>= 144) but must reject dir 5 so neither Filter 7 nor Filter 13 reads past it.
+        let mut f1_dir5 = vec![0u8; 320];
+        f1_dir5[0..2].copy_from_slice(b"MZ");
+        f1_dir5[60..64].copy_from_slice(&64u32.to_le_bytes());
+        f1_dir5[64..68].copy_from_slice(b"PE\0\0");
+        f1_dir5[68..70].copy_from_slice(&0x8664u16.to_le_bytes());
+        f1_dir5[70..72].copy_from_slice(&1u16.to_le_bytes());
+        f1_dir5[84..86].copy_from_slice(&152u16.to_le_bytes()); // table at 88 + 152 = 240, ends 280
+        f1_dir5[88..90].copy_from_slice(&0x20bu16.to_le_bytes());
+        f1_dir5[196..200].copy_from_slice(&6u32.to_le_bytes()); // 6 directories
+        // Dir 3 at 88 + 136 = 224: RVA 4096, size 12 -> maps into section raw 280..292.
+        f1_dir5[224..228].copy_from_slice(&4096u32.to_le_bytes());
+        f1_dir5[228..232].copy_from_slice(&12u32.to_le_bytes());
+        // Dir 5 at 88 + 152 = 240 (inside section table!): must be rejected because optional < 160.
+        f1_dir5[240 + 12..240 + 16].copy_from_slice(&4096u32.to_le_bytes());
+        f1_dir5[240 + 16..240 + 20].copy_from_slice(&24u32.to_le_bytes());
+        f1_dir5[240 + 20..240 + 24].copy_from_slice(&280u32.to_le_bytes());
+        assert_eq!(pe_directory(&f1_dir5[..], 3), Some((280, 292)));
+        assert_eq!(pe_directory(&f1_dir5[..], 5), None);
+        let layout = pe_layout(&f1_dir5[..]).expect("dir 3 is valid");
+        assert_eq!(layout.fixed, vec![(0, 280), (280, 292)]);
+
+        // Ordinary level-1 round trip with byte 255 changed to 1: both `encode_with` and
+        // `encode_with_mut` must round-trip byte-for-byte and leave caller buffers unchanged.
+        let mut new = f1.clone();
+        new[255] = 1;
+        let opts = crate::Options::level(1);
+        let delta = crate::encode_with(&f1, &new, opts);
+        assert_eq!(crate::decode(&f1, &delta).unwrap(), new);
+
+        let (mut base_mut, mut new_mut) = (f1.clone(), new.clone());
+        let delta_mut = crate::encode_with_mut(&mut base_mut, &mut new_mut, opts);
+        assert_eq!(base_mut, f1, "encode_with_mut must leave caller base unchanged");
+        assert_eq!(new_mut, new, "encode_with_mut must leave caller new unchanged");
+        assert_eq!(crate::decode(&f1, &delta_mut).unwrap(), new);
+
+        // `decode` (no_std) and `decode_stream_mut` (std) with `20 07 15` (0-byte end splice)
+        // and truncated `20 07 05`: output matches and caller base stays byte-for-byte unchanged.
+        assert_eq!(crate::decode(&f1, &[0x20, 0x07, 0x15]).unwrap(), f1);
+        assert!(crate::decode(&f1, &[0x20, 0x07, 0x05]).is_err());
+
+        #[cfg(feature = "std")]
+        {
+            let mut base_mut = f1.clone();
+            let mut out = Vec::new();
+            crate::decode_stream_mut(&mut base_mut, &[0x20, 0x07, 0x15][..], &mut out, crate::DecodeOptions::default()).unwrap();
+            assert_eq!(out, f1);
+            assert_eq!(base_mut, f1, "decode_stream_mut must restore caller base on 20 07 15");
+
+            let mut base_mut = f1.clone();
+            let err = crate::decode_stream_mut(&mut base_mut, &[0x20, 0x07, 0x05][..], Vec::new(), crate::DecodeOptions::default());
+            assert!(err.is_err(), "truncated 20 07 05 splice must fail");
+            assert_eq!(base_mut, f1, "decode_stream_mut must leave caller base unchanged on truncated 20 07 05");
+        }
+    }
+
+    /// PE directory upper endpoints (`start + size` and `raw + raw_size`) must clip identically
+    /// across 32-bit and 64-bit targets when either sum overflows `u32::MAX` (council r21, Astra
+    /// F2).
+    #[test]
+    fn pe_directory_upper_endpoint_overflow_matches_across_widths() {
+        // Exact 384-byte F2 fixture from council r21 Astra F2 (`size = 0xffffffff`).
+        let make_f2 = |dir_size: u32, raw_size: u32, dir_k: usize| {
+            let mut buf = vec![0u8; 384];
+            buf[0..2].copy_from_slice(b"MZ");
+            buf[60..64].copy_from_slice(&64u32.to_le_bytes());
+            buf[64..68].copy_from_slice(b"PE\0\0");
+            buf[68..70].copy_from_slice(&0x8664u16.to_le_bytes());
+            buf[70..72].copy_from_slice(&1u16.to_le_bytes());
+            buf[84..86].copy_from_slice(&240u16.to_le_bytes());
+            buf[88..90].copy_from_slice(&0x20bu16.to_le_bytes());
+            buf[196..200].copy_from_slice(&((dir_k as u32) + 1).to_le_bytes());
+            let dir_off = 88 + 112 + 8 * dir_k;
+            buf[dir_off..dir_off + 4].copy_from_slice(&4096u32.to_le_bytes());
+            buf[dir_off + 4..dir_off + 8].copy_from_slice(&dir_size.to_le_bytes());
+            buf[340..344].copy_from_slice(&4096u32.to_le_bytes());
+            buf[344..348].copy_from_slice(&raw_size.to_le_bytes());
+            buf[348..352].copy_from_slice(&368u32.to_le_bytes());
+            buf[368..372].copy_from_slice(&1u32.to_le_bytes());
+            buf[372..376].copy_from_slice(&2u32.to_le_bytes());
+            buf
+        };
+
+        for (dir_size, raw_size) in [(0xffff_ffff, 12), (12, 0xffff_ffff)] {
+            // Filter 7 exact 389-byte delta (`20 07 05 0c 01` + 384-byte payload) must restore
+            // `.pdata` entry `(1, 2, 0)` -> `(1, 3, 0)` on both 32-bit and 64-bit targets.
+            let payload = make_f2(dir_size, raw_size, 3);
+            assert_eq!(pe_directory(&payload[..], 3), Some((368, 380)));
+            let mut delta = vec![0x20, 0x07, 0x05, 0x0c, 0x01];
+            delta.extend_from_slice(&payload);
+            let decoded = crate::decode(&[] as &[u8], &delta).expect("Filter 7 F2 splice must decode");
+            assert_eq!(decoded.len(), 384);
+            assert_eq!(u32::from_le_bytes(decoded[368..372].try_into().unwrap()), 1);
+            assert_eq!(u32::from_le_bytes(decoded[372..376].try_into().unwrap()), 3);
+
+            // Directory 5 shares `pe_directory` clipping.
+            let dir5 = make_f2(dir_size, raw_size, 5);
+            assert_eq!(pe_directory(&dir5[..], 5), Some((368, 380)));
+        }
+    }
+
+    /// `go_functab` at a nonzero header offset must evaluate `at + offsets[4]` only after the
+    /// fit check passes, avoiding a checked 32-bit overflow panic (council r21, Astra F3).
+    #[test]
+    fn go_functab_nonzero_offset_overflow_does_not_panic() {
+        // Exact 110-byte Filter 16 delta from council r21 Astra F3:
+        // `20 10 00 20 05 17` + 104-byte payload with `at = 32` and `offsets[4] = 0xffffffe0`.
+        let mut payload = vec![0u8; 104];
+        payload[32..40].copy_from_slice(&[0xf1, 0xff, 0xff, 0xff, 0x00, 0x00, 0x01, 0x08]);
+        payload[40..48].copy_from_slice(&1u64.to_le_bytes());
+        for off in [64, 72, 80, 88] {
+            payload[off..off + 8].copy_from_slice(&72u64.to_le_bytes());
+        }
+        payload[96..104].copy_from_slice(&0xffff_ffe0u64.to_le_bytes());
+        assert_eq!(go_functab(&payload[..], 32), None);
+
+        let mut delta = vec![0x20, 0x10, 0x00, 0x20, 0x05, 0x17];
+        delta.extend_from_slice(&payload);
+        let decoded = crate::decode(&[] as &[u8], &delta).expect("Filter 16 F3 splice must decode");
+        assert_eq!(decoded, payload);
     }
 }

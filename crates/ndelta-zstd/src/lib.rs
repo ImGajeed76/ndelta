@@ -45,7 +45,7 @@ pub enum Error {
     Truncated,
     /// The data is not a valid zstd frame.
     Corrupt,
-    /// The output would exceed the allowed size.
+    /// The output would exceed the allowed size, or the memory for it cannot be allocated.
     TooLarge,
     /// A valid frame this decoder does not handle: one that needs a dictionary, or declares a
     /// window above 2 GiB.
@@ -297,7 +297,7 @@ fn decode_frame_from(data: &[u8], limit: usize, out: &mut Vec<u8>, most: u64, af
                 at += size;
                 *read = at;
                 if let Err(e) = state.decode_block(body, out, refs, cap, block_max) {
-                    *read = at.saturating_add(state.literals.len());
+                    *read = at.saturating_add(state.literals.len()).saturating_add(state.zeroed);
                     return Err(if e == Fail::Error(Error::TooLarge) && content_size.is_some() { Fail::Error(Error::Corrupt) } else { e });
                 }
             }
@@ -563,14 +563,15 @@ mod block_starts_tests {
         assert!(oom, "allocation failure inside compressed block must set oom and stay TooLarge");
     }
 
-    /// A sequence error after scratch resizing must truncate both `out` and `literals` so no
-    /// zeroed scratch or `WILD` slack leaks into `walked` (council r20, Astra E1).
+    /// A sequence error after scratch resizing must truncate `out` and `literals`, strip `WILD`
+    /// padding, and include the zeroed output scratch (`end - at`) in `walked` (council r20 Astra
+    /// E1, council r21 Astra E2).
     #[test]
     fn decode_frame_walked_sequence_error_strips_scratch_padding() {
         // Compressed block: 1 raw literal ('A'), 1 sequence with RLE tables (ll=0, of=0, ml=0 ->
         // offset_value=1, match_len=3, lit_run=0) and bad offset (at=0 < offset=1 -> Corrupt
-        // inside copy_sequence, right after resizing `out` to 4096 + 32 + 32 + 1 and `literals`
-        // to 1 + 32).
+        // inside copy_sequence, right after resizing `out` to 1024 + 32 (`block_max = 1024` for
+        // `wd = 0x00`) and `literals` to 1 + 32).
         // Header: magic + fhd=0x00 + wd=0x00 + block(last=1,type=2,size=8) = 0x45, 0, 0.
         // Body (8 bytes):
         //   literals: raw 1-byte header (size=1 -> 1<<3 = 0x08), literal b'A'
@@ -586,6 +587,10 @@ mod block_starts_tests {
         assert_eq!(decode_frame_walked(&frame, (1 << 20, 1 << 20), &mut out, (&mut oom, &mut read)), Err(Error::Corrupt));
         assert!(!oom);
         assert_eq!(out.len(), 0, "scratch padding must be truncated on sequence error");
-        assert_eq!(read, frame.len() + 1, "WILD padding must be stripped from literals (expected frame + 1 literal)");
+        assert_eq!(
+            read,
+            frame.len() + 1 + 1024,
+            "walked must count frame + 1 literal + 1024 zeroed output scratch without WILD padding"
+        );
     }
 }

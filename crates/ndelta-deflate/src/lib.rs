@@ -123,7 +123,7 @@ pub enum Error {
     Truncated,
     /// The data is not a deflate stream.
     Corrupt,
-    /// The plain text would exceed the limit given.
+    /// The plain text would exceed the limit given, or the memory for it cannot be allocated.
     Limit,
 }
 

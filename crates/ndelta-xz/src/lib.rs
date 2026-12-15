@@ -228,7 +228,8 @@ pub fn decode(data: &[u8], limit: usize) -> Option<(usize, Vec<u8>)> {
 }
 
 /// As [`decode`], setting `over` where the stream's contents run past `limit` (an LZMA2 chunk
-/// would take them past it), not where they are otherwise invalid.
+/// would take them past it) or the memory for them cannot be allocated, not where they are
+/// otherwise invalid.
 #[must_use]
 pub fn decode_within(data: &[u8], limit: usize, over: &mut bool) -> Option<(usize, Vec<u8>)> {
     let mut out = Vec::new();

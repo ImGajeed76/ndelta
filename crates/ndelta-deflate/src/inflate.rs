@@ -110,7 +110,8 @@ pub struct Stream<'p> {
 ///
 /// # Errors
 /// [`Error::Truncated`] if the data ends inside the stream, [`Error::Corrupt`] if it is not
-/// deflate data, [`Error::Limit`] if the plain text would exceed `limit`.
+/// deflate data, [`Error::Limit`] if the plain text would exceed `limit` or the memory for it
+/// cannot be allocated.
 pub fn inflate(data: &[u8], limit: usize) -> Result<Stream<'static>, Error> {
     Inflater::<false, false>::new(data, limit, None).run().map(|r| r.0)
 }
@@ -138,6 +139,8 @@ pub fn inflate_walked(data: &[u8], limit: usize, size: Option<usize>, (oom, walk
     let mut inflater = Inflater::<false, false>::new(data, limit, size);
     let blocks = inflater.blocks();
     *walked = walked.saturating_add(inflater.bits.pos).saturating_add(inflater.len);
+    // Invariant: `Inflater::<false, false>::new` sizes `out` to at least `SLACK`, `codes` always
+    // restores `out`, and only `grow` takes `out` before returning on `make_room` failure.
     if blocks.is_err() && inflater.out.is_empty() {
         *oom = true;
     }
