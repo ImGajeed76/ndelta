@@ -2278,7 +2278,9 @@ its `sh_name` (u32 at +0) in that range. The first section named `.eh_frame_hdr`
 named `.eh_frame` (names compared with their NUL, which must lie in the range) are the tables,
 each over `sh_offset` to `sh_offset + sh_size` (within the file; not of type 8, `SHT_NOBITS`)
 at address `A` = the low 32 bits of `sh_addr` (u64 at +0x10). Both tables must start at or
-after 0x40 and not overlap each other, the section header table or the names' range;
+after 0x40 and not overlap each other, the section header table or the names' range (where ranges
+`[a, a + m)` and `[b, b + n)` are apart when `a + m <= b` or `b + n <= a`, so an empty range
+strictly inside another overlaps it, one at its start or end does not);
 `.eh_frame_hdr` must be at least 12 bytes and start `01 1B 03 3B` (version 1, a 32-bit
 PC-relative `.eh_frame` pointer, a u32 count, a table of 32-bit offsets from the section's
 start). Else the unwind tables stay as they are. Its table: from byte 12, `n` = the smaller
@@ -2326,7 +2328,8 @@ file at or after the load commands (and every field read must lie in the file), 
 `__unwind_info` and `B` are needed, else the image stays as it is (even though
 `__gcc_except_tab` is not rewritten by filter 12); an `__eh_frame` overlapping `__unwind_info`
 is left out, and for call-site tables a `__gcc_except_tab` overlapping `__unwind_info` or any
-kept `__eh_frame` is left out.
+kept `__eh_frame` is left out (using the same interval test as filter 11: `[a, a + m)` and
+`[b, b + n)` are apart when `a + m <= b` or `b + n <= a`).
 
 `__unwind_info` (offsets from its start, u32 fields): if its version (at 0) is 1 and its
 first-level index (offset at 20, count `c` at 24, 12-byte entries: function offset, page
