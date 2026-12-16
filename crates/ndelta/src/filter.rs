@@ -667,7 +667,10 @@ impl Pieces {
     #[allow(clippy::cast_possible_truncation)]
     #[inline(never)]
     fn overlap(&self, (start, end): (usize, usize), own: Option<(usize, usize)>) -> bool {
-        if self.0.last() == Some(&u64::MAX) {
+        // Record pieces (<= 528 B) and FuncInfo headers (40 B) never have length `u32::MAX`, so
+        // `self.1 == u32::MAX as usize` holds iff some range started at or above 2^32 (`u64::MAX`),
+        // even when another piece starts at exactly 2^32 - 1 and sorts after it in `sort_by_high`.
+        if self.1 == u32::MAX as usize {
             return true;
         }
         let k = self.0.partition_point(|&p| ((p >> 32) as usize) < end);
@@ -5023,5 +5026,147 @@ mod tests {
         unwind(&mut inv, false).unwrap();
         assert_eq!(inv, interior);
         assert_eq!(read_entry1(&inv), (X1, F1));
+        #[cfg(feature = "std")]
+        {
+            let choice = Choice { filter: ELF_TABLES, go: [0; 2] };
+            let mut undo = Undo::plan(choice, &interior[..]).expect("streamed plan for interior empty .eh_frame");
+            let mut streamed = interior.clone();
+            undo.advance(&mut streamed, 0, IMG_LEN, crate::Lim::none(usize::MAX)).unwrap();
+            assert_eq!(streamed, interior);
+            assert_eq!(read_entry1(&streamed), (X1, F1));
+        }
+    }
+
+    /// A `Pieces` key starting at or past 2^32 (`u64::MAX`) must short-circuit every overlap query
+    /// even when another piece starts at exactly 2^32 - 1 (same upper 32 bits in `sort_by_high`),
+    /// in either input order, and collapse to `[u64::MAX]` with `longest = 0` so lookups stay O(1)
+    /// (council r26, Neon B1 / Opus E1 / Astra F2).
+    #[test]
+    fn pieces_sentinel_tie_at_4_gib_minus_one() {
+        let low = Pieces::key((0x100, 0x128));
+        let edge = (u64::from(u32::MAX) << 32) | 0x28;
+        let over = u64::MAX;
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(Pieces::key((0xFFFF_FFFF, 0xFFFF_FFFF + 40)), edge);
+            assert_eq!(Pieces::key((1usize << 32, (1usize << 32) + 40)), over);
+        }
+
+        for once in [false, true] {
+            for keys in [vec![low, over, edge], vec![low, edge, over]] {
+                let pieces = Pieces::new(keys, once);
+                assert_eq!(pieces.1, u32::MAX as usize);
+                assert!(pieces.overlap((0x200, 0x228), None));
+                assert!(pieces.overlap((0x100, 0x128), Some((0x100, 0x128))));
+            }
+            // Control without a `>= 2^32` sentinel: low queries still work normally.
+            let control = Pieces::new(vec![low, edge], once);
+            assert_eq!(control.1, 40);
+            assert!(!control.overlap((0x200, 0x228), None));
+            assert!(!control.overlap((0x100, 0x128), Some((0x100, 0x128))));
+            assert!(control.overlap((0x100, 0x128), None));
+        }
+    }
+
+    /// Filter 13 `FuncInfo` candidates initialize the running maximum `last` to `0` (`w > last`),
+    /// so a first candidate with `w = 0` is excluded from rewriting even when found in a section
+    /// with `VirtualAddress = 0` and valid magic, while still entering `headers`; any found
+    /// candidate whose magic fails also enters `headers` and advances `last` (council r26, Astra F1).
+    #[test]
+    fn pe_unwind_funcinfo_initial_zero_and_magic_fail_advance_last() {
+        let mut img = vec![0u8; 0x400];
+        let put32 = |buf: &mut [u8], at: usize, v: u32| buf[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        let get32 = |buf: &[u8], at: usize| u32::from_le_bytes(buf[at..at + 4].try_into().unwrap());
+
+        // Minimal PE32+ x86-64 headers at `0x80`, 1 non-code section at VA 0 -> raw `0x200..0x400`.
+        img[0..2].copy_from_slice(b"MZ");
+        let p = 0x80usize;
+        put32(&mut img, 0x3c, p as u32);
+        img[p..p + 4].copy_from_slice(b"PE\0\0");
+        img[p + 4..p + 6].copy_from_slice(&0x8664u16.to_le_bytes());
+        img[p + 6..p + 8].copy_from_slice(&1u16.to_le_bytes());
+        img[p + 20..p + 22].copy_from_slice(&240u16.to_le_bytes());
+        let opt = p + 24;
+        img[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        put32(&mut img, opt + 108, 16);
+        put32(&mut img, opt + 136, 0x1c0); // `.pdata` RVA -> file offset `0x3c0`
+        put32(&mut img, opt + 140, 48);    // 4 entries (`0x3c0..0x3f0`)
+        let sh = opt + 240;
+        put32(&mut img, sh + 8, 0x200);
+        put32(&mut img, sh + 12, 0);       // VirtualAddress = 0
+        put32(&mut img, sh + 16, 0x200);
+        put32(&mut img, sh + 20, 0x200);   // PointerToRawData = 0x200
+        put32(&mut img, sh + 36, 0x4000_0040); // non-code
+
+        let write_entry = |buf: &mut [u8], idx: usize, begin: u32, unwind_rva: u32, w: u32| {
+            let e = 0x3c0 + idx * 12;
+            put32(buf, e, begin);
+            put32(buf, e + 4, begin + 0x100);
+            put32(buf, e + 8, unwind_rva);
+            let rec = 0x200 + unwind_rva as usize;
+            buf[rec] = 1 << 3; // EHANDLER (`x = 8`), 0 unwind codes
+            put32(buf, rec + 4, 0x900); // handler RVA
+            put32(buf, rec + 8, w);     // handler data word (`FuncInfo` RVA)
+        };
+
+        // Entry 0: `w0 = 0` (valid magic at fo `0x200`, IP map at RVA `0x040` -> fo `0x240`).
+        write_entry(&mut img, 0, 0x1000, 0x060, 0);
+        put32(&mut img, 0x200, 0x1993_0520);
+        put32(&mut img, 0x200 + 20, 1);
+        put32(&mut img, 0x200 + 24, 0x040);
+        put32(&mut img, 0x240, 0x1234);
+
+        // Entry 1: `w1 = 0x100` (INVALID magic at fo `0x300`) -> still advances `last = 0x100`.
+        write_entry(&mut img, 1, 0x2000, 0x080, 0x100);
+        put32(&mut img, 0x300, 0xDEAD_BEEF);
+
+        // Entry 2: `w2 = 0x0c0 <= last (0x100)` (valid magic at fo `0x2c0`, IP map at fo `0x250`).
+        write_entry(&mut img, 2, 0x3000, 0x0a0, 0x0c0);
+        put32(&mut img, 0x2c0, 0x1993_0520);
+        put32(&mut img, 0x2c0 + 20, 1);
+        put32(&mut img, 0x2c0 + 24, 0x050);
+        put32(&mut img, 0x250, 0x3456);
+
+        // Entry 3: `w3 = 0x140 > last (0x100)` (valid magic at fo `0x340`, IP map at fo `0x380`).
+        write_entry(&mut img, 3, 0x4000, 0x0b0, 0x140);
+        put32(&mut img, 0x340, 0x1993_0520);
+        put32(&mut img, 0x340 + 20, 1);
+        put32(&mut img, 0x340 + 24, 0x180);
+        put32(&mut img, 0x380, 0x4567);
+
+        // Forward: `w0` and `w2` are excluded; `w3` is rewritten.
+        let mut coded = img.clone();
+        pe_unwind(&mut coded, true);
+        assert_eq!(get32(&coded, 0x240), 0x1234, "w0 = 0 IP map field must not be rewritten");
+        assert_eq!(get32(&coded, 0x218), 0x040, "w0 = 0 map offset must not be rewritten");
+        assert_eq!(get32(&coded, 0x250), 0x3456, "w2 <= last (from magic-failing w1) must not be rewritten");
+        assert_eq!(get32(&coded, 0x2d8), 0x050, "w2 map offset must not be rewritten");
+        assert_eq!(get32(&coded, 0x380), 0x4567u32.wrapping_sub(0x4000), "w3 > last IP map field must be rewritten");
+        assert_eq!(get32(&coded, 0x358), 0x180u32.wrapping_sub(0x140), "w3 > last map offset must be rewritten");
+
+        // Inverse round-trip restores the exact image.
+        let mut restored = coded.clone();
+        pe_unwind(&mut restored, false);
+        assert_eq!(restored, img);
+
+        // Direct inverse with already-restored record words (as in `coded`) but raw FuncInfo
+        // header/map words: `w0 = 0` and `w2 <= last` stay untouched (unlike adding `s`), while
+        // `w3 > last` restores its map offset and adds `s3 = 0x4000` to its IP map field.
+        let mut direct_inv = coded.clone();
+        put32(&mut direct_inv, 0x380, 0x4567); // raw IP field for w3
+        pe_unwind(&mut direct_inv, false);
+        assert_eq!(get32(&direct_inv, 0x240), 0x1234, "w0 = 0 must stay untouched on inverse");
+        assert_eq!(get32(&direct_inv, 0x250), 0x3456, "w2 <= last must stay untouched on inverse");
+        assert_eq!(get32(&direct_inv, 0x380), 0x4567u32.wrapping_add(0x4000), "w3 > last must invert");
+
+        // `w0 = 0`'s header (`0x200..0x228`) still belongs to `headers`: if `w3`'s IP map points
+        // inside `0x200..0x228` (`0x220..0x228`), `w3`'s map rewrite is suppressed.
+        let mut overlap = img.clone();
+        put32(&mut overlap, 0x340 + 24, 0x020); // RVA 0x020 -> fo 0x220..0x228 (inside w0's header)
+        put32(&mut overlap, 0x220, 0x5678);
+        let mut overlap_coded = overlap.clone();
+        pe_unwind(&mut overlap_coded, true);
+        assert_eq!(get32(&overlap_coded, 0x220), 0x5678, "w0 = 0 header must remain protected in headers");
+        assert_eq!(get32(&overlap_coded, 0x358), 0x020u32.wrapping_sub(0x140), "w3 own header offset still rewrites");
     }
 }

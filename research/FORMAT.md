@@ -2397,10 +2397,12 @@ offset `o`: flags `b[o] >> 3`, code count `n = b[o + 2]`, `q = o + 4 + 2 * ((n +
 `x` = 8 bytes (handler RVA, handler data word) if `flags & 3`, else 12 (a chained entry) if
 `flags & 4`, else 0; the record is kept if its `q - o + x` bytes from its RVA are found. Its
 *piece* is `o .. q + x`. *FuncInfo candidates*: for each kept record with `x = 8`, in order,
-the data word `w` (u32 at `q + 4`) if its 40 bytes are found (at `f`); the *headers* are their
-ranges `f .. f + 40`, each distinct once. A candidate is *rewritten* if `w` is greater than
-every earlier candidate's word and the u32 at `f` is `0x19930520`, `0x19930521` or
-`0x19930522` (a `__CxxFrameHandler3` FuncInfo), with the record's start `s`.
+the data word `w` (u32 at `q + 4`) if its 40 bytes are found (at `f`); every found candidate
+enters the *headers* set as `f .. f + 40` (each distinct once) and advances the running maximum
+`last` (initialized to `0`), even if its magic does not match. A candidate is *rewritten* if
+`w > last` (so `w > 0` and `w` is greater than every earlier found candidate's word, including
+any whose magic failed) and the u32 at `f` is `0x19930520`, `0x19930521` or `0x19930522` (a
+`__CxxFrameHandler3` FuncInfo), with the record's start `s`.
 
 *Relative coding* of a u32 `v` against `t` (a reference that is 0 or an address): 0 stays 0,
 `v = t` becomes `0 - t`, any other `v` becomes `v - t`; back: 0 stays 0, `0 - t` becomes

@@ -2258,3 +2258,153 @@ fn call_site_rows_nest_no_deeper_than_the_grammar() {
         .join();
     assert!(checked.is_ok(), "a case failed");
 }
+
+/// Every entry point (`decode`, `decode_with`, `Decoder`, `decode_stream`, `decode_stream_mut`,
+/// `decode_mapped_mut`) agrees on error precedence when:
+/// - an in-place filter's base check fails (`TooLarge`) ahead of a cut or negative inner core
+///   header (directly or inside Filter 8), while absent / non-core first bytes still fail first;
+/// - Filter 8 wraps Filter 10 (`DEX_OFFSETS`) whose base remap fails (`Corrupt`) ahead of a cut
+///   core header;
+/// - Filter 8's streaming slot check (`Corrupt`) defers to later inner segment errors across both
+///   segmented core deltas and in-place filtered segmented deltas (council r26, Opus F1/F2/S1,
+///   Astra F3/F4).
+#[test]
+#[allow(clippy::too_many_lines)]
+fn filtered_stream_error_order_matches_decode() {
+    const SEG: usize = 65_536;
+    let opts = ndelta::DecodeOptions::default();
+
+    let make_pe = |n_sections: u16, pdata_len: u32, pdata_off: u32| {
+        let mut base = vec![0u8; 0x2000];
+        base[0..2].copy_from_slice(b"MZ");
+        let p = 0x80usize;
+        base[0x3c..0x40].copy_from_slice(&u32::try_from(p).unwrap().to_le_bytes());
+        base[p..p + 4].copy_from_slice(b"PE\0\0");
+        base[p + 4..p + 6].copy_from_slice(&0x8664u16.to_le_bytes());
+        base[p + 6..p + 8].copy_from_slice(&n_sections.to_le_bytes());
+        base[p + 20..p + 22].copy_from_slice(&240u16.to_le_bytes());
+        let opt = p + 24;
+        base[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        base[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+        base[opt + 136..opt + 140].copy_from_slice(&0x20000u32.to_le_bytes());
+        base[opt + 140..opt + 144].copy_from_slice(&pdata_len.to_le_bytes());
+        let sh = opt + 240;
+        base[sh + 8..sh + 12].copy_from_slice(&pdata_len.to_le_bytes());
+        base[sh + 12..sh + 16].copy_from_slice(&0x20000u32.to_le_bytes());
+        base[sh + 16..sh + 20].copy_from_slice(&pdata_len.to_le_bytes());
+        base[sh + 20..sh + 24].copy_from_slice(&pdata_off.to_le_bytes());
+        for i in 1..usize::from(n_sections) {
+            let s = sh + i * 40;
+            base[s + 36..s + 40].copy_from_slice(&0x2000_0000u32.to_le_bytes());
+        }
+        base[pdata_off as usize..pdata_off as usize + 4].copy_from_slice(&1u32.to_le_bytes());
+        base
+    };
+
+    let wrap_filter8 = |start: u64, limit: u64, gap: u64, page_log: u64, inner: &[u8]| {
+        let mut d = vec![0x20u8, 8, 1];
+        for v in [start, limit, gap, page_log] {
+            varint(&mut d, v);
+        }
+        d.extend_from_slice(inner);
+        d
+    };
+
+    // 1. Ordinary PE32+ base + Filter 29 (16 + 13), `go = [0, 0]`, cut core varint `0x82`:
+    // base check (`go[0] < span.1`) -> `TooLarge` before reading the cut inner header.
+    let ordinary_pe = make_pe(1, 24, 0x1000);
+    let f29_cut = [0x20u8, 29, 0, 0, 0x82];
+    assert_eq!(decoded(&ordinary_pe, &f29_cut, opts), Err(ndelta::Error::TooLarge));
+    assert_eq!(decoded(&ordinary_pe, &wrap_filter8(0, 4096, 0, 12, &f29_cut), opts), Err(ndelta::Error::TooLarge));
+
+    // Confirm mutable stream & mapped decoders leave caller's base intact on refusal.
+    let mut b_stream = ordinary_pe.clone();
+    assert!(ndelta::decode_stream_mut(&mut b_stream, &f29_cut[..], std::io::sink(), opts).is_err());
+    assert_eq!(b_stream, ordinary_pe);
+    let mut b_mapped = ordinary_pe.clone();
+    assert!(ndelta::decode_mapped_mut(&mut b_mapped, &f29_cut, std::io::sink(), opts).is_err());
+    assert_eq!(b_mapped, ordinary_pe);
+
+    // 2. PE32+ base failing `S * E <= L` (`S = 14, E = 1, L = 12`) + Filter 13:
+    // - cut core varint `0x82` -> `TooLarge`
+    // - segmented header with negative declared length (`diff = -(base.len() + 1)`) -> `TooLarge`
+    // - absent or non-core first byte -> `Truncated` / `Corrupt` ahead of base check
+    let bad_pe = make_pe(14, 12, 0x1000);
+    let f13_cut = [0x20u8, 13, 0x82];
+    assert_eq!(decoded(&bad_pe, &f13_cut, opts), Err(ndelta::Error::TooLarge));
+    let neg_diff = -(i64::try_from(bad_pe.len()).unwrap() + 1);
+    let mut f13_neg_seg = vec![0x20u8, 13];
+    varint(&mut f13_neg_seg, ((neg_diff << 1) ^ (neg_diff >> 63)).cast_unsigned() << 4 | 2 << 2 | 0b10);
+    assert_eq!(decoded(&bad_pe, &f13_neg_seg, opts), Err(ndelta::Error::TooLarge));
+    assert_eq!(decoded(&bad_pe, &wrap_filter8(0, 4096, 0, 12, &f13_neg_seg), opts), Err(ndelta::Error::TooLarge));
+    assert_eq!(decoded(&bad_pe, &[0x20, 13], opts), Err(ndelta::Error::Truncated));
+    assert_eq!(decoded(&bad_pe, &[0x20, 13, 0x40], opts), Err(ndelta::Error::Corrupt));
+
+    // 3. Filter 8 around Filter 10 (DEX_OFFSETS) on non-DEX base with cut core header (Opus S1)
+    // and with oversized valid core header under `max_output`: remap fails with `Corrupt` first.
+    let f8_f10_cut = wrap_filter8(0, 16, 0, 12, &[0x20, 10, 0, 0x82]);
+    assert_eq!(decoded(b"", &f8_f10_cut, opts), Err(ndelta::Error::Corrupt));
+    let valid_inner = ndelta::encode_with(b"", &[0u8; 64], ndelta::Options::level(1).check(false).containers(false));
+    let mut f10_valid = vec![0x20u8, 10, 0];
+    f10_valid.extend_from_slice(&valid_inner);
+    let f8_f10_big = wrap_filter8(0, 16, 0, 12, &f10_valid);
+    assert_eq!(decoded(b"", &f8_f10_big, opts.max_output(1)), Err(ndelta::Error::Corrupt));
+
+    // 4. Filter 8 streaming slot refusal vs later inner segment `UnsupportedVersion` across all
+    // entry points (both segmented core and Filter 7 around segmented core).
+    let mut seg0 = vec![0u8; SEG];
+    seg0[4096..4128].fill(0xAA); // non-zero slot in segment 0
+    let seg_zero = vec![0u8; SEG];
+
+    let read_varint = |data: &[u8]| -> (u64, usize) {
+        let (mut v, mut s) = (0u64, 0u32);
+        for (i, &b) in data.iter().enumerate() {
+            v |= u64::from(b & 0x7f) << s;
+            if b & 0x80 == 0 {
+                return (v, i + 1);
+            }
+            s += 7;
+        }
+        unreachable!()
+    };
+    let build_segmented = |inner_filter: Option<u64>, segs: &[&[u8]], bad_last: bool| {
+        let total = segs.len() * SEG;
+        let mut d = Vec::new();
+        if let Some(f) = inner_filter {
+            d.push(0x20);
+            varint(&mut d, f);
+        }
+        let diff = i64::try_from(total).unwrap();
+        varint(&mut d, ((diff << 1) ^ (diff >> 63)).cast_unsigned() << 4 | 2 << 2 | 0b10);
+        d.push(16);
+        for (k, seg) in segs.iter().enumerate() {
+            if bad_last && k + 1 == segs.len() {
+                let body = [0u8, 0x10]; // archive entry with retired first byte -> UnsupportedVersion
+                varint(&mut d, 0);
+                varint(&mut d, ((body.len() as u64) << 2) | 2);
+                varint(&mut d, 1);
+                varint(&mut d, 2);
+                d.extend_from_slice(&body);
+            } else {
+                let enc = ndelta::encode_with(b"", seg, ndelta::Options::level(1).check(false).containers(false));
+                let (head, used) = read_varint(&enc);
+                let layout = (head >> 2) & 3;
+                let body = &enc[used..];
+                varint(&mut d, 0);
+                varint(&mut d, ((body.len() as u64) << 2) | layout);
+                d.extend_from_slice(body);
+            }
+        }
+        wrap_filter8(0, 4096, 0, 12, &d)
+    };
+
+    let seg_core_bad = build_segmented(None, &[&seg0, &seg_zero], true);
+    let seg_core_ctrl = build_segmented(None, &[&seg0, &seg_zero], false);
+    assert_eq!(decoded(b"", &seg_core_bad, opts), Err(ndelta::Error::UnsupportedVersion));
+    assert_eq!(decoded(b"", &seg_core_ctrl, opts), Err(ndelta::Error::Corrupt));
+
+    let seg_f7_bad = build_segmented(Some(7), &[&seg0, &seg_zero, &seg_zero], true);
+    let seg_f7_ctrl = build_segmented(Some(7), &[&seg0, &seg_zero, &seg_zero], false);
+    assert_eq!(decoded(b"", &seg_f7_bad, opts), Err(ndelta::Error::UnsupportedVersion));
+    assert_eq!(decoded(b"", &seg_f7_ctrl, opts), Err(ndelta::Error::Corrupt));
+}

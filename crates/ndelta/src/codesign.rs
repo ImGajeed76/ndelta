@@ -419,19 +419,20 @@ impl<'t> Signing<'t> {
     /// Writes `data`, the final data from `at` on, after `carry`, the bytes before it of the page
     /// `at` is inside of: hashes the pages it completes that are not yet (with that page from
     /// `carry`), puts the hashes into the slots it holds, and leaves in `carry` the bytes of the
-    /// page its end is inside of.
+    /// page its end is inside of. Returns `Ok(false)` on a signature validation refusal (non-zero
+    /// slot, missing hash, or carry mismatch) so the caller can finish checking the inner delta
+    /// before reporting `Error::Corrupt`, while propagating real `out` I/O errors directly.
     pub(crate) fn write(
         &self,
         at: usize,
         data: &[u8],
         carry: &mut Vec<u8>,
         out: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
-    ) -> std::io::Result<()> {
-        let corrupt = || std::io::Error::new(std::io::ErrorKind::InvalidData, Error::Corrupt);
+    ) -> std::io::Result<bool> {
         let end = at + data.len();
         if let Some((k, r)) = self.across(at).filter(|(_, r)| r.end <= end) {
             if carry.len() != at - r.start {
-                return Err(corrupt());
+                return Ok(false);
             }
             #[allow(clippy::disallowed_methods)] // at most a page (64 KiB)
             carry.extend_from_slice(&data[..r.end - at]);
@@ -457,15 +458,18 @@ impl<'t> Signing<'t> {
             let (s, e) = (t.slots.max(from), t.slot_bytes().end.min(end));
             // The encoder zeroed the slots it leaves to the decoder (FORMAT.md, filter 8).
             if data[s - at..e - at].iter().any(|&b| b != 0) {
-                return Err(corrupt());
+                return Ok(false);
             }
             out(&data[from - at..s - at])?;
             #[allow(clippy::disallowed_methods)] // the slots of one chunk of the output, at most its bytes
             let mut bytes = Vec::with_capacity(e - s + 64);
             let mut hashes = self.hashes.lock();
             for k in first + (s - t.slots) / 32..first + (e - t.slots).div_ceil(32) {
+                let Some(hash) = hashes.get(&k) else {
+                    return Ok(false);
+                };
                 #[allow(clippy::disallowed_methods)] // within its room: the slots of one chunk
-                bytes.extend_from_slice(hashes.get(&k).ok_or_else(corrupt)?);
+                bytes.extend_from_slice(hash);
                 // A slot written whole needs its hash no more.
                 let slot = t.slots + 32 * (k - first);
                 if slot >= s && slot + 32 <= e {
@@ -477,7 +481,8 @@ impl<'t> Signing<'t> {
             out(&bytes[skip..skip + e - s])?;
             from = e;
         }
-        out(&data[from - at..])
+        out(&data[from - at..])?;
+        Ok(true)
     }
 }
 

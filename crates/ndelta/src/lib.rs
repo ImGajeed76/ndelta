@@ -188,11 +188,14 @@ use core::fmt;
 /// it carries a check value of its output ([`Options::check`]), which finds the rest
 /// ([`Error::Mismatch`]).
 ///
-/// Every entry point names a refused delta with the same error, with two allowances (FORMAT.md,
+/// Every entry point names a refused delta with the same error, with three allowances (FORMAT.md,
 /// "Errors"): on 32-bit targets a count past the address space is [`Error::Corrupt`] where 64-bit
-/// targets read on to [`Error::Truncated`]; and a delta declaring more output than can be held
-/// that is damaged as well may be [`Error::TooLarge`] to [`decode`] and [`Decoder`] (which hold
-/// the whole output) and corrupt or truncated to the stream decoders (which meet the damage first).
+/// targets read on to [`Error::Truncated`]; a delta declaring more output than can be held that
+/// is damaged as well may be [`Error::TooLarge`] to [`decode`] and [`Decoder`] (which hold the
+/// whole output) and corrupt or truncated to the stream decoders (which meet the damage first);
+/// and with a finite [`DecodeOptions::max_memory`], an in-place stream decoder that undoes a
+/// filter as it writes may name an undo refusal ([`Error::TooLarge`]) before a later segment's
+/// decode fault.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {

@@ -1172,40 +1172,42 @@ fn decode_stream_mut_inner(
     }
     let mut whole = version.to_vec();
     delta.read_to_end(&mut whole)?;
-    decode_filtered_whole(base, &whole, out, lim)
+    let mut out = out;
+    decode_filtered_whole(base, &whole, &mut out, lim)
 }
 
 /// [`decode_stream_mut`] of the filtered delta `whole`, in memory.
-fn decode_filtered_whole(base: &mut [u8], whole: &[u8], mut out: impl Write, lim: crate::Lim<'_>) -> io::Result<u64> {
+fn decode_filtered_whole(base: &mut [u8], whole: &[u8], out: &mut dyn Write, lim: crate::Lim<'_>) -> io::Result<u64> {
     let (choice, inner) = filter::split(&whole[1..]).map_err(invalid)?;
     if choice.filter == filter::MACHO_SIGNATURE {
         let (tables, inner) = crate::signed_inner(inner).map_err(invalid)?;
-        let size = crate::inner_len(base.len(), inner).map_err(invalid)?;
-        lim.output(size).map_err(invalid)?;
-        if crate::codesign::check(&tables, size).is_err() {
-            // Tables outside the data: corrupt once the inner delta decodes, as to the decoders
-            // that hold the output (they check the tables against what it rebuilt), so that a
-            // fault in the inner delta is named first.
-            truncated(decode_stream_mut_inner(base, inner, io::sink(), lim))?;
-            return Err(invalid(Error::Corrupt));
+        if let Ok(size) = crate::inner_len(base.len(), inner) {
+            let seg_core = inner.first().is_some_and(|&b| b & 3 == 0b10)
+                && crate::read_varint(inner).is_ok_and(|(head, _)| (head >> 2) & 3 == crate::LAYOUT_SEGMENTED);
+            if seg_core || inner.first() == Some(&filter::FILTER_BYTE) {
+                match Signing::new(&tables, size) {
+                    Ok(signing) => {
+                        let mut signed = Signed { out, signing: &signing, at: 0, carry: Vec::new(), refused: false };
+                        let written = if seg_core {
+                            Some(decode_stream_signed(base, &mut Source::Reader(&mut &inner[..]), &mut signed, lim, Some(&signing))?)
+                        } else {
+                            decode_filtered(base, inner, &mut signed, lim, Some(&signing))?
+                        };
+                        if let Some(written) = written {
+                            return if signed.refused { Err(invalid(Error::Corrupt)) } else { Ok(written) };
+                        }
+                    }
+                    Err(e) => {
+                        // Tables outside the data: corrupt once the inner delta decodes, as to the decoders
+                        // that hold the output (they check the tables against what it rebuilt), so that a
+                        // fault in the inner delta is named first.
+                        truncated(decode_stream_mut_inner(base, inner, io::sink(), lim))?;
+                        return Err(invalid(e));
+                    }
+                }
+            }
         }
-        let signing = Signing::new(&tables, size).map_err(invalid)?;
-        let mut out = Signed { out: &mut out, signing: &signing, at: 0, carry: Vec::new() };
-        if inner.first().is_some_and(|&b| b & 3 == 0b10)
-            && crate::read_varint(inner).is_ok_and(|(head, _)| (head >> 2) & 3 == crate::LAYOUT_SEGMENTED)
-        {
-            return decode_stream_signed(base, &mut Source::Reader(&mut &inner[..]), &mut out, lim, Some(&signing));
-        }
-        if inner.first() == Some(&filter::FILTER_BYTE)
-            && let Some(written) = decode_filtered(base, inner, &mut out, lim, Some(&signing))?
-        {
-            return Ok(written);
-        }
-        let data = crate::decode_one_mut(base, inner, lim).map_err(invalid)?;
-        out.write_all(&data)?;
-        return Ok(data.len() as u64);
-    }
-    if let Some(written) = decode_filtered(base, whole, &mut out, lim, None)? {
+    } else if let Some(written) = decode_filtered(base, whole, out, lim, None)? {
         return Ok(written);
     }
     let data = crate::decode_one_mut(base, whole, lim).map_err(invalid)?;
@@ -1214,24 +1216,30 @@ fn decode_filtered_whole(base: &mut [u8], whole: &[u8], mut out: impl Write, lim
 }
 
 /// `out` for the data of a signed Mach-O image, its page hashes written into the slots
-/// ([`Signing::write`]).
+/// ([`Signing::write`]). An internal signature validation refusal latches `refused` and stops
+/// forwarding bytes so the inner decode finishes and any inner fault is named first.
 struct Signed<'s, 't, 'w> {
     out: &'w mut dyn Write,
     signing: &'s Signing<'t>,
     at: usize,
     carry: Vec<u8>,
+    refused: bool,
 }
 
 impl Write for Signed<'_, '_, '_> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        let out = &mut *self.out;
-        self.signing.write(self.at, data, &mut self.carry, &mut |bytes| out.write_all(bytes))?;
-        self.at += data.len();
+        if !self.refused {
+            let out = &mut *self.out;
+            if !self.signing.write(self.at, data, &mut self.carry, &mut |bytes| out.write_all(bytes))? {
+                self.refused = true;
+            }
+            self.at += data.len();
+        }
         Ok(data.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.out.flush()
+        if self.refused { Ok(()) } else { self.out.flush() }
     }
 }
 
@@ -1251,11 +1259,15 @@ fn decode_filtered(
     if !filter::in_place(choice.filter) || inner.first().is_none_or(|&b| b & 3 != 0b10) {
         return Ok(None);
     }
-    let (head, used) = crate::read_varint(inner).map_err(invalid)?;
+    let Ok((head, used)) = crate::read_varint(inner) else {
+        return Ok(None);
+    };
     if (head >> 2) & 3 != crate::LAYOUT_SEGMENTED {
         return Ok(None);
     }
-    let size = crate::inner_len(base.len(), inner).map_err(invalid)?;
+    let Ok(size) = crate::inner_len(base.len(), inner) else {
+        return Ok(None);
+    };
     lim.output(size).map_err(invalid)?;
     let (segment, parts, read) = crate::segment_entries(base.len(), &inner[used..], size);
     // Where its tables hold, the caller's base filtered or the process aborted, never left part
@@ -1405,7 +1417,9 @@ fn undo_in_order(
         let (mut workers, mut decoding) = (0, 0);
         // Earliest post-planning worker decode fault `(k, e)`: once `plan.is_some()`, earlier
         // segments `< k` are still decoded, written, and undone via `Undo::advance` in order so
-        // an earlier undo or write error is returned before `k`'s fault, matching one thread.
+        // earlier caller write errors propagate directly and, under a finite memory limit, an
+        // earlier undo refusal beats `k`'s fault (matching one thread); without a memory limit,
+        // `Undo::advance` failures defer to the earliest inner decode fault via `first_fault`.
         let mut fault: Option<(usize, Error)> = None;
         // A segment's fault is named only as the first in segment order: those before it not
         // decoded yet are decoded in order first (threads finish in any order, and the filter's
@@ -3589,6 +3603,226 @@ mod tests {
                 .expect_err("huge unfiltered declared length must fail cleanly without overflow");
                 assert_eq!(err.kind(), io::ErrorKind::InvalidData);
             }
+        }
+    }
+
+    /// Filter 8's streaming signature validation (`Signed` / `Signing::write`) must defer internal
+    /// refusals (non-zero slot bytes, missing hash, carry mismatch) until the inner delta and any
+    /// inner filter undo complete, while still propagating genuine caller sink I/O errors directly
+    /// (council r26, Opus F1 / Astra F4).
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn filter8_slot_refusal_defers_to_inner_faults() {
+        const SEG: usize = 65_536;
+
+        #[derive(Clone, Copy)]
+        enum BadSeg {
+            Unsupported,
+            Truncated,
+        }
+
+        struct ClearHold;
+        impl Drop for ClearHold {
+            fn drop(&mut self) {
+                TEST_HOLD_SEGMENT.set(None);
+                TEST_HOLD_REACHED.set(false);
+            }
+        }
+
+        struct FailWriter;
+        impl Write for FailWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "sink failed"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let wrap_filter8 = |start: u64, limit: u64, gap: u64, page_log: u64, inner: &[u8]| {
+            let mut out = vec![filter::FILTER_BYTE, u8::try_from(filter::MACHO_SIGNATURE).unwrap(), 1];
+            for v in [start, limit, gap, page_log] {
+                write_varint(&mut out, v);
+            }
+            out.extend_from_slice(inner);
+            out
+        };
+
+        let build_inner = |inner_filter: Option<u64>, base_len: usize, target: &[u8], bad: Option<(usize, BadSeg)>| {
+            let n_segs = target.len() / SEG;
+            let mut delta = Vec::new();
+            if let Some(f) = inner_filter {
+                delta.push(filter::FILTER_BYTE);
+                write_varint(&mut delta, f);
+            }
+            segmented_header(&mut delta, base_len as u64, target.len() as u64);
+            delta.push(16);
+            for k in 0..n_segs {
+                match bad {
+                    Some((idx, BadSeg::Unsupported)) if idx == k => {
+                        let body = [0u8, 0x10]; // archive entry, slice 0, retired first byte 0x10
+                        write_varint(&mut delta, 0);
+                        write_varint(&mut delta, ((body.len() as u64) << 2) | crate::LAYOUT_SEGMENTED);
+                        write_varint(&mut delta, 1);
+                        write_varint(&mut delta, 2);
+                        delta.extend_from_slice(&body);
+                    }
+                    Some((idx, BadSeg::Truncated)) if idx == k => {
+                        // Truncated separated segment body (claims 0 bytes for a 64 KiB segment).
+                        write_varint(&mut delta, 0);
+                        write_varint(&mut delta, crate::LAYOUT_SEPARATED);
+                    }
+                    _ => {
+                        let seg = &target[k * SEG..(k + 1) * SEG];
+                        let encoded = crate::encode_with(&[] as &[u8], seg, Options::level(1));
+                        assert_eq!(encoded[0] & 3, 0b10);
+                        let (head, used) = crate::read_varint(&encoded).unwrap();
+                        let (layout, _) = crate::parse_header(head);
+                        let body = &encoded[used..];
+                        write_varint(&mut delta, 0);
+                        write_varint(&mut delta, ((body.len() as u64) << 2) | layout);
+                        delta.extend_from_slice(body);
+                    }
+                }
+            }
+            delta
+        };
+
+        // 3-segment target: segment 0 is clean plain data, segment 1 has non-zero slot bytes at
+        // `SEG + 4096..SEG + 4128` for a Filter 8 table `(start = SEG, limit = 4096, gap = 0, page_log = 12)`.
+        let mut target = vec![0u8; 3 * SEG];
+        target[SEG + 4096..SEG + 4128].fill(0xAA);
+
+        // Part A: Filter 8 directly around a segmented core delta (`decode_in_order`).
+        let core_unsup = wrap_filter8(SEG as u64, 4096, 0, 12, &build_inner(None, 0, &target, Some((2, BadSeg::Unsupported))));
+        let core_trunc = wrap_filter8(SEG as u64, 4096, 0, 12, &build_inner(None, 0, &target, Some((2, BadSeg::Truncated))));
+        let core_ctrl = wrap_filter8(SEG as u64, 4096, 0, 12, &build_inner(None, 0, &target, None));
+
+        for (label, delta, expected) in [
+            ("core_unsup", &core_unsup, Error::UnsupportedVersion),
+            ("core_trunc", &core_trunc, Error::Truncated),
+            ("core_ctrl", &core_ctrl, Error::Corrupt),
+        ] {
+            assert_eq!(crate::decode(b"", delta), Err(expected), "{label} whole-buffer decode");
+            for threads in [1usize, 2, 8] {
+                let mut out_s = Vec::new();
+                let err_s = decode_stream_mut(&mut [], &delta[..], &mut out_s, DecodeOptions::default().threads(threads))
+                    .expect_err("must fail");
+                assert_eq!(err_s.get_ref().and_then(|e| e.downcast_ref::<Error>()), Some(&expected), "{label} stream t={threads}");
+                assert_eq!(out_s.len(), SEG, "{label} stream must stop forwarding once segment 1's slot refuses");
+
+                let mut out_m = Vec::new();
+                let err_m = decode_mapped_mut(&mut [], delta, &mut out_m, DecodeOptions::default().threads(threads))
+                    .expect_err("must fail");
+                assert_eq!(err_m.get_ref().and_then(|e| e.downcast_ref::<Error>()), Some(&expected), "{label} mapped t={threads}");
+                assert_eq!(out_m.len(), SEG, "{label} mapped must stop forwarding once segment 1's slot refuses");
+            }
+        }
+        // Genuine sink I/O error on segment 0 propagates directly.
+        let sink_err = decode_stream_mut(&mut [], &core_unsup[..], FailWriter, DecodeOptions::default().threads(1))
+            .expect_err("sink error must propagate");
+        assert_eq!(sink_err.kind(), io::ErrorKind::BrokenPipe);
+
+        // Part B: Filter 8 around Filter 7 (`undo_in_order`) across all thread counts and forced worker orders.
+        let filt_unsup = wrap_filter8(
+            SEG as u64,
+            4096,
+            0,
+            12,
+            &build_inner(Some(filter::PE_TABLES), 0, &target, Some((2, BadSeg::Unsupported))),
+        );
+        let filt_ctrl = wrap_filter8(
+            SEG as u64,
+            4096,
+            0,
+            12,
+            &build_inner(Some(filter::PE_TABLES), 0, &target, None),
+        );
+
+        for (label, delta, expected) in [
+            ("filt7_unsup", &filt_unsup, Error::UnsupportedVersion),
+            ("filt7_ctrl", &filt_ctrl, Error::Corrupt),
+        ] {
+            assert_eq!(crate::decode(b"", delta), Err(expected), "{label} whole-buffer decode");
+            for (threads, hold) in [
+                (1usize, None),
+                (2, None),
+                (8, None),
+                (2, Some((0usize, 1usize))),
+                (2, Some((1, 2))),
+                (2, Some((2, 2))),
+            ] {
+                let _clear = ClearHold;
+                TEST_HOLD_SEGMENT.set(hold);
+                let mut out = Vec::new();
+                let err = decode_stream_mut(&mut [], &delta[..], &mut out, DecodeOptions::default().threads(threads))
+                    .expect_err("must fail");
+                assert_eq!(
+                    err.get_ref().and_then(|e| e.downcast_ref::<Error>()),
+                    Some(&expected),
+                    "{label} stream t={threads} hold={hold:?}"
+                );
+                assert!(out.len() <= SEG, "{label} must stop forwarding after segment 1's slot refusal");
+                if hold.is_some() && crate::sync::THREADS {
+                    assert!(TEST_HOLD_REACHED.get(), "{label} hold {hold:?} must be reached");
+                }
+            }
+            for (threads, hold) in [(1usize, None), (2, Some((2usize, 2usize)))] {
+                let _clear = ClearHold;
+                TEST_HOLD_SEGMENT.set(hold);
+                let mut out = Vec::new();
+                let err = decode_mapped_mut(&mut [], delta, &mut out, DecodeOptions::default().threads(threads))
+                    .expect_err("must fail");
+                assert_eq!(err.get_ref().and_then(|e| e.downcast_ref::<Error>()), Some(&expected));
+                assert!(out.len() <= SEG);
+                if hold.is_some() && crate::sync::THREADS {
+                    assert!(TEST_HOLD_REACHED.get());
+                }
+            }
+        }
+        let sink_err = decode_stream_mut(&mut [], &filt_unsup[..], FailWriter, DecodeOptions::default().threads(1))
+            .expect_err("sink error must propagate");
+        assert_eq!(sink_err.kind(), io::ErrorKind::BrokenPipe);
+
+        // Part C: Filter 8 around Filter 13 where segment 0 has a non-zero slot (`4096..4128`) and
+        // segment 1 triggers Filter 13's `S * E > L` (`TooLarge`) undo refusal -> `TooLarge` wins.
+        let mut pe_refused = vec![0u8; 2 * SEG];
+        pe_refused[0..2].copy_from_slice(b"MZ");
+        let p = 0x80usize;
+        pe_refused[0x3c..0x40].copy_from_slice(&u32::try_from(p).unwrap().to_le_bytes());
+        pe_refused[p..p + 4].copy_from_slice(b"PE\0\0");
+        pe_refused[p + 4..p + 6].copy_from_slice(&0x8664u16.to_le_bytes());
+        pe_refused[p + 6..p + 8].copy_from_slice(&14u16.to_le_bytes());
+        pe_refused[p + 20..p + 22].copy_from_slice(&240u16.to_le_bytes());
+        let opt = p + 24;
+        pe_refused[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        pe_refused[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+        pe_refused[opt + 136..opt + 140].copy_from_slice(&0x20000u32.to_le_bytes());
+        pe_refused[opt + 140..opt + 144].copy_from_slice(&12u32.to_le_bytes());
+        let sh = opt + 240;
+        pe_refused[sh + 8..sh + 12].copy_from_slice(&12u32.to_le_bytes());
+        pe_refused[sh + 12..sh + 16].copy_from_slice(&0x20000u32.to_le_bytes());
+        pe_refused[sh + 16..sh + 20].copy_from_slice(&12u32.to_le_bytes());
+        pe_refused[sh + 20..sh + 24].copy_from_slice(&u32::try_from(SEG).unwrap().to_le_bytes());
+        for i in 1..14usize {
+            let s = sh + i * 40;
+            pe_refused[s + 36..s + 40].copy_from_slice(&0x2000_0000u32.to_le_bytes());
+        }
+        pe_refused[4096..4128].fill(0xBB); // non-zero slot in segment 0!
+        let filt13_too_large = wrap_filter8(
+            0,
+            4096,
+            0,
+            12,
+            &build_inner(Some(filter::PE_UNWIND), 0, &pe_refused, None),
+        );
+        assert_eq!(crate::decode(b"", &filt13_too_large), Err(Error::TooLarge));
+        for threads in [1usize, 2, 8] {
+            let mut out = Vec::new();
+            let err = decode_stream_mut(&mut [], &filt13_too_large[..], &mut out, DecodeOptions::default().threads(threads))
+                .expect_err("must fail with TooLarge");
+            assert_eq!(err.get_ref().and_then(|e| e.downcast_ref::<Error>()), Some(&Error::TooLarge));
+            assert_eq!(out.len(), 0);
         }
     }
 }
