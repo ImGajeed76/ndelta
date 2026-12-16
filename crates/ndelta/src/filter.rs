@@ -5002,11 +5002,14 @@ mod tests {
             assert_eq!(read_entry1(&summed), (X1.wrapping_add(X0), F1.wrapping_add(F0)));
 
             // Streamed Undo::plan + Undo::advance matches whole-buffer inverse.
-            let choice = Choice { filter: ELF_TABLES, go: [0; 2] };
-            let mut undo = Undo::plan(choice, &coded[..]).expect("streamed plan for empty .eh_frame");
-            let mut streamed = coded.clone();
-            undo.advance(&mut streamed, 0, IMG_LEN, crate::Lim::none(usize::MAX)).unwrap();
-            assert_eq!(streamed, orig);
+            #[cfg(feature = "std")]
+            {
+                let choice = Choice { filter: ELF_TABLES, go: [0; 2] };
+                let mut undo = Undo::plan(choice, &coded[..]).expect("streamed plan for empty .eh_frame");
+                let mut streamed = coded.clone();
+                undo.advance(&mut streamed, 0, IMG_LEN, crate::Lim::none(usize::MAX)).unwrap();
+                assert_eq!(streamed, orig);
+            }
         }
 
         // Interior empty range (0x20): overlaps 0..0x40, so rejected and table stays unchanged.
