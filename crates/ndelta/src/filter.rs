@@ -1244,7 +1244,7 @@ pub(crate) fn elf_headers(data: &(impl Bytes + ?Sized)) -> Option<((usize, usize
 /// The unwind tables of a little-endian ELF64 file, found through the section headers: a
 /// `.eh_frame_hdr` of version 1 with a 32-bit PC-relative `.eh_frame` pointer, a 32-bit count
 /// and a table of 32-bit offsets from its start, and an `.eh_frame`. Both sections must lie
-/// after the ELF header and apart from each other, the section headers and their names, which
+/// apart from the ELF header (`0..0x40`), each other, the section headers and their names, which
 /// the filter must leave as they are (the decoder reads them from its output).
 fn unwind_tables(data: &(impl Bytes + ?Sized)) -> Option<Unwind> {
     let (sections, names, headers) = elf_headers(data)?;
@@ -4915,5 +4915,110 @@ mod tests {
         assert_ne!(tail2, orig2, "FuncInfo and map should be rewritten");
         assert_eq!(pe_unwind_in(&mut tail2, origin, &layout, (false, false), 256), Ok(true));
         assert_eq!(tail2, orig2, "forward + inverse round-trip near u32::MAX / 32-bit usize::MAX must match");
+    }
+
+    /// Filter 11 (`unwind_tables`) treats the ELF header `0..0x40` with the same half-open
+    /// non-overlap test (`a.1 <= b.0 || b.1 <= a.0`) as the other fixed ranges: an empty
+    /// `.eh_frame` at offset `0` (origin) or `0x40` (upper endpoint) is accepted and
+    /// `.eh_frame_hdr`'s columns are rewritten, whereas an empty `.eh_frame` strictly inside
+    /// `0..0x40` (e.g. `0x20`) overlaps it and leaves `.eh_frame_hdr` untouched (council r25,
+    /// Astra F2 / Opus B1).
+    #[test]
+    fn elf_unwind_empty_eh_frame_origin_interior_and_header_end() {
+        const HDR_OFF: usize = 0x40;
+        const HDR_LEN: usize = 12 + 2 * 8; // 2 entries
+        const STR_OFF: usize = 0x60;
+        const SHDR_OFF: usize = 0x90;
+        const IMG_LEN: usize = SHDR_OFF + 4 * 64;
+        const X0: u32 = 0x100;
+        const F0: u32 = 0x200;
+        const X1: u32 = 0x150;
+        const F1: u32 = 0x240;
+
+        let make_elf = |eh_frame_off: u64| {
+            let mut img = vec![0u8; IMG_LEN];
+            // Little-endian ELF64 header (`0..0x40`).
+            img[0..6].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1]);
+            img[0x28..0x30].copy_from_slice(&(SHDR_OFF as u64).to_le_bytes()); // e_shoff
+            img[0x3a..0x3c].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+            img[0x3c..0x3e].copy_from_slice(&4u16.to_le_bytes()); // e_shnum
+            img[0x3e..0x40].copy_from_slice(&1u16.to_le_bytes()); // e_shstrndx = 1
+
+            // `.eh_frame_hdr` at `0x40..0x5c`: version 1, 2 entries `(X0, F0)` and `(X1, F1)`.
+            img[HDR_OFF..HDR_OFF + 4].copy_from_slice(&[1, 0x1b, 0x03, 0x3b]);
+            img[HDR_OFF + 8..HDR_OFF + 12].copy_from_slice(&2u32.to_le_bytes());
+            img[HDR_OFF + 12..HDR_OFF + 16].copy_from_slice(&X0.to_le_bytes());
+            img[HDR_OFF + 16..HDR_OFF + 20].copy_from_slice(&F0.to_le_bytes());
+            img[HDR_OFF + 20..HDR_OFF + 24].copy_from_slice(&X1.to_le_bytes());
+            img[HDR_OFF + 24..HDR_OFF + 28].copy_from_slice(&F1.to_le_bytes());
+
+            // `.shstrtab` at `0x60`.
+            let names = b"\0.shstrtab\0.eh_frame_hdr\0.eh_frame\0";
+            img[STR_OFF..STR_OFF + names.len()].copy_from_slice(names);
+
+            let write_shdr = |buf: &mut [u8], idx: usize, name: u32, sh_type: u32, off: u64, size: u64| {
+                let s = SHDR_OFF + idx * 64;
+                buf[s..s + 4].copy_from_slice(&name.to_le_bytes());
+                buf[s + 4..s + 8].copy_from_slice(&sh_type.to_le_bytes());
+                buf[s + 0x18..s + 0x20].copy_from_slice(&off.to_le_bytes());
+                buf[s + 0x20..s + 0x28].copy_from_slice(&size.to_le_bytes());
+            };
+            // Section 1: `.shstrtab`
+            write_shdr(&mut img, 1, 1, 3, STR_OFF as u64, names.len() as u64);
+            // Section 2: `.eh_frame_hdr`
+            write_shdr(&mut img, 2, 11, 1, HDR_OFF as u64, HDR_LEN as u64);
+            // Section 3: empty `.eh_frame` (`SHT_PROGBITS`, size 0) at `eh_frame_off`.
+            write_shdr(&mut img, 3, 25, 1, eh_frame_off, 0);
+            img
+        };
+
+        let read_entry1 = |img: &[u8]| {
+            (
+                u32::from_le_bytes(img[HDR_OFF + 20..HDR_OFF + 24].try_into().unwrap()),
+                u32::from_le_bytes(img[HDR_OFF + 24..HDR_OFF + 28].try_into().unwrap()),
+            )
+        };
+
+        // Origin (0) and upper endpoint (0x40): accepted; entry 1 is delta-coded and restored.
+        for off in [0u64, 0x40] {
+            let orig = make_elf(off);
+            let off_usize = usize::try_from(off).unwrap();
+            let u = unwind_tables(&orig[..]).expect("empty .eh_frame at header endpoint must be accepted");
+            assert_eq!(u.frames, (off_usize, off_usize));
+            assert_eq!(u.entries, 2);
+
+            let mut coded = orig.clone();
+            unwind(&mut coded, true).unwrap();
+            assert_eq!(read_entry1(&coded), (X1.wrapping_sub(X0), F1.wrapping_sub(F0)));
+
+            // Whole-buffer inverse.
+            let mut restored = coded.clone();
+            unwind(&mut restored, false).unwrap();
+            assert_eq!(restored, orig);
+
+            // Inverse directly on raw `(X0, F0), (X1, F1)` sums entry 1 by `(X0, F0)`.
+            let mut summed = orig.clone();
+            unwind(&mut summed, false).unwrap();
+            assert_eq!(read_entry1(&summed), (X1.wrapping_add(X0), F1.wrapping_add(F0)));
+
+            // Streamed Undo::plan + Undo::advance matches whole-buffer inverse.
+            let choice = Choice { filter: ELF_TABLES, go: [0; 2] };
+            let mut undo = Undo::plan(choice, &coded[..]).expect("streamed plan for empty .eh_frame");
+            let mut streamed = coded.clone();
+            undo.advance(&mut streamed, 0, IMG_LEN, crate::Lim::none(usize::MAX)).unwrap();
+            assert_eq!(streamed, orig);
+        }
+
+        // Interior empty range (0x20): overlaps 0..0x40, so rejected and table stays unchanged.
+        let interior = make_elf(0x20);
+        assert!(unwind_tables(&interior[..]).is_none());
+        let mut fwd = interior.clone();
+        unwind(&mut fwd, true).unwrap();
+        assert_eq!(fwd, interior);
+        assert_eq!(read_entry1(&fwd), (X1, F1));
+        let mut inv = interior.clone();
+        unwind(&mut inv, false).unwrap();
+        assert_eq!(inv, interior);
+        assert_eq!(read_entry1(&inv), (X1, F1));
     }
 }

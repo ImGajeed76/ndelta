@@ -2277,10 +2277,11 @@ section (`sh_offset`, `sh_size`, ending within the file), and a section's name t
 its `sh_name` (u32 at +0) in that range. The first section named `.eh_frame_hdr` and the first
 named `.eh_frame` (names compared with their NUL, which must lie in the range) are the tables,
 each over `sh_offset` to `sh_offset + sh_size` (within the file; not of type 8, `SHT_NOBITS`)
-at address `A` = the low 32 bits of `sh_addr` (u64 at +0x10). Both tables must start at or
-after 0x40 and not overlap each other, the section header table or the names' range (where ranges
+at address `A` = the low 32 bits of `sh_addr` (u64 at +0x10). Both tables must not overlap the
+first 0x40 bytes, each other, the section header table or the names' range (where ranges
 `[a, a + m)` and `[b, b + n)` are apart when `a + m <= b` or `b + n <= a`, so an empty range
-strictly inside another overlaps it, one at its start or end does not);
+strictly inside another overlaps it, one at its start or end — including offset 0 or 0x40 — does
+not);
 `.eh_frame_hdr` must be at least 12 bytes and start `01 1B 03 3B` (version 1, a 32-bit
 PC-relative `.eh_frame` pointer, a u32 count, a table of 32-bit offsets from the section's
 start). Else the unwind tables stay as they are. Its table: from byte 12, `n` = the smaller
@@ -2372,14 +2373,23 @@ Back: the index first, then the rest of `__unwind_info` with the layout read fro
 `__unwind_info`'s header stay.
 
 **Filter 13 (PE unwind data)**: forward, the unwind data (below), then filter 7; back,
-filter 7, then the unwind data. In an image filter 2 applies to (its exception table as
-there), with the section table as for filter 2, an address range of `len` bytes at RVA `r`
-lies in the file at `PointerToRawData + r - VirtualAddress` of the first section without
-`IMAGE_SCN_MEM_EXECUTE` whose `VirtualAddress <= r < VirtualAddress + SizeOfRawData` (the raw
-size cut to the file), if all of it lies in that section's raw data and ends no later than
-the exception table; else it is *not found*. The *fixed ranges* are the headers (offset 0 to
-the end of the section table), the exception table and the base relocation directory (as
-for filter 7, if any). Two ranges *overlap* if both are non-empty and they share a byte.
+filter 7, then the unwind data. *Layout*: in an image filter 2 applies to (its exception table
+`pdata.0 .. pdata.1` as there, cut to whole 12-byte entries so it has `E = (pdata.1 - pdata.0) / 12`
+entries), with the section table as for filter 2 (`S` = `NumberOfSections` 40-byte entries, all
+lying in the file; each section's raw size cut to `min(SizeOfRawData, file_len - PointerToRawData)`,
+0 if `PointerToRawData >= file_len`), let `start` be the smallest `PointerToRawData` among
+sections without `IMAGE_SCN_MEM_EXECUTE` (`0x20000000`) whose cut raw size is nonzero and whose
+`PointerToRawData < pdata.1`. If there is no exception table or no such section, that side has
+*no unwind layout*: its unwind data stays as it is (only filter 7 applies), and none of the
+unwind work checks below run on that side. Else its *span* is `min(start, pdata.0) .. pdata.1`,
+of length `L = span.1 - span.0`. An address range of `len` bytes at RVA `r` lies in the file at
+`PointerToRawData + r - VirtualAddress` of the first section without `IMAGE_SCN_MEM_EXECUTE`
+whose `VirtualAddress <= r < VirtualAddress +` cut raw size, if all of it lies in that section's
+cut raw data and ends no later than `pdata.1`; else it is *not found*. The *fixed ranges* are the
+headers (offset 0 to the end of the section table), the exception table and the base relocation
+directory (as for filter 7, if any). Two ranges *overlap* if both are non-empty and they share a
+byte (for record-piece and candidate-header overlap lookups, any range starting at or above `2^32`
+also counts as overlapping every query).
 
 *Records*: the exception table's entries' unwind RVAs (u32 at +8), distinct, in increasing
 order, each with the start (u32 at +0) of the first entry naming it; at its 4 bytes found at
@@ -2419,6 +2429,33 @@ are, then the offsets), then the record words. Back: the record words first (by 
 then the FuncInfos found with the restored words, in the opposite order (each: the offsets,
 then the maps' fields through them).
 
+*Deterministic acceptance checks* (enforced unconditionally, even without a caller memory limit;
+failure is too large, `TooLarge`):
+- *Section-lookup limit*: on either side that has an unwind layout, `S * E <= L` must hold
+  (counting all `S` sections, including code and empty sections, and the `E` whole 12-byte
+  exception entries, with saturating multiplication).
+- *Base side (checked before applying the forward filter to the base and before decoding the
+  inner delta)*: if the base has an unwind layout, (1) when combined with filter 16 (filter
+  `16 + 13 = 29`), the base's Go `pcHeader` offset must satisfy `go[0] >= span.1`; and (2) a
+  forward dry pass runs on the unfiltered base: `S * E <= L` must hold, and across all
+  rewritten FuncInfos whose header (`f .. f + 40`) overlaps no record piece, no other candidate
+  header and no fixed range, every non-empty range among each such FuncInfo's header, its found
+  maps (unwind, IP-to-state and try-block) and its first 16 try-block entries' found handler
+  arrays is collected into one global list; every collected range must start below `2^32` and
+  all collected ranges must be pairwise disjoint (sorted by start, each `start >=` previous
+  `end`).
+- *Output side (checked after decoding the inner delta and restoring filter 7; the base dry pass
+  and `go >= span.1` check are not repeated on output)*: if the output has an unwind layout,
+  (1) `S * E <= L` must hold, and (2) the reverse FuncInfo walk tracks a byte budget initialized
+  to `left = L`. Each rewritten FuncInfo whose header (`f .. f + 40`) overlaps no record piece,
+  no other candidate header and no fixed range charges `24` bytes, plus — when its maps, handler
+  arrays and header all lie apart from each other and from the fixed ranges and none of its maps
+  or handler arrays overlaps any record piece or candidate header — the full byte lengths
+  (`end - start`) of its found unwind map, IP-to-state map and handler arrays (the try-block
+  descriptor map has no rewritten field and contributes 0; a FuncInfo skipped by the header
+  overlap check contributes 0). If an applicable FuncInfo's charge exceeds `left`, its maps are
+  not rewritten and decoding fails as too large (`TooLarge`).
+
 **Filter 16 (Go function table)**, Go 1.20 and later: the table is found through the
 `pcHeader` at the offset the delta gives for that side (the encoder writes the first one in
 the file at an offset that is a multiple of 8): the bytes `F1 FF FF FF 00 00`, a byte 1, 2 or
@@ -2437,8 +2474,8 @@ difference from the same field of the last record rewritten (wrapping; the first
 0); the record ends 40 bytes on. Then the entries: the code and the record offset of each of
 the `nfunc + 1` become their difference from the entry before's (the first's from 0). Undone
 in the reverse order: the entries by summing, then the records through them. The header stays,
-so the result finds the same table. With filter 1, 6, 7 or 11 (filter 16 plus its number): forward
-this filter first, then the other; undone the other first.
+so the result finds the same table. With filter 1, 6, 7, 11, 12 or 13 (filter 16 plus its
+number): forward this filter first, then the other; undone the other first.
 
 **Filter 8 (page hashes)**: `0x20`, varint 8, varint `count` (1 to 64; corrupt otherwise), then per table four
 varints: `start`, `limit` (not 0), `gap` and `page_log` (12 to 16), each checked as it is read
@@ -2484,8 +2521,8 @@ bytes is truncated, another first byte corrupt), so a fault of the inner delta i
 
 *Call-site tables* of a little-endian ELF64 file (`7F 45 4C 46 02 01`, section headers and their
 names as for filter 11): the first sections named `.eh_frame` and `.gcc_except_table`, each with
-data in the file, starting at or after 0x40, apart from each other, the section header table
-and the names' range; addresses are their `sh_addr`'s low 32 bits. `.eh_frame` is walked as for
+data in the file, apart from the first 0x40 bytes, each other, the section header table and the
+names' range (using filter 11's interval test); addresses are their `sh_addr`'s low 32 bits. `.eh_frame` is walked as for
 filter 11 (records from its start to a length of 0, `FFFFFFFF`, below 4 or past the section; a
 CIE id of 0 marks a CIE, else the CIE is at the id field's offset minus the id, and must be one
 read before). A CIE's augmentation (version 1 or 3, a string starting `z`; code and data

@@ -157,8 +157,8 @@ const fn pointer(encoding: u8) -> Option<(usize, bool)> {
 }
 
 /// The `.eh_frame` and `.gcc_except_table` sections of a little-endian ELF64 file: file range
-/// and address (low 32 bits) of each, after the ELF header and apart from the section headers
-/// and their names.
+/// and address (low 32 bits) of each, apart from the ELF header (`0..0x40`), each other, the
+/// section headers and their names.
 fn sections(data: &[u8]) -> Option<(Section, Section)> {
     let (sections, names, headers) = elf_headers(data)?;
     let frames = elf_section(data, sections, names, b".eh_frame\0")?;

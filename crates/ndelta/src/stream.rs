@@ -1568,13 +1568,21 @@ fn undo_in_order(
                 next += 1;
                 if let Some(undo) = undo {
                     let adv_lim = undo_hold.get().map_or(lim, |h| h.lim(lim.out));
-                    let done = {
+                    let advanced = {
                         let _working = starter.enter();
                         undo.advance(&mut held, held_at, size, adv_lim)
-                    }
-                    .map_err(invalid)?
-                    .min(held_at + held.len())
-                        - held_at;
+                    };
+                    let done = match advanced {
+                        Ok(done) => done.min(held_at + held.len()) - held_at,
+                        // Without a memory limit, inner decode faults take precedence over a
+                        // structural undo refusal (e.g. Filter 13 `PeLayout::few` / `left`),
+                        // matching whole-buffer `decode` across all thread counts and schedules.
+                        Err(e) if !lim.limited() => {
+                            let (end, err) = fault.unwrap_or((parts.len(), e));
+                            return Err(first_fault(end, err, &ready, next));
+                        }
+                        Err(e) => return Err(invalid(e)),
+                    };
                     if let Some(sign) = sign {
                         sign.forget(undo.changed.clone());
                     }
@@ -3159,8 +3167,9 @@ mod tests {
         pe[SEG + 12..SEG + 16].copy_from_slice(&2u32.to_le_bytes());
 
         // Non-empty base with a small 24-byte .pdata (2 entries) so `decode_stream_mut` filters
-        // the base in place within `max_memory = 150_000` (only 216 B scratch) and must restore
-        // it on error, while the target output's 40,008-byte .pdata requires 360,072 B scratch.
+        // the base in place within `max_memory = 150_000` (792 B forward scratch, dropped before
+        // planning) and must restore it on error, while the target output's 40,008-byte .pdata
+        // requires 360,072 B inverse scratch.
         let mut original_base = pe.clone();
         original_base[opt + 140..opt + 144].copy_from_slice(&24u32.to_le_bytes());
         original_base[sh + 8..sh + 12].copy_from_slice(&24u32.to_le_bytes());
@@ -3224,11 +3233,10 @@ mod tests {
                 Some(&Error::TooLarge),
                 "threads={threads} hold={hold:?} must report TooLarge like 1 thread"
             );
+            assert_eq!(out.len(), SEG, "threads={threads} hold={hold:?} must write only segment 0 before failing on segment 1");
             assert_eq!(base, original_base, "mutable base must be restored on error");
-            // When seg 1 is held for seg 2's arrival (wait_for = 1), seg 2's error must satisfy
-            // the barrier before seg 1 runs.
-            if hold == Some((1, 1)) && crate::sync::THREADS {
-                assert!(TEST_HOLD_REACHED.get(), "seg 1 hold must observe seg 2's early fault");
+            if hold.is_some() && crate::sync::THREADS {
+                assert!(TEST_HOLD_REACHED.get(), "controlled hold {hold:?} must observe its threshold");
             }
         }
 
@@ -3252,11 +3260,235 @@ mod tests {
                 Some(&Error::Corrupt),
                 "threads={threads} hold={hold:?} must report Corrupt once segment 1 undo succeeds"
             );
+            assert_eq!(out.len(), 2 * SEG, "threads={threads} hold={hold:?} must write segments 0 and 1 before failing on segment 2");
             assert_eq!(base, original_base, "mutable base must be restored on error");
             if hold.is_some() && crate::sync::THREADS {
-                assert!(TEST_HOLD_REACHED.get(), "controlled hold must observe its threshold");
+                assert!(TEST_HOLD_REACHED.get(), "controlled hold {hold:?} must observe its threshold");
             }
         }
+    }
+
+    /// Without a memory limit, a Filter 13 (`PE_UNWIND`) structural refusal (`!layout.few()`) in
+    /// `Undo::advance` must not preempt a later inner-segment decode error (`Corrupt`), matching
+    /// whole-buffer `decode` across all thread counts and worker completion orders while keeping
+    /// `TooLarge` when all inner segments decode and preserving writer errors (council r25,
+    /// Astra F1).
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn undo_in_order_unlimited_inner_error_precedes_pe_structural_refusal() {
+        const SEG: usize = 65_536;
+        struct FailWriter;
+        impl Write for FailWriter {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "sink closed"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        // Build a PE32+ image with `S = 14` sections (1 non-code holding 12-byte `.pdata`, 13
+        // code sections) so `E = 1`, `L = 12`, and `S * E = 14 > 12 = L` (`!layout.few()`).
+        let make_refused_pe = |n_segs: usize, pdata_off: usize| {
+            let mut pe = vec![0u8; n_segs * SEG];
+            pe[0..2].copy_from_slice(b"MZ");
+            pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+            let p = 0x80usize;
+            pe[p..p + 4].copy_from_slice(b"PE\0\0");
+            pe[p + 4..p + 6].copy_from_slice(&0x8664u16.to_le_bytes()); // AMD64
+            pe[p + 6..p + 8].copy_from_slice(&14u16.to_le_bytes()); // S = 14 sections
+            pe[p + 20..p + 22].copy_from_slice(&240u16.to_le_bytes());
+            let opt = p + 24;
+            pe[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+            pe[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+            // Data directory 3 (.pdata): RVA = 0x20000, size = 12 -> 1 whole entry (E = 1).
+            pe[opt + 136..opt + 140].copy_from_slice(&0x20000u32.to_le_bytes());
+            pe[opt + 140..opt + 144].copy_from_slice(&12u32.to_le_bytes());
+            let sh = opt + 240;
+            // Section 0: non-code data section holding `.pdata` at `pdata_off..pdata_off + 12`.
+            pe[sh + 8..sh + 12].copy_from_slice(&12u32.to_le_bytes());
+            pe[sh + 12..sh + 16].copy_from_slice(&0x20000u32.to_le_bytes());
+            pe[sh + 16..sh + 20].copy_from_slice(&12u32.to_le_bytes());
+            pe[sh + 20..sh + 24].copy_from_slice(&u32::try_from(pdata_off).unwrap().to_le_bytes());
+            // Sections 1..14: code sections (`IMAGE_SCN_MEM_EXECUTE`) so they count in `S`
+            // without lowering `span.0`.
+            for i in 1..14usize {
+                let s = sh + 40 * i;
+                pe[s + 36..s + 40].copy_from_slice(&0x2000_0000u32.to_le_bytes());
+            }
+            pe
+        };
+
+        // Mutable base with 1 section and 24-byte `.pdata` (passes `holds` / `apart` and is
+        // modified in place by forward Filter 13 so we verify restoration on every error).
+        let make_base = |n_segs: usize| {
+            let mut base = vec![0u8; n_segs * SEG];
+            base[0..2].copy_from_slice(b"MZ");
+            base[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+            let p = 0x80usize;
+            base[p..p + 4].copy_from_slice(b"PE\0\0");
+            base[p + 4..p + 6].copy_from_slice(&0x8664u16.to_le_bytes());
+            base[p + 6..p + 8].copy_from_slice(&1u16.to_le_bytes());
+            base[p + 20..p + 22].copy_from_slice(&240u16.to_le_bytes());
+            let opt = p + 24;
+            base[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+            base[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+            base[opt + 136..opt + 140].copy_from_slice(&0x20000u32.to_le_bytes());
+            base[opt + 140..opt + 144].copy_from_slice(&24u32.to_le_bytes());
+            let sh = opt + 240;
+            base[sh + 8..sh + 12].copy_from_slice(&24u32.to_le_bytes());
+            base[sh + 12..sh + 16].copy_from_slice(&0x20000u32.to_le_bytes());
+            base[sh + 16..sh + 20].copy_from_slice(&24u32.to_le_bytes());
+            base[sh + 20..sh + 24].copy_from_slice(&0x1000u32.to_le_bytes());
+            base[0x1000..0x1004].copy_from_slice(&1u32.to_le_bytes());
+            base[0x100c..0x1010].copy_from_slice(&2u32.to_le_bytes());
+            let mut check = base.clone();
+            filter::Choice { filter: filter::PE_UNWIND, go: [0; 2] }.apply(&mut check, 0, true);
+            assert_ne!(check, base, "base must be modified by PE_UNWIND forward filter");
+            base
+        };
+
+        let build_delta = |base_len: usize, target: &[u8], corrupt_seg: Option<usize>| {
+            let n_segs = target.len() / SEG;
+            let mut delta = vec![filter::FILTER_BYTE, u8::try_from(filter::PE_UNWIND).unwrap()];
+            segmented_header(&mut delta, base_len as u64, target.len() as u64);
+            delta.push(16);
+            for k in 0..n_segs {
+                if corrupt_seg == Some(k) {
+                    let bad = [0x27u8];
+                    write_varint(&mut delta, 0);
+                    write_varint(&mut delta, ((bad.len() as u64) << 2) | crate::LAYOUT_SEPARATED);
+                    delta.extend_from_slice(&bad);
+                } else {
+                    let seg = &target[k * SEG..(k + 1) * SEG];
+                    let encoded = crate::encode_with(&[] as &[u8], seg, Options::level(1));
+                    assert_eq!(encoded[0] & 3, 0b10);
+                    let (head, used) = crate::read_varint(&encoded).unwrap();
+                    let (layout, _) = crate::parse_header(head);
+                    let body = &encoded[used..];
+                    write_varint(&mut delta, 0);
+                    write_varint(&mut delta, ((body.len() as u64) << 2) | layout);
+                    delta.extend_from_slice(body);
+                }
+            }
+            delta
+        };
+
+        // Part A: 2 segments, `.pdata` in segment 0 (`0x1000..0x100c`) -> crosses the planning
+        // boundary when segment 1 arrives before segment 0 vs after segment 0.
+        let base2 = make_base(2);
+        let target2 = make_refused_pe(2, 0x1000);
+        let delta2_corrupt = build_delta(base2.len(), &target2, Some(1));
+        let delta2_control = build_delta(base2.len(), &target2, None);
+
+        assert_eq!(crate::decode(&base2, &delta2_corrupt), Err(Error::Corrupt));
+        assert_eq!(crate::decode(&base2, &delta2_control), Err(Error::TooLarge));
+
+        for (label, delta, expected) in [
+            ("corrupt_seg1", &delta2_corrupt, Error::Corrupt),
+            ("valid_control", &delta2_control, Error::TooLarge),
+        ] {
+            for (threads, hold) in [
+                (1usize, None),
+                (2, None),
+                (8, None),
+                (2, Some((0usize, 1usize))), // seg 1 arrives before seg 0 (pre-plan)
+                (2, Some((1, 1))),           // seg 0 arrives before seg 1 (triggers Undo::advance)
+            ] {
+                let _clear = ClearHold;
+                TEST_HOLD_SEGMENT.set(hold);
+                let mut base = base2.clone();
+                let mut out = Vec::new();
+                let err = decode_stream_mut(
+                    &mut base,
+                    &delta[..],
+                    &mut out,
+                    DecodeOptions::default().threads(threads),
+                )
+                .expect_err("must fail");
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(
+                    err.get_ref().and_then(|e| e.downcast_ref::<Error>()),
+                    Some(&expected),
+                    "{label} decode_stream_mut threads={threads} hold={hold:?} must match whole-buffer decode"
+                );
+                assert_eq!(out.len(), 0, "{label} must stop writing on segment 0 undo refusal");
+                assert_eq!(base, base2, "{label} must restore mutable base on error");
+                if hold.is_some() && crate::sync::THREADS {
+                    assert!(TEST_HOLD_REACHED.get(), "{label} hold {hold:?} must observe its threshold");
+                }
+            }
+
+            // Shared mapped route must agree as well.
+            for (threads, hold) in [(1usize, None), (2, Some((1usize, 1usize)))] {
+                let _clear = ClearHold;
+                TEST_HOLD_SEGMENT.set(hold);
+                let mut base = base2.clone();
+                let mut out = Vec::new();
+                let err = decode_mapped_mut(
+                    &mut base,
+                    delta,
+                    &mut out,
+                    DecodeOptions::default().threads(threads),
+                )
+                .expect_err("mapped route must fail");
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(err.get_ref().and_then(|e| e.downcast_ref::<Error>()), Some(&expected));
+                assert_eq!(out.len(), 0);
+                assert_eq!(base, base2);
+                if hold.is_some() && crate::sync::THREADS {
+                    assert!(TEST_HOLD_REACHED.get());
+                }
+            }
+        }
+
+        // Part B: 3 segments, `.pdata` in segment 1 (`SEG..SEG + 12`), segment 2 corrupt ->
+        // exercises both post-plan fault already recorded and post-plan fault not yet received,
+        // plus writer error ordering on segment 0.
+        let base3 = make_base(3);
+        let target3 = make_refused_pe(3, SEG);
+        let delta3_corrupt = build_delta(base3.len(), &target3, Some(2));
+        assert_eq!(crate::decode(&base3, &delta3_corrupt), Err(Error::Corrupt));
+
+        for (threads, hold) in [
+            (1usize, None),
+            (2, Some((1usize, 2usize))), // seg 0 + seg 2 arrive before seg 1 (`fault` already set)
+            (2, Some((2, 2))),           // seg 0 + seg 1 arrive before seg 2 (`fault` is None)
+        ] {
+            let _clear = ClearHold;
+            TEST_HOLD_SEGMENT.set(hold);
+            let mut base = base3.clone();
+            let mut out = Vec::new();
+            let err = decode_stream_mut(
+                &mut base,
+                &delta3_corrupt[..],
+                &mut out,
+                DecodeOptions::default().threads(threads),
+            )
+            .expect_err("segment 2 is corrupt");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                err.get_ref().and_then(|e| e.downcast_ref::<Error>()),
+                Some(&Error::Corrupt),
+                "post-plan 3-seg threads={threads} hold={hold:?} must report Corrupt"
+            );
+            assert_eq!(out.len(), SEG, "must write segment 0 and stop before segment 1");
+            assert_eq!(base, base3);
+            if hold.is_some() && crate::sync::THREADS {
+                assert!(TEST_HOLD_REACHED.get(), "3-seg hold {hold:?} must observe its threshold");
+            }
+        }
+
+        // Writer error on segment 0 must still be returned directly before segment 1's undo.
+        let mut base = base3.clone();
+        let err = decode_stream_mut(
+            &mut base,
+            &delta3_corrupt[..],
+            FailWriter,
+            DecodeOptions::default().threads(1),
+        )
+        .expect_err("writer fails on segment 0");
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(base, base3);
     }
 
     /// Decode work and time estimators must saturate rather than overflowing `u64` on large
