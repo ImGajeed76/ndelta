@@ -2446,7 +2446,11 @@ failure is too large, `TooLarge`):
   maps (unwind, IP-to-state and try-block) and its first 16 try-block entries' found handler
   arrays is collected into one global list; every collected range must start below `2^32` and
   all collected ranges must be pairwise disjoint (sorted by start, each `start >=` previous
-  `end`).
+  `end`). When combined with filter 16 (filter `16 + 13 = 29`) and the unfiltered base has no
+  unwind layout, if applying filter 16's forward pass at `go[0]` would introduce an unwind
+  layout, decoding likewise fails as too large (`TooLarge`) before any unwind work (rolling back
+  filter 16 on mutable bases; since filter 16 writes only at offsets `>= go[0] + 72`, any layout
+  it introduces necessarily violates `go[0] >= span.1`).
 - *Output side (checked after decoding the inner delta and restoring filter 7; the base dry pass
   and `go >= span.1` check are not repeated on output)*: if the output has an unwind layout,
   (1) `S * E <= L` must hold, and (2) the reverse FuncInfo walk tracks a byte budget initialized

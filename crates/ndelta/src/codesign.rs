@@ -393,7 +393,13 @@ impl<'t> Signing<'t, '_> {
 
     /// Returns how many charged bytes are no longer needed for `state` and deducts them from
     /// `state.1`. Call [`Self::give_freed`] with the returned count after dropping the lock.
+    #[inline(never)]
     fn take_freed(&self, state: &mut HashCache) -> usize {
+        if let Some(hashes) = &mut state.0
+            && hashes.is_empty()
+        {
+            hashes.clear();
+        }
         if self.hold.is_none() {
             return 0;
         }

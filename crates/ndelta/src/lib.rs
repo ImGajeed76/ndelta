@@ -476,9 +476,10 @@ impl DecodeOptions {
     /// step that needs more than `bytes` beside what the layers outside it hold fails with
     /// [`Error::TooLarge`], on any number of threads alike; one that fits waits for other
     /// threads to give memory back, so the output and the errors are those of one thread. With
-    /// a limit, a container scans its base and rebuilds its streams on one thread, signed
-    /// streaming decodes run segments on one thread, and archive
-    /// entries holding memory decode one at a time (the work inside each still on all threads).
+    /// a limit, a container scans its base and rebuilds its streams on one thread, mutable signed
+    /// streaming decodes (`decode_stream_mut`, `decode_mapped_mut`) run segments on one thread,
+    /// and archive entries holding memory decode one at a time (the work inside each still on all
+    /// threads).
     #[must_use]
     pub const fn max_memory(self, bytes: Option<usize>) -> Self {
         Self { max_memory: unlimited(bytes), ..self }

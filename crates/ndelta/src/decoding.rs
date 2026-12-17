@@ -251,15 +251,7 @@ pub(crate) fn decode_one_mut(base: &mut [u8], delta: &[u8], lim: Lim<'_>) -> Res
             // The filter's scratch, held while the base is filtered: forward-only scratch (PE
             // unwind's dry pass) is given back once the base is rewritten, keeping only undo's
             // until `Filtered` drops.
-            let forward = choice.scratch(base, lim, true);
-            let undo = if forward > 0 { choice.scratch(base, lim, false) } else { 0 };
-            let held = lim.hold(forward)?;
-            // Where its tables hold (C20 sweep N3): then it is not left part rewritten.
-            choice.holds(base, 0, true)?;
-            choice.apply_held(base, 0, true);
-            if forward > undo {
-                held.give(forward - undo);
-            }
+            let held = choice.filter_base(base, lim, true)?;
             let filtered = Filtered::new(base, |base| choice.apply_held(base, 0, false), held.lim(lim.out));
             let out = decode_one(&filtered, inner, filtered.lim(lim.out));
             drop(filtered);

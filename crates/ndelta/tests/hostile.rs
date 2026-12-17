@@ -2564,3 +2564,181 @@ fn pe_unwind_discovery_header_roundtrip_and_mut_preservation() {
         }
     }
 }
+
+/// Filter 29 (`PE_UNWIND | GO_FUNCS`) must refuse a base when stepping Go's function table first
+/// would introduce a PE unwind layout where none existed before Go (council r28, Astra F1),
+/// returning `TooLarge` across every decode entry point (with and without `max_memory`) while
+/// leaving mutable caller bases bit-for-bit intact; ordinary no-layout Go and already-disjoint
+/// PE+Go (`go >= span.1`) controls must keep decoding cleanly.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn filter29_go_introduced_pe_layout_refused_across_entry_points() {
+    let put16 = |b: &mut [u8], o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+    let put32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    let put64 = |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+
+    // Astra R28 F1 witness: directory 3 at 0x120 starts unmapped (RVA 0x21c0, size 24),
+    // and Go functab at 0x118 (header at 0xa0) turns it into mapped RVA 0x11c0 ([0x3c0, 0x3d8)).
+    let mut img = vec![0u8; 0x400];
+    img[0..2].copy_from_slice(b"MZ");
+    put32(&mut img, 0x3c, 0x80);
+    img[0x80..0x84].copy_from_slice(b"PE\0\0");
+    put16(&mut img, 0x84, 0x8664);
+    put16(&mut img, 0x86, 1);
+    put16(&mut img, 0x94, 240);
+    put16(&mut img, 0x98, 0x20b);
+    put32(&mut img, 0x98 + 108, 16);
+    img[0xa0..0xa8].copy_from_slice(&[0xf1, 0xff, 0xff, 0xff, 0, 0, 1, 8]);
+    put64(&mut img, 0xa0 + 8, 1);
+    for k in 0..5 {
+        put64(&mut img, 0xa0 + 32 + 8 * k, 0x78);
+    }
+    put32(&mut img, 0x118, 0x1000);
+    put32(&mut img, 0x11c, 0);
+    put32(&mut img, 0x120, 0x21c0);
+    put32(&mut img, 0x124, 24);
+    let sh = 0x98 + 240;
+    put32(&mut img, sh + 8, 0x200);
+    put32(&mut img, sh + 12, 0x1000);
+    put32(&mut img, sh + 16, 0x200);
+    put32(&mut img, sh + 20, 0x200);
+    put32(&mut img, 0x3c8, 0x1160);
+    put32(&mut img, 0x3d4, 0x1180);
+    let rec = [0x08u8, 0, 0, 0, 0, 0, 0xff, 0, 0, 0, 0, 0];
+    img[0x360..0x36c].copy_from_slice(&rec);
+    img[0x380..0x38c].copy_from_slice(&rec);
+
+    // 1. Astra's exact splice delta `20 1d a0 01 00 1f` (and cut inner `20 1d a0 01 00 82`,
+    //    plus segmented inner delta hitting the streaming segmented mutable path).
+    let splice = [0x20u8, 0x1d, 0xa0, 0x01, 0x00, 0x1f];
+    let cut = [0x20u8, 0x1d, 0xa0, 0x01, 0x00, 0x82];
+    let mut seg = vec![0x20u8, 0x1d, 0xa0, 0x01, 0x00];
+    let seg_out = [0u8; 16];
+    let enc = ndelta::encode_with(b"", &seg_out, ndelta::Options::level(1).check(false).containers(false));
+    let (mut enc_head, mut enc_used) = (0u64, 0usize);
+    for &b in &enc {
+        enc_head |= u64::from(b & 0x7f) << (7 * enc_used);
+        enc_used += 1;
+        if b < 0x80 {
+            break;
+        }
+    }
+    let enc_layout = (enc_head >> 2) & 3;
+    let enc_body = &enc[enc_used..];
+    let diff = i64::try_from(seg_out.len()).unwrap() - i64::try_from(img.len()).unwrap();
+    varint(&mut seg, (((diff << 1) ^ (diff >> 63)).cast_unsigned() << 4) | (2 << 2) | 0b10);
+    seg.push(16); // segment size = 64 KiB (1 part covering 16 bytes)
+    varint(&mut seg, 0); // base cursor
+    varint(&mut seg, ((enc_body.len() as u64) << 2) | enc_layout);
+    seg.extend_from_slice(enc_body);
+
+    for opts in [ndelta::DecodeOptions::default(), ndelta::DecodeOptions::default().max_memory(Some(1 << 20))] {
+        for delta in [&splice[..], &cut[..], &seg[..]] {
+            assert_eq!(decoded(&img, delta, opts), Err(ndelta::Error::TooLarge));
+            let mut b_stream = img.clone();
+            let err = ndelta::decode_stream_mut(&mut b_stream, Chunked { data: delta, chunk: 7 }, std::io::sink(), opts).unwrap_err();
+            assert_eq!(error(&err), ndelta::Error::TooLarge);
+            assert_eq!(b_stream, img, "decode_stream_mut must leave base unchanged on Filter 29 refusal");
+            let mut b_mapped = img.clone();
+            let err = ndelta::decode_mapped_mut(&mut b_mapped, delta, std::io::sink(), opts).unwrap_err();
+            assert_eq!(error(&err), ndelta::Error::TooLarge);
+            assert_eq!(b_mapped, img, "decode_mapped_mut must leave base unchanged on Filter 29 refusal");
+        }
+    }
+
+    // 2. Positive controls: Filter 29 with ordinary no-layout Go buffer and already-disjoint PE+Go.
+    let mut plain_go = vec![0u8; 0x200];
+    plain_go[0x40..0x48].copy_from_slice(&[0xf1, 0xff, 0xff, 0xff, 0, 0, 1, 8]);
+    put64(&mut plain_go, 0x40 + 8, 1);
+    for k in 0..5 {
+        put64(&mut plain_go, 0x40 + 32 + 8 * k, 0x48);
+    }
+    put32(&mut plain_go, 0x88, 0x100);
+    put32(&mut plain_go, 0x8c, 16);
+    put32(&mut plain_go, 0x90, 0x200);
+    put32(&mut plain_go, 0x94, 56);
+    let plain_delta = [0x20u8, 0x1d, 0x40, 0x40, 0x15];
+    assert_eq!(decoded(&plain_go, &plain_delta, ndelta::DecodeOptions::default()).unwrap(), plain_go);
+
+    let mut disjoint = vec![0u8; 0x600];
+    disjoint[..0x400].copy_from_slice(&img);
+    disjoint[0xa0..0x104].fill(0);
+    disjoint[0x118..0x120].fill(0);
+    put32(&mut disjoint, 0x120, 0x11c0);
+    put32(&mut disjoint, 0x124, 24);
+    disjoint[0x400..0x408].copy_from_slice(&[0xf1, 0xff, 0xff, 0xff, 0, 0, 1, 8]);
+    put64(&mut disjoint, 0x400 + 8, 1);
+    for k in 0..5 {
+        put64(&mut disjoint, 0x400 + 32 + 8 * k, 0x48);
+    }
+    put32(&mut disjoint, 0x448, 0x100);
+    put32(&mut disjoint, 0x44c, 16);
+    put32(&mut disjoint, 0x450, 0x200);
+    put32(&mut disjoint, 0x454, 56);
+    let mut disjoint_delta = vec![0x20u8, 0x1d];
+    varint(&mut disjoint_delta, 0x400);
+    varint(&mut disjoint_delta, 0x400);
+    disjoint_delta.push(0x15);
+    assert_eq!(decoded(&disjoint, &disjoint_delta, ndelta::DecodeOptions::default()).unwrap(), disjoint);
+    let mut b_mut = disjoint.clone();
+    let mut out = Vec::new();
+    ndelta::decode_mapped_mut(&mut b_mut, &disjoint_delta, &mut out, ndelta::DecodeOptions::default()).unwrap();
+    assert_eq!(out, disjoint);
+    assert_eq!(b_mut, disjoint);
+}
+
+/// On `ELF_TABLES | GO_FUNCS` (Filter 27 = `11 | 16`), if `go_funcs` introduces a valid
+/// `.eh_frame_hdr` / `.eh_frame` layout whose unwind scratch exceeds `max_memory`, every decode
+/// entry point must refuse with `TooLarge` and mutable entry points must roll back Go so caller
+/// bases stay intact.
+#[test]
+fn pre_table_go_enforces_max_memory_and_restores_base() {
+    let put16 = |b: &mut [u8], o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+    let put32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    let put64 = |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+
+    let mut img = vec![0u8; 0x20400];
+    img[0..6].copy_from_slice(b"\x7fELF\x02\x01");
+    put64(&mut img, 0x28, 0x200);
+    put16(&mut img, 0x3a, 0x40);
+    put16(&mut img, 0x3c, 4);
+    put16(&mut img, 0x3e, 1);
+    put32(&mut img, 0x240 + 4, 3);
+    put64(&mut img, 0x240 + 0x18, 0x300);
+    put64(&mut img, 0x240 + 0x20, 0x40);
+    img[0x300..0x319].copy_from_slice(b"\0.eh_frame_hdr\0.eh_frame\0");
+    put32(&mut img, 0x280, 1);
+    put32(&mut img, 0x280 + 4, 1);
+    put64(&mut img, 0x280 + 0x10, 0x1000);
+    put64(&mut img, 0x280 + 0x18, 0x120);
+    put64(&mut img, 0x280 + 0x20, 0x40);
+    put32(&mut img, 0x2c0, 15);
+    put32(&mut img, 0x2c0 + 4, 1);
+    put64(&mut img, 0x2c0 + 0x10, 0x2000);
+    put64(&mut img, 0x2c0 + 0x18, 0x400);
+    put64(&mut img, 0x2c0 + 0x20, 0x20000);
+    img[0x60..0x68].copy_from_slice(&[0xf1, 0xff, 0xff, 0xff, 0, 0, 1, 8]);
+    put64(&mut img, 0x60 + 8, 1);
+    for k in 0..5 {
+        put64(&mut img, 0x60 + 32 + 8 * k, 0xb8);
+    }
+    put32(&mut img, 0x118, 0x1000_0000);
+    put32(&mut img, 0x120, u32::from_le_bytes([1, 0x1b, 0x03, 0x3b]).wrapping_add(0x1000_0000));
+
+    let splice = [0x20u8, 27, 0x60, 0x60, 0x15];
+    let tight = ndelta::DecodeOptions::default().max_memory(Some(64 * 1024));
+    assert_eq!(decoded(&img, &splice, tight), Err(ndelta::Error::TooLarge));
+    let mut b_stream = img.clone();
+    let err = ndelta::decode_stream_mut(&mut b_stream, &splice[..], std::io::sink(), tight).unwrap_err();
+    assert_eq!(error(&err), ndelta::Error::TooLarge);
+    assert_eq!(b_stream, img, "decode_stream_mut must restore base on Filter 27 post-pre scratch refusal");
+    let mut b_mapped = img.clone();
+    let err = ndelta::decode_mapped_mut(&mut b_mapped, &splice, std::io::sink(), tight).unwrap_err();
+    assert_eq!(error(&err), ndelta::Error::TooLarge);
+    assert_eq!(b_mapped, img, "decode_mapped_mut must restore base on Filter 27 post-pre scratch refusal");
+
+    // With sufficient memory budget, the exact same delta round-trips cleanly.
+    let ample = ndelta::DecodeOptions::default().max_memory(Some(4 << 20));
+    assert_eq!(decoded(&img, &splice, ample).unwrap(), img);
+}
+

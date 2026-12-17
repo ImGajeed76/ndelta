@@ -615,6 +615,7 @@ fn relative_nonzero(word: &mut [u8; 4], base: u32, forward: bool) {
 /// than its own (for the `FuncInfo`s and maps), the headers, the exception table or the base
 /// relocations, so every record and `FuncInfo` is found again as it was. The exception table
 /// must be as it is unfiltered.
+#[inline(never)]
 pub(crate) fn pe_unwound(data: &mut [u8], forward: bool) -> Result<(), Full> {
     match pe_layout(data) {
         Some(layout) => pe_unwind_in(data, 0, &layout, (forward, false), usize::MAX).map(drop),
@@ -1045,6 +1046,7 @@ fn rela_ranges(data: &(impl Bytes + ?Sized)) -> Vec<(usize, usize)> {
 /// Rewrites the RELA tables of an ELF64 file: each entry's offset and addend as the step from
 /// the previous entry's (`forward`), or back. Tables of pointers that only moved then read
 /// the same (Chrome 155 at level 3: −15%).
+#[inline(never)]
 pub(crate) fn rela(data: &mut [u8], forward: bool) {
     for (start, end) in rela_ranges(data) {
         rela_entries(&mut data[start..end], forward);
@@ -1154,6 +1156,7 @@ impl Relocated {
 /// Codes each RELATIVE relocation's word of an ELF64 file ([`Relocated`]) as the difference
 /// from its addend (`forward`), or back: GNU ld writes the addend there as well as in the
 /// table, so that the word changes whenever its target moves (lld writes zeros there).
+#[inline(never)]
 pub(crate) fn addends(data: &mut [u8], forward: bool) {
     let Some(mut words) = Relocated::of(data) else { return };
     for (start, end) in rela_ranges(data) {
@@ -1284,6 +1287,7 @@ fn has_unwind(data: &[u8]) -> bool {
 /// length as the gap to the next entry's address, and its LSDA pointer as the step from the
 /// previous FDE's LSDA (`forward`), or back. Its code addresses and lengths came to about half
 /// of what `.eh_frame` added to deltas (light updates of Rust programs: 4-7% of the delta).
+#[inline(never)]
 pub(crate) fn unwind(data: &mut [u8], forward: bool) -> Result<(), Full> {
     match unwind_tables(data) {
         Some(u) => unwind_in(data, 0, u, forward),
@@ -1861,6 +1865,7 @@ const GO_STEPPED: [usize; 6] = [0, 1, 4, 5, 6, 9];
 /// entry's plain offset (an entry before it is coded, after it is restored): the table and the
 /// records were walked twice, which at level 1 was most of what the filter cost (k9s, 162,000
 /// functions over 14 MB).
+#[inline(never)]
 pub(crate) fn go_funcs(data: &mut [u8], header: usize, forward: bool) {
     let Some((table, count)) = go_functab(data, header) else {
         return;
@@ -2290,25 +2295,68 @@ impl Choice {
     /// `has_*` checks, [`Choice::holds`]), or undoing it: only memory the system no longer gives
     /// can fail then, and that aborts, as it does anywhere (the caller's data must not be left
     /// part rewritten).
+    #[inline(never)]
     pub(crate) fn apply_held(self, data: &mut [u8], side: usize, forward: bool) {
-        // The unit tests' failed growths stand for room past what a `Vec` holds, which `holds`
-        // rules out: none here.
-        #[cfg(all(test, feature = "std"))]
-        let applied = crate::grow::faults::none(|| self.applied(data, side, forward));
-        #[cfg(not(all(test, feature = "std")))]
-        let applied = self.applied(data, side, forward);
-        if applied.is_err() {
-            alloc::alloc::handle_alloc_error(core::alloc::Layout::new::<u8>());
+        apply_or_abort(|| self.applied(data, side, forward));
+    }
+
+    /// Filters `base` in place (`side` 0, forward), reserving scratch from `lim` (keeping undo
+    /// scratch held when `keep_undo`) and verifying [`Choice::holds`]. On `ELF_TABLES` and
+    /// `MACHO_TABLES`, pre-table passes run first so `scratch` and `holds` see the post-pre
+    /// tables and roll back on error, leaving `base` unchanged.
+    #[cfg(feature = "std")]
+    #[inline(never)]
+    pub(crate) fn filter_base<'a>(self, base: &mut [u8], lim: crate::Lim<'a>, keep_undo: bool) -> Result<crate::sync::Hold<'a>, Error> {
+        let with_addends = self.filter & ADDENDS != 0;
+        let pre = matches!(table_filter(self.filter), ELF_TABLES | MACHO_TABLES)
+            && (self.filter & GO_FUNCS != 0 || with_addends);
+        if pre {
+            apply_pre(self.filter, self.go[0], with_addends, base, true);
         }
+        let forward = self.scratch(base, lim, true);
+        let undo = if keep_undo && forward > 0 { self.scratch(base, lim, false) } else { 0 };
+        let held = match lim.hold(forward).and_then(|h| self.holds(base, 0, true).map(|()| h)) {
+            Ok(h) => h,
+            Err(e) => {
+                if pre {
+                    apply_pre(self.filter, self.go[0], with_addends, base, false);
+                }
+                return Err(e);
+            }
+        };
+        if pre {
+            apply_or_abort(|| apply_body(self.filter, base, true));
+        } else {
+            self.apply_held(base, 0, true);
+        }
+        if forward > undo {
+            held.give(forward - undo);
+        }
+        Ok(held)
     }
 
     /// [`Choice::applied`] reserving the filter's scratch memory from `lim` when a limit is set;
     /// too large where its tables are more than a `Vec` holds or it is not apart
     /// ([`Choice::holds`]), where undoing it the PE unwind data's `FuncInfos` rewrite more than its
     /// span, or where a growth fails (the data, a copy or the decoder's output, given up).
+    #[inline(never)]
     pub(crate) fn apply_limited(self, data: &mut [u8], side: usize, forward: bool, lim: crate::Lim<'_>) -> Result<(), Error> {
-        let _held = lim.take(self.scratch(data, lim, forward))?;
-        self.holds(data, side, forward)?;
+        let with_addends = self.filter & ADDENDS << side != 0;
+        let pre = forward
+            && matches!(table_filter(self.filter), ELF_TABLES | MACHO_TABLES)
+            && (self.filter & GO_FUNCS != 0 || with_addends);
+        if pre {
+            apply_pre(self.filter, self.go[side], with_addends, data, true);
+        }
+        let _held = match lim.take(self.scratch(data, lim, forward)).and_then(|h| self.holds(data, side, forward).map(|()| h)) {
+            Ok(h) => h,
+            Err(e) => {
+                if pre {
+                    apply_pre(self.filter, self.go[side], with_addends, data, false);
+                }
+                return Err(e);
+            }
+        };
         // Undone (the decoder's output), the PE unwind data's FuncInfos rewrite its span at most:
         // they do where they lie apart, as the encoder found them (C25, Opus2 M1). As `apply`.
         if !forward && table_filter(self.filter) == PE_UNWIND {
@@ -2323,18 +2371,25 @@ impl Choice {
             }
             return Ok(());
         }
-        Ok(self.applied(data, side, forward)?)
+        if forward && !pre {
+            apply_pre(self.filter, self.go[side], with_addends, data, true);
+        }
+        apply_body(self.filter, data, forward)?;
+        if !forward {
+            apply_pre(self.filter, self.go[side], with_addends, data, false);
+        }
+        Ok(())
     }
 
     /// Too large where the tables applying (`forward`) or undoing the filter on `data` (`side` as
     /// for [`Choice::applied`]) takes are more than a `Vec` holds ([`info_holds`], [`frames_hold`],
     /// [`pdata_holds`]), or where applying it is not [`Choice::apart`]: asked before the data is
     /// rewritten, with the filter's scratch held, so that it is not left part rewritten (the
-    /// in-place decoder did not ask; C20 sweep N3). The data is only read.
+    /// in-place decoder did not ask; C20 sweep N3). `data` is returned unchanged.
     #[inline(never)]
     pub(crate) fn holds(self, data: &mut [u8], side: usize, forward: bool) -> Result<(), Error> {
         let holds = match table_filter(self.filter) {
-            PE_UNWIND => pe_layout(&*data).is_none_or(|l| pdata_holds(l.pdata.1 - l.pdata.0) && (!forward || self.apart_in(data, &l, side))),
+            PE_UNWIND => self.pe_holds(data, side, forward),
             _ if data.len() <= TABLES_HELD => true,
             MACHO_TABLES => macho_unwind_tables(&*data).is_none_or(|m| macho_frames_hold(&m) && info_holds(&data[m.info.0..m.info.1], !forward)),
             ELF_TABLES => unwind_tables(&*data).is_none_or(unwind_holds),
@@ -2345,15 +2400,33 @@ impl Choice {
 
     /// Whether applying the filter to `data` (`side` as for [`Choice::applied`]) rewrites the PE
     /// unwind data once at most ([`pe_unwind_in`] `dry`; C25), and Go's function table, rewritten
-    /// first, lies after it: its header after its span, where nothing that reads is changed. The
-    /// data is only read.
+    /// first, lies after it and does not introduce a PE unwind layout where none existed before
+    /// it. `data` is returned unchanged.
     pub(crate) fn apart(self, data: &mut [u8], side: usize) -> bool {
-        table_filter(self.filter) != PE_UNWIND || pe_layout(&*data).is_none_or(|l| self.apart_in(data, &l, side))
+        table_filter(self.filter) != PE_UNWIND || self.pe_holds(data, side, true)
     }
 
-    /// [`Choice::apart`] of the PE unwind data of `layout`.
-    fn apart_in(self, data: &mut [u8], layout: &PeLayout, side: usize) -> bool {
-        (self.filter & GO_FUNCS == 0 || self.go[side] >= layout.span.1) && matches!(pe_unwind_in(data, 0, layout, (true, true), 0), Ok(true))
+    /// [`Choice::holds`] and [`Choice::apart`] for [`PE_UNWIND`].
+    #[inline(never)]
+    fn pe_holds(self, data: &mut [u8], side: usize, forward: bool) -> bool {
+        match pe_layout(&*data) {
+            Some(l) => {
+                pdata_holds(l.pdata.1 - l.pdata.0)
+                    && (!forward
+                        || ((self.filter & GO_FUNCS == 0 || self.go[side] >= l.span.1)
+                            && matches!(pe_unwind_in(data, 0, &l, (true, true), 0), Ok(true))))
+            }
+            None if forward && self.filter & GO_FUNCS != 0 => {
+                // Filter 29: Go stepping first must not introduce a PE unwind layout where none
+                // existed before it (which necessarily violates `go >= span.1`; council r28,
+                // Astra F1). Always roll back Go so caller bytes stay unchanged.
+                go_funcs(data, self.go[side], true);
+                let ok = pe_layout(&*data).is_none();
+                go_funcs(data, self.go[side], false);
+                ok
+            }
+            None => true,
+        }
     }
 
     /// The scratch memory applying (`forward`) or undoing the filter on `data` takes, with a limit.
@@ -2497,18 +2570,40 @@ pub(crate) const fn never_lost(filter: u64) -> bool {
         || filter == GO_FUNCS
 }
 
-/// `data` with filter `filter` applied (`forward`) or undone; Go's function table from the
-/// header at `go`, the RELATIVE relocations' words first if `with_addends` ([`addends`]).
-/// [`Full`] where the unwind tables' lists cannot be held (32-bit targets), the data left part
-/// rewritten: [`Choice::apply_limited`] asks first where that must not happen.
-fn apply(filter: u64, go: usize, with_addends: bool, data: &mut [u8], forward: bool) -> Result<(), Full> {
+fn apply_or_abort(f: impl FnOnce() -> Result<(), Full>) {
+    // The unit tests' failed growths stand for room past what a `Vec` holds, which `holds`
+    // rules out: none here.
+    #[cfg(all(test, feature = "std"))]
+    let applied = crate::grow::faults::none(f);
+    #[cfg(not(all(test, feature = "std")))]
+    let applied = f();
+    if applied.is_err() {
+        alloc::alloc::handle_alloc_error(core::alloc::Layout::new::<u8>());
+    }
+}
+
+#[inline(never)]
+fn apply_pre(filter: u64, go: usize, with_addends: bool, data: &mut [u8], forward: bool) {
     let with_go = filter & GO_FUNCS != 0;
-    if with_go && forward {
-        go_funcs(data, go, true);
+    if forward {
+        if with_go {
+            go_funcs(data, go, true);
+        }
+        if with_addends {
+            addends(data, true);
+        }
+    } else {
+        if with_addends {
+            addends(data, false);
+        }
+        if with_go {
+            go_funcs(data, go, false);
+        }
     }
-    if with_addends && forward {
-        addends(data, true);
-    }
+}
+
+#[inline(never)]
+fn apply_body(filter: u64, data: &mut [u8], forward: bool) -> Result<(), Full> {
     if filter & ARM64_CODE != 0 && !forward {
         arm64(data, false);
     }
@@ -2524,11 +2619,20 @@ fn apply(filter: u64, go: usize, with_addends: bool, data: &mut [u8], forward: b
     if filter & ARM64_CODE != 0 && forward {
         arm64(data, true);
     }
-    if with_addends && !forward {
-        addends(data, false);
+    Ok(())
+}
+
+/// `data` with filter `filter` applied (`forward`) or undone; Go's function table from the
+/// header at `go`, the RELATIVE relocations' words first if `with_addends` ([`addends`]).
+/// [`Full`] where the unwind tables' lists cannot be held (32-bit targets), the data left part
+/// rewritten: [`Choice::apply_limited`] asks first where that must not happen.
+fn apply(filter: u64, go: usize, with_addends: bool, data: &mut [u8], forward: bool) -> Result<(), Full> {
+    if forward {
+        apply_pre(filter, go, with_addends, data, true);
     }
-    if with_go && !forward {
-        go_funcs(data, go, false);
+    apply_body(filter, data, forward)?;
+    if !forward {
+        apply_pre(filter, go, with_addends, data, false);
     }
     Ok(())
 }
@@ -5224,5 +5328,182 @@ mod tests {
         assert_eq!(full[0x386], 0xff);
         choice.apply_limited(&mut full, 1, false, crate::Lim::none(usize::MAX)).unwrap();
         assert_eq!(full, img);
+    }
+
+    /// Filter 29 (`PE_UNWIND | GO_FUNCS`) must refuse a base when stepping Go's function table
+    /// first would introduce a PE unwind layout where none existed before Go (which necessarily
+    /// violates `go[0] >= span.1` and would bypass preflight checks and scratch reservation),
+    /// rolling back Go so caller bytes are untouched, while ordinary no-layout and already-disjoint
+    /// Go bases keep round-tripping (council r28, Astra F1).
+    #[test]
+    fn filter29_go_cannot_introduce_pe_unwind_layout() {
+        let put16 = |b: &mut [u8], o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+        let put32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        let put64 = |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+
+        // Astra R28 F1 witness: directory 3 at 0x120 starts unmapped (RVA 0x21c0, size 24);
+        // Go header at 0xa0 has table at 0x118 with pair 0 = (0x1000, 0) and pair 1 = directory 3,
+        // so forward Go stepping changes directory 3 to (0x11c0, 24) (mapped at [0x3c0, 0x3d8)).
+        let mut img = vec![0u8; 0x400];
+        img[0..2].copy_from_slice(b"MZ");
+        put32(&mut img, 0x3c, 0x80);
+        img[0x80..0x84].copy_from_slice(b"PE\0\0");
+        put16(&mut img, 0x84, 0x8664);
+        put16(&mut img, 0x86, 1);
+        put16(&mut img, 0x94, 240);
+        put16(&mut img, 0x98, 0x20b);
+        put32(&mut img, 0x98 + 108, 16);
+        // Go 1.20+ header at 0xa0 (does not overwrite PE optional magic at 0x98 or num dirs at 0x104).
+        img[0xa0..0xa8].copy_from_slice(&[0xf1, 0xff, 0xff, 0xff, 0, 0, 1, 8]);
+        put64(&mut img, 0xa0 + 8, 1); // nfunc = 1
+        for k in 0..5 {
+            put64(&mut img, 0xa0 + 32 + 8 * k, 0x78); // functab at 0x118
+        }
+        put32(&mut img, 0x118, 0x1000);
+        put32(&mut img, 0x11c, 0);
+        put32(&mut img, 0x120, 0x21c0); // directory 3 RVA (unmapped before Go; 0x11c0 after Go)
+        put32(&mut img, 0x124, 24); // directory 3 size
+        let sh = 0x98 + 240;
+        put32(&mut img, sh + 8, 0x200);
+        put32(&mut img, sh + 12, 0x1000);
+        put32(&mut img, sh + 16, 0x200);
+        put32(&mut img, sh + 20, 0x200);
+        // Exception entries at [0x3c0, 0x3d8) naming records A (0x360) and B (0x380).
+        put32(&mut img, 0x3c8, 0x1160);
+        put32(&mut img, 0x3d4, 0x1180);
+        let rec = [0x08u8, 0, 0, 0, 0, 0, 0xff, 0, 0, 0, 0, 0];
+        img[0x360..0x36c].copy_from_slice(&rec);
+        img[0x380..0x38c].copy_from_slice(&rec);
+
+        assert!(pe_layout(&img[..]).is_none(), "pre-Go image must have no PE unwind layout");
+        let mut probe = img.clone();
+        go_funcs(&mut probe, 0xa0, true);
+        assert!(pe_layout(&probe[..]).is_some(), "post-Go image must introduce a PE unwind layout");
+
+        let choice = Choice { filter: PE_UNWIND | GO_FUNCS, go: [0xa0, 0] };
+        let mut copy = img.clone();
+        assert_eq!(choice.holds(&mut copy, 0, true), Err(Error::TooLarge));
+        assert_eq!(copy, img, "holds must restore Go before returning TooLarge");
+        assert!(!choice.apart(&mut copy, 0));
+        assert_eq!(copy, img, "apart must restore Go before returning false");
+        assert_eq!(choice.apply_limited(&mut copy, 0, true, crate::Lim::none(usize::MAX)), Err(Error::TooLarge));
+        assert_eq!(copy, img, "apply_limited must leave caller buffer unchanged on refusal");
+
+        // Control 1: ordinary no-layout Go buffer (Go does not introduce a PE layout).
+        let mut plain_go = vec![0u8; 0x200];
+        plain_go[0x40..0x48].copy_from_slice(&[0xf1, 0xff, 0xff, 0xff, 0, 0, 1, 8]);
+        put64(&mut plain_go, 0x40 + 8, 1);
+        for k in 0..5 {
+            put64(&mut plain_go, 0x40 + 32 + 8 * k, 0x48);
+        }
+        put32(&mut plain_go, 0x88, 0x100);
+        put32(&mut plain_go, 0x8c, 16);
+        put32(&mut plain_go, 0x90, 0x200);
+        put32(&mut plain_go, 0x94, 56);
+        let c_plain = Choice { filter: PE_UNWIND | GO_FUNCS, go: [0x40, 0x40] };
+        let mut work = plain_go.clone();
+        assert!(c_plain.apart(&mut work, 0));
+        c_plain.apply_limited(&mut work, 0, true, crate::Lim::none(usize::MAX)).unwrap();
+        assert_ne!(work, plain_go);
+        c_plain.apply_limited(&mut work, 1, false, crate::Lim::none(usize::MAX)).unwrap();
+        assert_eq!(work, plain_go);
+
+        // Control 2: already-disjoint PE unwind layout + Go table at go >= span.1.
+        let mut disjoint = vec![0u8; 0x600];
+        disjoint[..0x400].copy_from_slice(&img);
+        // Clear overlapping Go header at 0xa0 and restore valid PE dir 3 at 0x120 -> [0x3c0, 0x3d8).
+        disjoint[0xa0..0x104].fill(0);
+        disjoint[0x118..0x120].fill(0);
+        put32(&mut disjoint, 0x120, 0x11c0);
+        put32(&mut disjoint, 0x124, 24);
+        // Place Go header at 0x400 >= span.1 (0x3d8).
+        disjoint[0x400..0x408].copy_from_slice(&[0xf1, 0xff, 0xff, 0xff, 0, 0, 1, 8]);
+        put64(&mut disjoint, 0x400 + 8, 1);
+        for k in 0..5 {
+            put64(&mut disjoint, 0x400 + 32 + 8 * k, 0x48);
+        }
+        put32(&mut disjoint, 0x448, 0x100);
+        put32(&mut disjoint, 0x44c, 16);
+        put32(&mut disjoint, 0x450, 0x200);
+        put32(&mut disjoint, 0x454, 56);
+        let c_disjoint = Choice { filter: PE_UNWIND | GO_FUNCS, go: [0x400, 0x400] };
+        let mut work = disjoint.clone();
+        assert!(pe_layout(&work[..]).is_some_and(|l| l.span.1 <= 0x400));
+        assert!(c_disjoint.apart(&mut work, 0));
+        c_disjoint.apply_limited(&mut work, 0, true, crate::Lim::none(usize::MAX)).unwrap();
+        assert_ne!(work, disjoint);
+        c_disjoint.apply_limited(&mut work, 1, false, crate::Lim::none(usize::MAX)).unwrap();
+        assert_eq!(work, disjoint);
+    }
+
+    /// On `ELF_TABLES | GO_FUNCS`, when `go_funcs` turns an initially absent `.eh_frame_hdr`
+    /// into a valid unwind layout, both `filter_base` and `apply_limited` must measure scratch
+    /// against the post-Go layout, refuse when `max_memory` is too small, and roll back Go so
+    /// caller bytes are unchanged.
+    #[test]
+    fn pre_table_go_charges_post_pre_scratch_and_rolls_back_on_refusal() {
+        let put16 = |b: &mut [u8], o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+        let put32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        let put64 = |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+
+        let mut img = vec![0u8; 0x20400];
+        img[0..6].copy_from_slice(b"\x7fELF\x02\x01");
+        put64(&mut img, 0x28, 0x200); // shoff
+        put16(&mut img, 0x3a, 0x40); // shentsize
+        put16(&mut img, 0x3c, 4); // shnum
+        put16(&mut img, 0x3e, 1); // shstrndx
+
+        // Section 1: .shstrtab at [0x300, 0x340)
+        put32(&mut img, 0x240 + 4, 3);
+        put64(&mut img, 0x240 + 0x18, 0x300);
+        put64(&mut img, 0x240 + 0x20, 0x40);
+        img[0x300..0x319].copy_from_slice(b"\0.eh_frame_hdr\0.eh_frame\0");
+
+        // Section 2: .eh_frame_hdr at [0x120, 0x160)
+        put32(&mut img, 0x280, 1);
+        put32(&mut img, 0x280 + 4, 1);
+        put64(&mut img, 0x280 + 0x10, 0x1000);
+        put64(&mut img, 0x280 + 0x18, 0x120);
+        put64(&mut img, 0x280 + 0x20, 0x40);
+
+        // Section 3: .eh_frame at [0x400, 0x20400) (128 KiB -> unwind_scratch >= 768 KiB)
+        put32(&mut img, 0x2c0, 15);
+        put32(&mut img, 0x2c0 + 4, 1);
+        put64(&mut img, 0x2c0 + 0x10, 0x2000);
+        put64(&mut img, 0x2c0 + 0x18, 0x400);
+        put64(&mut img, 0x2c0 + 0x20, 0x20000);
+
+        // Go header at 0x60 with functab at 0x118; entry 1 at 0x120 steps into [1, 0x1b, 0x03, 0x3b].
+        img[0x60..0x68].copy_from_slice(&[0xf1, 0xff, 0xff, 0xff, 0, 0, 1, 8]);
+        put64(&mut img, 0x60 + 8, 1);
+        for k in 0..5 {
+            put64(&mut img, 0x60 + 32 + 8 * k, 0xb8);
+        }
+        put32(&mut img, 0x118, 0x1000_0000);
+        put32(&mut img, 0x120, u32::from_le_bytes([1, 0x1b, 0x03, 0x3b]).wrapping_add(0x1000_0000));
+
+        assert!(unwind_tables(&img[..]).is_none(), "pre-Go image must have no ELF unwind tables");
+        let mut probe = img.clone();
+        go_funcs(&mut probe, 0x60, true);
+        let post = unwind_tables(&probe[..]).expect("post-Go image must expose ELF unwind tables");
+        assert!(unwind_scratch(post) >= 6 * 0x20000);
+
+        let choice = Choice { filter: ELF_TABLES | GO_FUNCS, go: [0x60, 0x60] };
+        let small = crate::sync::Budget::new(64 * 1024);
+        let small_mem = crate::sync::Mem::root(&small);
+        let mut copy = img.clone();
+        assert_eq!(choice.filter_base(&mut copy, small_mem.lim(usize::MAX), true).map(|_| ()), Err(Error::TooLarge));
+        assert_eq!(copy, img, "filter_base must roll back Go on post-pre scratch refusal");
+        assert_eq!(choice.apply_limited(&mut copy, 0, true, small_mem.lim(usize::MAX)), Err(Error::TooLarge));
+        assert_eq!(copy, img, "apply_limited must roll back Go on post-pre scratch refusal");
+
+        let large = crate::sync::Budget::new(2 * 1024 * 1024);
+        let large_mem = crate::sync::Mem::root(&large);
+        let mut work = img.clone();
+        let held = choice.filter_base(&mut work, large_mem.lim(usize::MAX), true).unwrap();
+        assert_ne!(work, img);
+        drop(held);
+        choice.apply_held(&mut work, 0, false);
+        assert_eq!(work, img);
     }
 }
