@@ -380,16 +380,22 @@ fn encode_rest_mut(base: &mut [u8], new: &mut [u8], options: Options) -> Timed {
     }
     match unfiltered(base, new, options) {
         Unfiltered::Done(delta) => delta,
-        // Where the filter is apart on both ([`filter::Choice::apart`]): it is then applied in place.
-        Unfiltered::Filter(choice, delta, priced) if filter::in_place(choice.filter) && choice.apart(base, 0) && choice.apart(new, 1) => {
+        // Where the filter holds on both sides (after pre-unwind passes): it is applied in place;
+        // otherwise pre passes and any already-filtered side are rolled back and we fall back to
+        // the plain delta, as [`filtered_delta`] does.
+        Unfiltered::Filter(choice, delta, priced) if filter::in_place(choice.filter) => {
             let lens = (base.len(), new.len(), options);
-            choice.apply_held(base, 0, true);
-            let base = InPlace::new(base, |base| choice.apply_held(base, 0, false));
-            choice.apply_held(new, 1, true);
-            let new = InPlace::new(new, |new| choice.apply_held(new, 1, false));
-            let inner = encode_at_least_as_small_timed(&base, &new, options.tuned());
-            drop((new, base));
-            with_filtered((delta, priced), choice, inner, lens)
+            if choice.filter_in_place(base, 0) {
+                let base_filtered = InPlace::new(&mut *base, |base| choice.apply_held(base, 0, false));
+                if choice.filter_in_place(new, 1) {
+                    let new_filtered = InPlace::new(&mut *new, |new| choice.apply_held(new, 1, false));
+                    let inner = encode_at_least_as_small_timed(&base_filtered, &new_filtered, options.tuned());
+                    drop((new_filtered, base_filtered));
+                    return with_filtered((delta, priced), choice, inner, lens);
+                }
+                drop(base_filtered);
+            }
+            plain_delta(base, new, options)
         }
         Unfiltered::Filter(choice, delta, priced) => filtered_delta((delta, priced), choice, base, new, options),
     }

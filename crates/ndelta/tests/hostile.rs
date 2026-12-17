@@ -2783,19 +2783,37 @@ fn elf_tables_rela_enforces_max_memory_and_restores_base() {
     let mut delta = vec![0x20u8, 11];
     delta.extend_from_slice(&ndelta::encode(&img, b""));
 
-    let tight = ndelta::DecodeOptions::default().max_memory(Some(256 * 1024));
-    assert_eq!(decoded(&img, &delta, tight), Err(ndelta::Error::TooLarge));
-    let mut b_stream = img.clone();
-    let err = ndelta::decode_stream_mut(&mut b_stream, &delta[..], std::io::sink(), tight).unwrap_err();
-    assert_eq!(error(&err), ndelta::Error::TooLarge);
-    assert_eq!(b_stream, img, "decode_stream_mut must restore base on Filter 11 post-rela refusal");
-    let mut b_mapped = img.clone();
-    let err = ndelta::decode_mapped_mut(&mut b_mapped, &delta, std::io::sink(), tight).unwrap_err();
-    assert_eq!(error(&err), ndelta::Error::TooLarge);
-    assert_eq!(b_mapped, img, "decode_mapped_mut must restore base on Filter 11 post-rela refusal");
+    // Explicitly segmented inner delta (LAYOUT_SEGMENTED) so `decode_stream_mut` and
+    // `decode_mapped_mut` directly enter `stream.rs::decode_filtered`'s `filter_base` preflight.
+    let seg_inner = ndelta::encode_with(b"", b"A", ndelta::Options::level(1).check(false).containers(false));
+    let mut seg_delta = vec![0x20u8, 11];
+    seg_delta.extend_from_slice(&one_entry(img.len(), 0, 1, &seg_inner));
 
+    let tight = ndelta::DecodeOptions::default().max_memory(Some(256 * 1024));
     let ample = ndelta::DecodeOptions::default().max_memory(Some(2 << 20));
-    assert_eq!(decoded(&img, &delta, ample).unwrap(), b"");
+    for (d, expected, kind) in [(&delta, &b""[..], "splice"), (&seg_delta, &b"A"[..], "segmented")] {
+        assert_eq!(decoded(&img, d, tight), Err(ndelta::Error::TooLarge), "{kind}");
+        let mut b_stream = img.clone();
+        let err = ndelta::decode_stream_mut(&mut b_stream, &d[..], std::io::sink(), tight).unwrap_err();
+        assert_eq!(error(&err), ndelta::Error::TooLarge, "{kind}");
+        assert_eq!(b_stream, img, "decode_stream_mut must restore base on Filter 11 ({kind}) post-rela refusal");
+        let mut b_mapped = img.clone();
+        let err = ndelta::decode_mapped_mut(&mut b_mapped, d, std::io::sink(), tight).unwrap_err();
+        assert_eq!(error(&err), ndelta::Error::TooLarge, "{kind}");
+        assert_eq!(b_mapped, img, "decode_mapped_mut must restore base on Filter 11 ({kind}) post-rela refusal");
+
+        assert_eq!(decoded(&img, d, ample).unwrap(), expected, "{kind}");
+        let mut b_stream = img.clone();
+        let mut out_stream = Vec::new();
+        ndelta::decode_stream_mut(&mut b_stream, &d[..], &mut out_stream, ample).unwrap();
+        assert_eq!(out_stream, expected, "{kind}");
+        assert_eq!(b_stream, img, "{kind}");
+        let mut b_mapped = img.clone();
+        let mut out_mapped = Vec::new();
+        ndelta::decode_mapped_mut(&mut b_mapped, d, &mut out_mapped, ample).unwrap();
+        assert_eq!(out_mapped, expected, "{kind}");
+        assert_eq!(b_mapped, img, "{kind}");
+    }
 }
 
 /// On Filter 139 (`ELF_TABLES | ARM64_CODE`), an aligned `BL`-shaped word at the end of
@@ -2849,11 +2867,38 @@ fn elf_tables_arm64_undo_enforces_max_memory() {
     let mut delta = vec![0x20u8, 0x8b, 0x01]; // Filter 139 = ELF_TABLES | ARM64_CODE
     delta.extend_from_slice(&ndelta::encode(b"", &filtered));
 
+    // Explicitly segmented inner delta (LAYOUT_SEGMENTED, 3 segments of 64 KiB) so streaming
+    // entry points enter `decode_filtered` -> `Undo::plan` (declines ARM64_CODE) -> whole-output
+    // `apply_limited` fallback.
+    let read_varint = |b: &[u8]| -> (u64, usize) {
+        let (mut v, mut s) = (0u64, 0u32);
+        for (i, &byte) in b.iter().enumerate() {
+            v |= u64::from(byte & 0x7f) << s;
+            if byte & 0x80 == 0 {
+                return (v, i + 1);
+            }
+            s += 7;
+        }
+        unreachable!()
+    };
+    let mut seg_delta = vec![0x20u8, 0x8b, 0x01];
+    let diff = i64::try_from(filtered.len()).unwrap();
+    varint(&mut seg_delta, ((diff << 1) ^ (diff >> 63)).cast_unsigned() << 4 | 2 << 2 | 0b10);
+    seg_delta.push(16);
+    for chunk in filtered.chunks(65_536) {
+        let enc = ndelta::encode_with(b"", chunk, ndelta::Options::level(1).check(false).containers(false));
+        let (head, used) = read_varint(&enc);
+        let layout = (head >> 2) & 3;
+        let body = &enc[used..];
+        varint(&mut seg_delta, 0);
+        varint(&mut seg_delta, ((body.len() as u64) << 2) | layout);
+        seg_delta.extend_from_slice(body);
+    }
+
     let tight = ndelta::DecodeOptions::default().max_memory(Some(384 * 1024));
-    assert_eq!(decoded(b"", &delta, tight), Err(ndelta::Error::TooLarge));
-
     let ample = ndelta::DecodeOptions::default().max_memory(Some(2 << 20));
-    assert_eq!(decoded(b"", &delta, ample).unwrap(), plain);
+    for (d, kind) in [(&delta, "ordinary"), (&seg_delta, "segmented")] {
+        assert_eq!(decoded(b"", d, tight), Err(ndelta::Error::TooLarge), "{kind}");
+        assert_eq!(decoded(b"", d, ample).unwrap(), plain, "{kind}");
+    }
 }
-
-

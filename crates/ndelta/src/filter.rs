@@ -2269,6 +2269,7 @@ pub(crate) struct Choice {
 impl Choice {
     /// `data` (the base: `side` 0, the new data: 1) with the filter applied (`forward`) or undone;
     /// [`Full`] where its tables cannot be held (32-bit targets), `data` left part rewritten.
+    #[cfg(any(all(target_pointer_width = "64", not(test)), test))]
     pub(crate) fn applied(self, data: &mut [u8], side: usize, forward: bool) -> Result<(), Full> {
         apply(self.filter, self.go[side], self.filter & ADDENDS << side != 0, data, forward, false)
     }
@@ -2279,10 +2280,11 @@ impl Choice {
         self.applied(data, side, forward).expect("tables held");
     }
 
-    /// [`Choice::applied`] in place where the tables were found to hold ([`choice`]'s
-    /// `has_*` checks, [`Choice::holds`]), or undoing it: only memory the system no longer gives
-    /// can fail then, and that aborts, as it does anywhere (the caller's data must not be left
-    /// part rewritten).
+    /// `data` (`side` 0 for base, 1 for new) with the filter applied (`forward`) or undone in
+    /// place where its tables were already found to hold ([`Choice::holds`] after
+    /// [`Choice::pre_unwind`]), or undoing a filtered buffer: only memory the system no longer
+    /// gives can fail then, and that aborts, as it does anywhere (the caller's data must not be
+    /// left part rewritten).
     pub(crate) fn apply_held(self, data: &mut [u8], side: usize, forward: bool) {
         self.apply_held_pre(data, side, forward, false);
     }
@@ -2336,10 +2338,40 @@ impl Choice {
         Ok(held)
     }
 
-    /// [`Choice::applied`] reserving the filter's scratch memory from `lim` when a limit is set;
-    /// too large where its tables are more than a `Vec` holds or it is not apart
-    /// ([`Choice::holds`]), where undoing it the PE unwind data's `FuncInfos` rewrite more than its
-    /// span, or where a growth fails (the data, a copy or the decoder's output, given up).
+    /// Filters `data` (`side` 0 for base, 1 for new, forward) in place for the mutable encoder
+    /// (no `max_memory` limit), returning `false` and leaving `data` unchanged where the filter
+    /// does not hold or is not apart. On 64-bit non-test builds [`Full`] is uninhabited and
+    /// `TABLES_HELD` exceeds any representable address space, so only `PE_UNWIND` can refuse
+    /// ([`Choice::apart`]); on 32-bit targets and in tests, [`Choice::pre_unwind`] runs first so
+    /// [`Choice::holds`] checks the post-pre unwind tables and rolls back on refusal.
+    pub(crate) fn filter_in_place(self, data: &mut [u8], side: usize) -> bool {
+        #[cfg(all(target_pointer_width = "64", not(test)))]
+        {
+            if !self.apart(data, side) {
+                return false;
+            }
+            self.apply_held(data, side, true);
+            true
+        }
+        #[cfg(any(not(target_pointer_width = "64"), test))]
+        {
+            let pre = self.pre_unwind(data, side, true, false);
+            if self.holds(data, side, true).is_err() {
+                if pre {
+                    self.pre_unwind(data, side, true, true);
+                }
+                return false;
+            }
+            self.apply_held_pre(data, side, true, pre);
+            true
+        }
+    }
+
+    /// Applies (`forward`) or undoes the filter on `data` (`side` 0 for base, 1 for new),
+    /// reserving the filter's scratch memory from `lim` when a limit is set; too large where its
+    /// tables are more than a `Vec` holds or it is not apart ([`Choice::holds`]), where undoing
+    /// it the PE unwind data's `FuncInfos` rewrite more than its span, or where a growth fails
+    /// (the data, a copy or the decoder's output, given up).
     #[inline(never)]
     pub(crate) fn apply_limited(self, data: &mut [u8], side: usize, forward: bool, lim: crate::Lim<'_>) -> Result<(), Error> {
         let pre = self.pre_unwind(data, side, forward, false);
@@ -2370,10 +2402,11 @@ impl Choice {
         Ok(())
     }
 
-    /// Too large where the tables applying (`forward`) or undoing the filter on `data` (`side` as
-    /// for [`Choice::applied`]) takes are more than a `Vec` holds ([`info_holds`], [`frames_hold`],
-    /// [`pdata_holds`]), or where applying it is not [`Choice::apart`]: asked before the data is
-    /// rewritten, with the filter's scratch held, so that it is not left part rewritten (the
+    /// Too large where the tables applying (`forward`) or undoing the filter on `data` (`side` 0
+    /// for base, 1 for new) takes are more than a `Vec` holds ([`info_holds`], [`frames_hold`],
+    /// [`pdata_holds`]), or where applying PE unwind is not apart ([`Choice::pe_holds`]): asked
+    /// after [`Choice::pre_unwind`] (rolled back on refusal) and before the table pass runs, with
+    /// the filter's scratch held, so that the caller's data is not left part rewritten (the
     /// in-place decoder did not ask; C20 sweep N3). `data` is returned unchanged.
     #[inline(never)]
     pub(crate) fn holds(self, data: &mut [u8], side: usize, forward: bool) -> Result<(), Error> {
@@ -2387,15 +2420,16 @@ impl Choice {
         if holds { Ok(()) } else { Err(Error::TooLarge) }
     }
 
-    /// Whether applying the filter to `data` (`side` as for [`Choice::applied`]) rewrites the PE
+    /// Whether applying the filter to `data` (`side` 0 for base, 1 for new) rewrites the PE
     /// unwind data once at most ([`pe_unwind_in`] `dry`; C25), and Go's function table, rewritten
     /// first, lies after it and does not introduce a PE unwind layout where none existed before
     /// it. `data` is returned unchanged.
+    #[cfg(any(all(target_pointer_width = "64", not(test)), test))]
     pub(crate) fn apart(self, data: &mut [u8], side: usize) -> bool {
         table_filter(self.filter) != PE_UNWIND || self.pe_holds(data, side, true)
     }
 
-    /// [`Choice::holds`] and [`Choice::apart`] for [`PE_UNWIND`].
+    /// [`Choice::holds`] for [`PE_UNWIND`].
     #[inline(never)]
     fn pe_holds(self, data: &mut [u8], side: usize, forward: bool) -> bool {
         match pe_layout(&*data) {
@@ -2432,12 +2466,19 @@ impl Choice {
         }
     }
 
-    /// `data` (`side` as for [`Choice::applied`]) with the filter applied, where it is apart
-    /// ([`Choice::apart`], as the decoder asks of the base) and its tables held.
+    /// `data` (`side` 0 for base, 1 for new) with the filter applied, where it holds and is apart.
+    /// On 64-bit non-test targets [`Full`] is uninhabited and [`Choice::holds`] only refuses
+    /// `PE_UNWIND`, so `apart` + `applied` matches [`Choice::apply_limited`] without linking
+    /// decoder scratch paths into encoder-only builds; 32-bit targets and tests run
+    /// [`Choice::apply_limited`] directly.
     pub(crate) fn filtered(self, data: &[u8], side: usize) -> Option<Vec<u8>> {
         #[allow(clippy::disallowed_methods)] // a copy of what is held
         let mut out = data.to_vec();
-        (self.apart(&mut out, side) && self.applied(&mut out, side, true).is_ok()).then_some(out)
+        #[cfg(all(target_pointer_width = "64", not(test)))]
+        let ok = self.apart(&mut out, side) && self.applied(&mut out, side, true).is_ok();
+        #[cfg(any(not(target_pointer_width = "64"), test))]
+        let ok = self.apply_limited(&mut out, side, true, crate::Lim::none(usize::MAX)).is_ok();
+        ok.then_some(out)
     }
 }
 
@@ -5613,5 +5654,96 @@ mod tests {
         assert_eq!(copy, filtered, "apply_limited inverse must roll back arm64 on post-arm64 refusal");
         f139.apply_limited(&mut copy, 1, false, large_mem.lim(usize::MAX)).unwrap();
         assert_eq!(copy, plain);
+    }
+
+    /// Council R30 Sol F1: mutable encoding (`encode_with_mut`) must run post-pre-pass
+    /// `filter_in_place` preflight on both sides, rolling back pre passes and any already-filtered
+    /// side before falling back to the plain delta, matching `encode_with`.
+    #[test]
+    fn encode_with_mut_refusal_restores_both_sides_and_falls_back() {
+        // Part A: PE_UNWIND pair where one side is apart and the other has shared FuncInfos.
+        // Both directions select PE_UNWIND; refusing on side 1 must restore the already-filtered
+        // side 0, and refusing on side 0 must leave both buffers untouched.
+        let apart = pe_shared_maps(64, 64, false);
+        let shared = pe_shared_maps(64, 64, true);
+        let opts = crate::Options::default().threads(1);
+        assert_eq!(choice(&apart, &shared, opts.level, false), Some(Choice { filter: PE_UNWIND, go: [0; 2] }));
+        assert_eq!(choice(&shared, &apart, opts.level, false), Some(Choice { filter: PE_UNWIND, go: [0; 2] }));
+
+        for (lhs, rhs, label) in [(&apart, &shared, "side 1 refusal"), (&shared, &apart, "side 0 refusal")] {
+            let expected = crate::encode_with(lhs, rhs, opts);
+            let mut b = lhs.clone();
+            let mut n = rhs.clone();
+            let got = crate::encode_with_mut(&mut b, &mut n, opts);
+            assert_eq!(b, *lhs, "{label}: base must be restored");
+            assert_eq!(n, *rhs, "{label}: new must be restored");
+            assert_eq!(got, expected, "{label}: mutable and immutable fallback deltas must match");
+            assert_eq!(crate::decode(lhs, &got).unwrap(), *rhs, "{label}: fallback delta must decode");
+        }
+
+        // Part B: side 1 `filter_in_place` and `apply_limited` on `ELF_TABLES | (ADDENDS << 1)`
+        // (Filter 75) where both `addends` and `rela` mutate bytes before `scratch`/`holds` check
+        // the post-rela unwind tables.
+        let put16 = |b: &mut [u8], o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+        let put32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        let put64 = |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+
+        let mut img = vec![0u8; 0x20400];
+        img[0..6].copy_from_slice(b"\x7fELF\x02\x01");
+        put16(&mut img, 0x12, 62); // EM_X86_64
+        put64(&mut img, 0x28, 0x200);
+        put16(&mut img, 0x3a, 0x40);
+        put16(&mut img, 0x3c, 6);
+        put16(&mut img, 0x3e, 1);
+        // Sec 1: .shstrtab at [0x380, 0x3c0)
+        put32(&mut img, 0x240 + 4, 3);
+        put64(&mut img, 0x240 + 0x18, 0x380);
+        put64(&mut img, 0x240 + 0x20, 0x40);
+        img[0x380..0x399].copy_from_slice(b"\0.eh_frame_hdr\0.eh_frame\0");
+        // Sec 2: .eh_frame_hdr at [0x100, 0x140)
+        put32(&mut img, 0x280, 1);
+        put32(&mut img, 0x280 + 4, 1);
+        put64(&mut img, 0x280 + 0x10, 0x1000);
+        put64(&mut img, 0x280 + 0x18, 0x100);
+        put64(&mut img, 0x280 + 0x20, 0x40);
+        // Sec 3: .eh_frame at [0x400, 0x20400)
+        put32(&mut img, 0x2c0, 15);
+        put32(&mut img, 0x2c0 + 4, 1);
+        put64(&mut img, 0x2c0 + 0x10, 0x2000);
+        put64(&mut img, 0x2c0 + 0x18, 0x400);
+        put64(&mut img, 0x2c0 + 0x20, 0x20000);
+        // Sec 4: SHT_RELA at [0xe8, 0x118): entry 0 is R_X86_64_RELATIVE (type 8) targeting
+        // writable Sec 5 word at 0x3c0; entry 1 r_offset sits at 0x100 and reveals .eh_frame_hdr.
+        put32(&mut img, 0x300 + 4, 4);
+        put64(&mut img, 0x300 + 0x18, 0xe8);
+        put64(&mut img, 0x300 + 0x20, 48);
+        put64(&mut img, 0x300 + 0x38, 24);
+        put64(&mut img, 0xe8, 0x3000);
+        put64(&mut img, 0xf0, 8); // R_X86_64_RELATIVE
+        put64(&mut img, 0xf8, 0x1234_5678);
+        put64(&mut img, 0x100, u64::from(u32::from_le_bytes([1, 0x1b, 0x03, 0x3b])) + 0x3000);
+        // Sec 5: writable SHT_PROGBITS at [0x3c0, 0x3d0), addr 0x3000, holding addend 0x1234_5678.
+        put32(&mut img, 0x340 + 4, 1);
+        put64(&mut img, 0x340 + 8, 1); // SHF_WRITE
+        put64(&mut img, 0x340 + 0x10, 0x3000);
+        put64(&mut img, 0x340 + 0x18, 0x3c0);
+        put64(&mut img, 0x340 + 0x20, 0x10);
+        put64(&mut img, 0x3c0, 0x1234_5678);
+
+        let f75 = Choice { filter: ELF_TABLES | (ADDENDS << 1), go: [0; 2] };
+        let mut probe_add = img.clone();
+        addends(&mut probe_add, true);
+        assert_eq!(u64::from_le_bytes(probe_add[0x3c0..0x3c8].try_into().unwrap()), 0, "addends must mutate word");
+        let small = crate::sync::Budget::new(64 * 1024);
+        let small_mem = crate::sync::Mem::root(&small);
+        let mut copy = img.clone();
+        assert_eq!(f75.apply_limited(&mut copy, 1, true, small_mem.lim(usize::MAX)), Err(Error::TooLarge));
+        assert_eq!(copy, img, "side 1 apply_limited must roll back both rela and addends on refusal");
+
+        let mut work = img.clone();
+        assert!(f75.filter_in_place(&mut work, 1));
+        assert_eq!(f75.filtered(&img, 1).as_deref(), Some(work.as_slice()));
+        f75.apply_held(&mut work, 1, false);
+        assert_eq!(work, img);
     }
 }
