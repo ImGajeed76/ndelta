@@ -29,10 +29,18 @@ fn invalid(e: Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e)
 }
 
-/// A delta that ends early as [`Error::Truncated`], which the in-memory decoders return, rather
-/// than the reader's own "failed to fill whole buffer".
-fn truncated(result: io::Result<u64>) -> io::Result<u64> {
-    result.map_err(|e| if e.kind() == io::ErrorKind::UnexpectedEof { invalid(Error::Truncated) } else { e })
+/// Reads `buf` in full from a delta stream, mapping premature EOF (`Ok(0)`) to
+/// [`Error::Truncated`] while leaving reader errors and writer errors untouched.
+fn read_exact_delta(reader: &mut (impl Read + ?Sized), mut buf: &mut [u8]) -> io::Result<()> {
+    while !buf.is_empty() {
+        match reader.read(buf) {
+            Ok(0) => return Err(invalid(Error::Truncated)),
+            Ok(n) => buf = &mut buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// A segment to decode: base cursor, layout, body, the length it rebuilds and the part of the
@@ -922,14 +930,14 @@ fn checked_stream(
     decode: impl FnOnce(&mut dyn Read, &mut dyn Write) -> io::Result<u64>,
 ) -> io::Result<u64> {
     let mut first = [0u8];
-    delta.read_exact(&mut first)?;
+    read_exact_delta(delta, &mut first)?;
     if first[0] != CHECK_BYTE {
         return decode(&mut io::Cursor::new(first).chain(delta), out);
     }
     let mut held = HoldBack { inner: delta, held: [0; CHECK_LEN] };
-    held.inner.read_exact(&mut held.held)?;
+    read_exact_delta(held.inner, &mut held.held)?;
     let mut inner_first = [0u8];
-    held.read_exact(&mut inner_first)?;
+    read_exact_delta(&mut held, &mut inner_first)?;
     if inner_first[0] == CHECK_BYTE {
         return Err(invalid(Error::Corrupt));
     }
@@ -1133,7 +1141,7 @@ fn read_varint_io(reader: &mut impl Read) -> io::Result<u64> {
     let mut value = 0u64;
     for shift in (0..70).step_by(7) {
         let mut byte = [0u8];
-        reader.read_exact(&mut byte)?;
+        read_exact_delta(reader, &mut byte)?;
         value |= u64::from(byte[0] & 0x7f) << shift;
         if byte[0] & 0x80 == 0 {
             // As read_varint: past 64 bits, or not minimal, is corrupt.
@@ -1151,7 +1159,7 @@ fn read_varint_io(reader: &mut impl Read) -> io::Result<u64> {
 ///
 /// As [`decode_stream`].
 pub fn decode_stream_mut(base: &mut [u8], mut delta: impl Read, mut out: impl Write, options: DecodeOptions) -> io::Result<u64> {
-    options.run(|lim| truncated(checked_stream(&mut delta, &mut out, |delta, out| decode_stream_mut_inner(base, delta, out, lim))))
+    options.run(|lim| checked_stream(&mut delta, &mut out, |delta, out| decode_stream_mut_inner(base, delta, out, lim)))
 }
 
 /// [`decode_stream_mut`] refusing output over `limit` bytes.
@@ -1162,13 +1170,11 @@ fn decode_stream_mut_inner(
     lim: crate::Lim<'_>,
 ) -> io::Result<u64> {
     let mut version = [0u8];
-    if let Err(e) = delta.read_exact(&mut version) {
-        return truncated(Err(e));
-    }
+    read_exact_delta(&mut delta, &mut version)?;
     if version[0] != filter::FILTER_BYTE {
         let mut delta = io::Cursor::new(version).chain(delta);
         let mut out = out;
-        return truncated(decode_stream_signed(base, &mut Source::Reader(&mut delta), &mut out, lim, None));
+        return decode_stream_signed(base, &mut Source::Reader(&mut delta), &mut out, lim, None);
     }
     let mut whole = version.to_vec();
     delta.read_to_end(&mut whole)?;
@@ -1187,11 +1193,15 @@ fn decode_filtered_whole(base: &mut [u8], whole: &[u8], out: &mut dyn Write, lim
             if seg_core || inner.first() == Some(&filter::FILTER_BYTE) {
                 match Signing::new(&tables, size) {
                     Ok(signing) => {
+                        let mut sign_hold = lim.hold(0).map_err(invalid)?;
+                        sign_hold.base_kept(true);
+                        let sign_lim = sign_hold.lim(lim.out);
+                        let signing = signing.with_hold(&sign_hold);
                         let mut signed = Signed { out, signing: &signing, at: 0, carry: Vec::new(), refused: false };
                         let written = if seg_core {
-                            Some(decode_stream_signed(base, &mut Source::Reader(&mut &inner[..]), &mut signed, lim, Some(&signing))?)
+                            Some(decode_stream_signed(base, &mut Source::Reader(&mut &inner[..]), &mut signed, sign_lim, Some(&signing))?)
                         } else {
-                            decode_filtered(base, inner, &mut signed, lim, Some(&signing))?
+                            decode_filtered(base, inner, &mut signed, sign_lim, Some(&signing))?
                         };
                         if let Some(written) = written {
                             return if signed.refused { Err(invalid(Error::Corrupt)) } else { Ok(written) };
@@ -1201,7 +1211,7 @@ fn decode_filtered_whole(base: &mut [u8], whole: &[u8], out: &mut dyn Write, lim
                         // Tables outside the data: corrupt once the inner delta decodes, as to the decoders
                         // that hold the output (they check the tables against what it rebuilt), so that a
                         // fault in the inner delta is named first.
-                        truncated(decode_stream_mut_inner(base, inner, io::sink(), lim))?;
+                        decode_stream_mut_inner(base, inner, io::sink(), lim)?;
                         return Err(invalid(e));
                     }
                 }
@@ -1218,20 +1228,21 @@ fn decode_filtered_whole(base: &mut [u8], whole: &[u8], out: &mut dyn Write, lim
 /// `out` for the data of a signed Mach-O image, its page hashes written into the slots
 /// ([`Signing::write`]). An internal signature validation refusal latches `refused` and stops
 /// forwarding bytes so the inner decode finishes and any inner fault is named first.
-struct Signed<'s, 't, 'w> {
+struct Signed<'s, 't, 'h, 'w> {
     out: &'w mut dyn Write,
-    signing: &'s Signing<'t>,
+    signing: &'s Signing<'t, 'h>,
     at: usize,
     carry: Vec<u8>,
     refused: bool,
 }
 
-impl Write for Signed<'_, '_, '_> {
+impl Write for Signed<'_, '_, '_, '_> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         if !self.refused {
             let out = &mut *self.out;
             if !self.signing.write(self.at, data, &mut self.carry, &mut |bytes| out.write_all(bytes))? {
                 self.refused = true;
+                self.carry = Vec::new();
             }
             self.at += data.len();
         }
@@ -1253,7 +1264,7 @@ fn decode_filtered(
     delta: &[u8],
     out: &mut dyn Write,
     lim: crate::Lim<'_>,
-    sign: Option<&Signing>,
+    sign: Option<&Signing<'_, '_>>,
 ) -> io::Result<Option<u64>> {
     let (choice, inner) = filter::split(&delta[1..]).map_err(invalid)?;
     if !filter::in_place(choice.filter) || inner.first().is_none_or(|&b| b & 3 != 0b10) {
@@ -1353,19 +1364,22 @@ fn undo_in_order(
     parts: &[crate::Part<'_>],
     (segment, size): (usize, usize),
     (out, lim): (&mut dyn Write, crate::Lim<'_>),
-    sign: Option<&Signing>,
+    sign: Option<&Signing<'_, '_>>,
 ) -> io::Result<u64> {
     let starts: Vec<usize> = parts.iter().scan(0usize, |at, p| Some(core::mem::replace(at, at.saturating_add(p.3.saturating_mul(segment))))).collect();
     // Hashed in the workers only where the filter is undone in pieces (others change all).
-    let sign = sign.filter(|_| {
+    let prehash = sign.filter(|_| {
         choice.filter & filter::ARM64_CODE == 0
             && matches!(filter::table_filter(choice.filter), 0 | filter::ELF_RELA | filter::PE_TABLES | filter::ELF_TABLES | filter::MACHO_TABLES | filter::PE_UNWIND)
     });
     let work = parts.iter().fold(0u64, |acc, &(_, layout, body, units)| {
         let bytes = units.saturating_mul(segment);
-        acc.saturating_add(crate::segment_work(layout, body, bytes)).saturating_add(hash_work(sign, bytes))
+        acc.saturating_add(crate::segment_work(layout, body, bytes)).saturating_add(hash_work(prehash, bytes))
     });
-    let mut threads = crate::decode_threads(parts.len(), (parts.len(), work));
+    // With a finite memory limit and Filter 8 streaming hashes, run segments sequentially so
+    // `Signing::reserve` charges/releases deterministic hash memory on the coordinator without
+    // schedule-dependent budget races against worker takes (council r27, Astra F2).
+    let mut threads = if lim.limited() && sign.is_some() { 1 } else { crate::decode_threads(parts.len(), (parts.len(), work)) };
     let mut ahead = decode_ahead(threads, segment);
     // The longest segment.
     let widest = parts.iter().map(|p| p.3).max().unwrap_or(0).saturating_mul(segment).min(size);
@@ -1382,8 +1396,10 @@ fn undo_in_order(
         let len = units.saturating_mul(segment).min(size - starts[k]);
         let lim = undo_hold.get().map_or(lim, |h: &crate::sync::Hold<'_>| h.lim(lim.out));
         let part = crate::decode_segment_output(base, body, (layout, len, cursor), buffers.take(), false, lim).map(|p| p.buf);
-        if let (Some(sign), Ok(part)) = (sign, &part) {
-            sign.hash_inside(starts[k], part, false);
+        if let (Some(prehash), Ok(part)) = (prehash, &part)
+            && !lim.limited()
+        {
+            prehash.hash_inside(starts[k], part, false);
         }
         part
     };
@@ -1597,10 +1613,19 @@ fn undo_in_order(
                         }
                         Err(e) => return Err(invalid(e)),
                     };
-                    if let Some(sign) = sign {
-                        sign.forget(undo.changed.clone());
+                    if let Some(prehash) = prehash {
+                        prehash.forget(undo.changed.clone());
                     }
-                    out.write_all(&held[..done])?;
+                    if let Some(sign) = sign {
+                        let mut pos = held_at;
+                        for chunk in held[..done].chunks(1 << 20) {
+                            sign.reserve(pos, chunk.len(), adv_lim).map_err(invalid)?;
+                            out.write_all(chunk)?;
+                            pos += chunk.len();
+                        }
+                    } else {
+                        out.write_all(&held[..done])?;
+                    }
                     held.drain(..done);
                     held_at += done;
                     // All written: its buffer goes back for the next segment (one buffer, not
@@ -1629,11 +1654,20 @@ fn undo_in_order(
     drop(undo_hold);
     match plan {
         Some(None) => {
-            if let Some(sign) = sign {
-                sign.forget(0..size);
+            if let Some(prehash) = prehash {
+                prehash.forget(0..size);
             }
             choice.apply_limited(&mut held, 1, false, lim).map_err(invalid)?;
-            out.write_all(&held)?;
+            if let Some(sign) = sign {
+                let mut pos = 0;
+                for chunk in held.chunks(1 << 20) {
+                    sign.reserve(pos, chunk.len(), lim).map_err(invalid)?;
+                    out.write_all(chunk)?;
+                    pos += chunk.len();
+                }
+            } else {
+                out.write_all(&held)?;
+            }
         }
         _ if !held.is_empty() => return Err(invalid(Error::Corrupt)),
         _ => {}
@@ -1658,9 +1692,9 @@ fn undo_in_order(
 /// (`e.get_ref().and_then(|e| e.downcast_ref::<ndelta::Error>())`).
 pub fn decode_stream(base: &[u8], mut delta: impl Read, mut out: impl Write, options: DecodeOptions) -> io::Result<u64> {
     options.run(|lim| {
-        truncated(checked_stream(&mut delta, &mut out, |delta, out| {
+        checked_stream(&mut delta, &mut out, |delta, out| {
             decode_stream_signed(base, &mut Source::Reader(delta), out, lim, None)
-        }))
+        })
     })
 }
 
@@ -1680,9 +1714,9 @@ pub fn decode_mapped_mut(base: &mut [u8], delta: &[u8], mut out: impl Write, opt
         let (delta, check) = check::split(delta).map_err(invalid)?;
         let mut decode = |out: &mut dyn Write| {
             if delta.first() == Some(&filter::FILTER_BYTE) {
-                return truncated(decode_filtered_whole(base, delta, out, lim));
+                return decode_filtered_whole(base, delta, out, lim);
             }
-            truncated(decode_stream_signed(base, &mut Source::Mapped { all: delta, at: 0 }, out, lim, None))
+            decode_stream_signed(base, &mut Source::Mapped { all: delta, at: 0 }, out, lim, None)
         };
         let Some(check) = check else {
             return decode(&mut out);
@@ -1703,11 +1737,11 @@ fn decode_stream_signed(
     delta: &mut Source<'_, '_>,
     mut out: &mut dyn Write,
     lim: crate::Lim<'_>,
-    sign: Option<&Signing>,
+    sign: Option<&Signing<'_, '_>>,
 ) -> io::Result<u64> {
     let mark = delta.at();
     let mut version = [0u8];
-    delta.read_exact(&mut version)?;
+    read_exact_delta(delta, &mut version)?;
     if version[0] == crate::raw::RAW_BYTE {
         // Level 0 without copies from the new data: written straight from base and delta, without
         // building the new data in memory (on small edits of MB-sized files, allocating and
@@ -1786,7 +1820,7 @@ fn decode_stream_signed(
         }
         let body = delta.window(usize::try_from(word >> 2).map_err(|_| invalid(Error::Corrupt))?)?;
         if body.len() as u64 != word >> 2 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
+            return Err(invalid(Error::Truncated));
         }
         let len = units.saturating_mul(segment).min(new_len - at);
         at += len;
@@ -1814,7 +1848,7 @@ fn decode_stream_signed(
 }
 
 /// The hashing of `sign` on `len` bytes, in nanoseconds of one core, as [`crate::segment_work`].
-fn hash_work(sign: Option<&Signing>, len: usize) -> u64 {
+fn hash_work(sign: Option<&Signing<'_, '_>>, len: usize) -> u64 {
     sign.map_or(0, |_| crate::codesign::HASH_WORK.saturating_mul(len as u64) / 1000)
 }
 
@@ -1839,7 +1873,7 @@ fn decode_ahead(threads: usize, segment: usize) -> usize {
 fn read_ahead<'a>(
     next: &mut impl FnMut() -> io::Result<Option<Segment<'a>>>,
     segments: usize,
-    sign: Option<&Signing>,
+    sign: Option<&Signing<'_, '_>>,
 ) -> (VecDeque<Segment<'a>>, u64, Option<io::Error>) {
     let cap = if crate::asked_threads() == 0 { crate::decode_thread_cap(segments) } else { 1 };
     let (mut first, mut work) = (VecDeque::new(), 0u64);
@@ -1862,14 +1896,22 @@ fn decode_in_order<'a>(
     mut next: impl FnMut() -> io::Result<Option<Segment<'a>>>,
     (out, lim): (&mut dyn Write, crate::Lim<'_>),
     (segments, segment): (usize, usize),
-    sign: Option<&Signing>,
+    sign: Option<&Signing<'_, '_>>,
     release: bool,
 ) -> io::Result<()> {
+    // With a finite memory limit and Filter 8 streaming hashes, run segments sequentially so
+    // `Signing::reserve` charges/releases deterministic hash memory on the coordinator without
+    // reading ahead or racing worker takes (council r27, Astra F2).
+    let limited_sign = lim.limited() && sign.is_some();
     // The first segments, read ahead, say how long a segment takes to decode. A fault met in
     // reading is named in its place, after the segments before it are decoded (as one thread
     // meets it), here and below.
-    let (mut first, work, mut failed) = read_ahead(&mut next, segments, sign);
-    let mut threads = crate::decode_threads(segments, (first.len(), work));
+    let (mut first, work, mut failed) = if limited_sign {
+        (VecDeque::new(), 0, None)
+    } else {
+        read_ahead(&mut next, segments, sign)
+    };
+    let mut threads = if limited_sign { 1 } else { crate::decode_threads(segments, (first.len(), work)) };
     let mut next = move || match (first.pop_front(), failed.take()) {
         (Some(job), failed_later) => {
             failed = failed_later;
@@ -1884,13 +1926,22 @@ fn decode_in_order<'a>(
     if threads == 1 {
         let _scope = release.then(crate::ReleaseScope::new);
         let mut buffer = Vec::new();
+        let mut at = 0usize;
         while let Some((cursor, layout, body, len, slice)) = next()? {
             let part = crate::decode_segment_output(&base[slice.clone()], &body, (layout, len, cursor), buffer, holes, lim)
                 .map_err(invalid)?;
             if release {
                 crate::release_input(&body);
             }
-            write_pieces(&mut *out, &part.pieces(&base[slice]))?;
+            if let Some(sign) = sign {
+                for chunk in part.buf.chunks(1 << 20) {
+                    sign.reserve(at, chunk.len(), lim).map_err(invalid)?;
+                    out.write_all(chunk)?;
+                    at += chunk.len();
+                }
+            } else {
+                write_pieces(&mut *out, &part.pieces(&base[slice]))?;
+            }
             buffer = part.buf;
         }
         return Ok(());
@@ -3823,6 +3874,233 @@ mod tests {
                 .expect_err("must fail with TooLarge");
             assert_eq!(err.get_ref().and_then(|e| e.downcast_ref::<Error>()), Some(&Error::TooLarge));
             assert_eq!(out.len(), 0);
+        }
+    }
+
+    /// Writer-originated `io::ErrorKind::UnexpectedEof` must propagate verbatim (kind and payload)
+    /// across `decode_stream`, `decode_stream_mut`, and `decode_mapped_mut` (including valid
+    /// signed segmented deltas with zero slots), while short delta inputs still map to
+    /// `Error::Truncated` (council r27, Astra F4). Also verifies `Signing` clears its hash cache
+    /// and ignores further `hash_inside` calls on refusal, Filter 8 + Filter 7 enforces bounded
+    /// hash memory deterministically across thread counts (Astra F2), and a non-empty PE base
+    /// rewritten in place by Filter 7 is restored bit-for-bit after a deferred Filter 8 refusal
+    /// (Opus B4 / Astra B3).
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn writer_unexpected_eof_and_signing_refusal_cache_and_base_restore() {
+        const SEG: usize = 1 << 16;
+        struct EofSink;
+        impl Write for EofSink {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if buf.is_empty() {
+                    Ok(0)
+                } else {
+                    Err(io::Error::new(io::ErrorKind::UnexpectedEof, "sink failed"))
+                }
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let assert_sink_eof = |res: io::Result<u64>, label: &str| {
+            let err = res.expect_err(label);
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "{label}: {err:?}");
+            assert_eq!(format!("{err}"), "sink failed", "{label}: {err:?}");
+            assert!(err.get_ref().and_then(|e| e.downcast_ref::<Error>()).is_none(), "{label}");
+        };
+        let assert_truncated = |res: io::Result<u64>, label: &str| {
+            let err = res.expect_err(label);
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{label}: {err:?}");
+            assert_eq!(err.get_ref().and_then(|e| e.downcast_ref::<Error>()), Some(&Error::Truncated), "{label}");
+        };
+
+        let opts = DecodeOptions::default();
+
+        // Build a valid 2-segment Filter 8 delta with zero slots (table: 1 page [0..4096), slot
+        // [4096..4128) all zero).
+        let zeros = vec![0u8; 2 * SEG];
+        let seg_body = {
+            let enc = crate::encode_one(b"", &zeros[..SEG], Options::level(1).check(false).containers(false));
+            let (head, used) = crate::read_varint(&enc).unwrap();
+            (((head >> 2) & 3), enc[used..].to_vec())
+        };
+        let mut seg_core = Vec::new();
+        let diff = i64::try_from(zeros.len()).unwrap();
+        write_varint(&mut seg_core, ((diff << 1) ^ (diff >> 63)).cast_unsigned() << 4 | 2 << 2 | 0b10);
+        seg_core.push(16);
+        for _ in 0..2 {
+            write_varint(&mut seg_core, 0);
+            write_varint(&mut seg_core, ((seg_body.1.len() as u64) << 2) | seg_body.0);
+            seg_core.extend_from_slice(&seg_body.1);
+        }
+        let mut signed_delta = vec![0x20u8, 8];
+        for v in [1u64, 0, 4096, 0, 12] {
+            write_varint(&mut signed_delta, v);
+        }
+        signed_delta.extend_from_slice(&seg_core);
+        let signed_checked = check::wrap(
+            signed_delta.clone(),
+            &crate::decode(b"", &signed_delta).unwrap(),
+            Options::default(),
+        );
+
+        for (label, delta) in [
+            ("seg_core", &seg_core[..]),
+            ("signed_seg", &signed_delta[..]),
+            ("signed_checked", &signed_checked[..]),
+        ] {
+            assert_sink_eof(decode_stream(b"", delta, EofSink, opts), &format!("decode_stream {label}"));
+            assert_sink_eof(decode_stream_mut(&mut [], delta, EofSink, opts), &format!("decode_stream_mut {label}"));
+            assert_sink_eof(decode_mapped_mut(&mut [], delta, EofSink, opts), &format!("decode_mapped_mut {label}"));
+        }
+
+        // Short-read controls must still map to `Error::Truncated`.
+        for (label, short) in [
+            ("empty", &[][..]),
+            ("cut_varint", &[0x82u8][..]),
+            ("cut_checked", &[CHECK_BYTE, 1, 2][..]),
+            ("cut_seg_body", &seg_core[..seg_core.len() - 1]),
+            ("cut_signed", &signed_delta[..signed_delta.len() - 1]),
+        ] {
+            assert_truncated(decode_stream(b"", short, io::sink(), opts), &format!("decode_stream {label}"));
+            assert_truncated(decode_stream_mut(&mut [], short, io::sink(), opts), &format!("decode_stream_mut {label}"));
+            assert_truncated(decode_mapped_mut(&mut [], short, io::sink(), opts), &format!("decode_mapped_mut {label}"));
+        }
+
+        // Part B: Direct `Signing` refusal clears cached hashes and ignores future `hash_inside`.
+        let mut raw_tables = Vec::new();
+        for v in [2u64, 0, 4096, 0, 12, 8192, 8192, 0, 12] {
+            write_varint(&mut raw_tables, v);
+        }
+        let (tables, rest) = crate::codesign::read(&raw_tables).unwrap();
+        assert_eq!(rest, []);
+        let signing = Signing::new(&tables, 20000).unwrap();
+        let page = vec![0u8; 4096];
+        signing.hash_inside(0, &page, false);
+        signing.hash_inside(8192, &vec![0u8; 8192], false);
+        assert_eq!(signing.cached_hashes(), 3);
+        let mut carry = Vec::new();
+        let bad_slot = vec![0x55u8; 32];
+        assert!(!signing.write(4096, &bad_slot, &mut carry, &mut |_| Ok(())).unwrap());
+        assert_eq!(signing.cached_hashes(), 0, "refusal must clear cached hashes immediately");
+        signing.hash_inside(8192, &vec![0u8; 8192], false);
+        assert_eq!(signing.cached_hashes(), 0, "hash_inside must not repopulate after refusal");
+
+        // Part C: Non-empty PE32+ base actually rewritten in place by Filter 7 under Filter 8 is
+        // restored bit-for-bit after a deferred Filter 8 refusal (both on `Corrupt` and when a
+        // later inner segment triggers `UnsupportedVersion`).
+        let mut pe_base = vec![0u8; 0x400];
+        pe_base[0..2].copy_from_slice(b"MZ");
+        pe_base[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe_base[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe_base[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        pe_base[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        pe_base[0x94..0x96].copy_from_slice(&240u16.to_le_bytes());
+        pe_base[0x98..0x9a].copy_from_slice(&0x20bu16.to_le_bytes());
+        pe_base[0x98 + 108..0x98 + 112].copy_from_slice(&16u32.to_le_bytes());
+        pe_base[0x98 + 136..0x98 + 140].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe_base[0x98 + 140..0x98 + 144].copy_from_slice(&24u32.to_le_bytes());
+        let sh = 0x98 + 240;
+        pe_base[sh + 8..sh + 12].copy_from_slice(&0x200u32.to_le_bytes());
+        pe_base[sh + 12..sh + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe_base[sh + 16..sh + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        pe_base[sh + 20..sh + 24].copy_from_slice(&0x200u32.to_le_bytes());
+        // Two non-zero .pdata entries so Filter 7 genuinely mutates `pe_base` in place.
+        pe_base[0x200..0x204].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe_base[0x204..0x208].copy_from_slice(&0x1040u32.to_le_bytes());
+        pe_base[0x208..0x20c].copy_from_slice(&0x2000u32.to_le_bytes());
+        pe_base[0x20c..0x210].copy_from_slice(&0x1100u32.to_le_bytes());
+        pe_base[0x210..0x214].copy_from_slice(&0x1180u32.to_le_bytes());
+        pe_base[0x214..0x218].copy_from_slice(&0x2020u32.to_le_bytes());
+        let mut pe_check = pe_base.clone();
+        filter::Choice { filter: filter::PE_TABLES, go: [0; 2] }.apply_held(&mut pe_check, 0, true);
+        assert_ne!(pe_check, pe_base, "Filter 7 must actually rewrite pe_base in place");
+
+        let mut bad_seg0 = vec![0u8; SEG];
+        bad_seg0[4096..4128].fill(0xAA);
+        let encode_seg_body = |seg: &[u8]| {
+            let enc = crate::encode_one(&pe_check, seg, Options::level(1).check(false).containers(false));
+            let (head, used) = crate::read_varint(&enc).unwrap();
+            (((head >> 2) & 3), enc[used..].to_vec())
+        };
+        let b0 = encode_seg_body(&bad_seg0);
+        let b1 = encode_seg_body(&zeros[..SEG]);
+        let build_f8_f7 = |bad_seg1: bool| {
+            let mut inner = vec![0x20u8, 7];
+            let diff = i64::try_from(2 * SEG).unwrap() - i64::try_from(pe_base.len()).unwrap();
+            write_varint(&mut inner, ((diff << 1) ^ (diff >> 63)).cast_unsigned() << 4 | 2 << 2 | 0b10);
+            inner.push(16);
+            write_varint(&mut inner, 0);
+            write_varint(&mut inner, ((b0.1.len() as u64) << 2) | b0.0);
+            inner.extend_from_slice(&b0.1);
+            if bad_seg1 {
+                let bad = [0u8, 0x10];
+                write_varint(&mut inner, 0);
+                write_varint(&mut inner, ((bad.len() as u64) << 2) | 2);
+                write_varint(&mut inner, 1);
+                write_varint(&mut inner, 2);
+                inner.extend_from_slice(&bad);
+            } else {
+                write_varint(&mut inner, 0);
+                write_varint(&mut inner, ((b1.1.len() as u64) << 2) | b1.0);
+                inner.extend_from_slice(&b1.1);
+            }
+            let mut d = vec![0x20u8, 8];
+            for v in [1u64, 0, 4096, 0, 12] {
+                write_varint(&mut d, v);
+            }
+            d.extend_from_slice(&inner);
+            d
+        };
+        for (delta, expected) in [(build_f8_f7(true), Error::UnsupportedVersion), (build_f8_f7(false), Error::Corrupt)] {
+            for threads in [1usize, 2, 8] {
+                let mut b_s = pe_base.clone();
+                let err_s = decode_stream_mut(&mut b_s, &delta[..], io::sink(), opts.threads(threads)).unwrap_err();
+                assert_eq!(err_s.get_ref().and_then(|e| e.downcast_ref::<Error>()), Some(&expected));
+                assert_eq!(b_s, pe_base, "decode_stream_mut must restore mutated PE base");
+                let mut b_m = pe_base.clone();
+                let err_m = decode_mapped_mut(&mut b_m, &delta, io::sink(), opts.threads(threads)).unwrap_err();
+                assert_eq!(err_m.get_ref().and_then(|e| e.downcast_ref::<Error>()), Some(&expected));
+                assert_eq!(b_m, pe_base, "decode_mapped_mut must restore mutated PE base");
+            }
+        }
+
+        // Part D: Filter 8 around Filter 7 (`undo_in_order`) enforces hash memory bound
+        // deterministically across thread counts.
+        let mut f7_inner = vec![0x20u8, 7];
+        let diff = i64::try_from(4 * SEG).unwrap();
+        write_varint(&mut f7_inner, ((diff << 1) ^ (diff >> 63)).cast_unsigned() << 4 | 2 << 2 | 0b10);
+        f7_inner.push(16);
+        for _ in 0..4 {
+            write_varint(&mut f7_inner, 0);
+            write_varint(&mut f7_inner, ((seg_body.1.len() as u64) << 2) | seg_body.0);
+            f7_inner.extend_from_slice(&seg_body.1);
+        }
+        // Table covers 3 segments (48 pages -> hash_mem(48) = 6,656 B), slots in segment 3.
+        let mut f8_f7_valid = vec![0x20u8, 8];
+        for v in [1u64, 0, (3 * SEG) as u64, 0, 12] {
+            write_varint(&mut f8_f7_valid, v);
+        }
+        f8_f7_valid.extend_from_slice(&f7_inner);
+        let expected_out = crate::decode(b"", &f8_f7_valid).unwrap();
+        for threads in [1usize, 2, 8] {
+            let err = decode_stream_mut(
+                &mut [],
+                &f8_f7_valid[..],
+                io::sink(),
+                opts.threads(threads).max_memory(Some(4096)),
+            )
+            .unwrap_err();
+            assert_eq!(err.get_ref().and_then(|e| e.downcast_ref::<Error>()), Some(&Error::TooLarge));
+            let mut out = Vec::new();
+            decode_stream_mut(
+                &mut [],
+                &f8_f7_valid[..],
+                &mut out,
+                opts.threads(threads).max_memory(Some(16 << 10)),
+            )
+            .unwrap();
+            assert_eq!(out, expected_out);
         }
     }
 }

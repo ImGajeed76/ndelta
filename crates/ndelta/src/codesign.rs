@@ -341,27 +341,120 @@ pub(crate) fn fill(data: &mut [u8], tables: &[Table], one: bool) -> Result<(), E
     Ok(())
 }
 
+/// Conservative byte estimate of an `alloc::collections::BTreeMap<usize, [u8; 32]>` holding
+/// `entries` hashes (each non-root leaf holds 5..=11 entries in ~464 bytes, plus internal nodes:
+/// worst-case ~107 bytes/entry after a single 464-byte root leaf).
+#[cfg(feature = "std")]
+const fn hash_mem(entries: usize) -> usize {
+    if entries == 0 { 0 } else { 512usize.saturating_add(entries.saturating_mul(128)) }
+}
+
+/// Live page hashes (`None` once a signature validation refusal has latched) and the bytes
+/// currently charged to [`Signing::hold`].
+#[cfg(feature = "std")]
+type HashCache = (Option<alloc::collections::BTreeMap<usize, [u8; 32]>>, usize);
+
 /// The page hashes of `tables` as a streaming decode computes them ([`crate::stream`]): the
 /// workers hash the pages inside the segments they decoded, the writing thread the others,
 /// and it writes the hashes into the slots as it reaches them.
 #[cfg(feature = "std")]
-pub(crate) struct Signing<'t> {
+pub(crate) struct Signing<'t, 'h> {
     tables: &'t [Table],
     /// Each table's first page among all the tables' pages.
     first: Vec<usize>,
-    /// The hashes of the pages hashed so far, by index among all: kept as they are found, so
-    /// the memory follows the data decoded, not the size the delta declares (a dense table of
-    /// every page let a 30-byte delta ask for gigabytes, review 2, finding 5).
-    hashes: crate::sync::Lock<alloc::collections::BTreeMap<usize, [u8; 32]>>,
+    /// Active hold that `hashes` memory is charged to when a finite `max_memory` is set.
+    hold: Option<&'h crate::sync::Hold<'h>>,
+    /// The hashes of the pages hashed so far (`None` once a signature validation refusal has
+    /// latched, so the map is freed and no worker can repopulate it), together with the bytes
+    /// currently charged to `hold`. Kept as pages are decoded, not by declared size (review 2,
+    /// finding 5), and bounded by `max_memory` via [`Self::reserve`] (council r27, Astra F2).
+    hashes: crate::sync::Lock<HashCache>,
 }
 
 #[cfg(feature = "std")]
-impl<'t> Signing<'t> {
+impl<'t> Signing<'t, '_> {
     /// As [`fill`] accepts `tables` for decoded data of `size` bytes.
     pub(crate) fn new(tables: &'t [Table], size: usize) -> Result<Self, Error> {
         check(tables, size)?;
         let first: Vec<usize> = tables.iter().scan(0, |n, t| Some(core::mem::replace(n, *n + t.count()))).collect();
-        Ok(Self { tables, first, hashes: crate::sync::Lock::new(alloc::collections::BTreeMap::new()) })
+        Ok(Self {
+            tables,
+            first,
+            hold: None,
+            hashes: crate::sync::Lock::new((Some(alloc::collections::BTreeMap::new()), 0)),
+        })
+    }
+
+    /// Binds this `Signing` instance to `hold` so [`Self::reserve`] charges cached hashes against
+    /// the decode's memory budget and releases them as slots are written or on refusal.
+    pub(crate) fn with_hold<'a>(self, hold: &'a crate::sync::Hold<'a>) -> Signing<'t, 'a> {
+        Signing { tables: self.tables, first: self.first, hold: Some(hold), hashes: self.hashes }
+    }
+
+    /// Returns how many charged bytes are no longer needed for `state` and deducts them from
+    /// `state.1`. Call [`Self::give_freed`] with the returned count after dropping the lock.
+    fn take_freed(&self, state: &mut HashCache) -> usize {
+        if self.hold.is_none() {
+            return 0;
+        }
+        let want = state.0.as_ref().map_or(0, |h| hash_mem(h.len()));
+        let freed = state.1.saturating_sub(want);
+        state.1 -= freed;
+        freed
+    }
+
+    fn give_freed(&self, freed: usize) {
+        if let (Some(hold), true) = (self.hold, freed > 0) {
+            hold.give(freed);
+        }
+    }
+
+    /// Clears the hash cache on refusal and releases its budget charge so neither in-flight nor
+    /// subsequent worker calls can retain or add hashes while inner validation completes.
+    fn refuse(&self) {
+        let freed = {
+            let mut state = self.hashes.lock();
+            state.0 = None;
+            self.take_freed(&mut state)
+        };
+        self.give_freed(freed);
+    }
+
+    /// Reserves budget from `lim` (charged to `self.hold`) for the new page hashes that writing
+    /// `at..at + len` will add to `hashes`, before allocating them.
+    pub(crate) fn reserve(&self, at: usize, len: usize, lim: crate::Lim<'_>) -> Result<(), Error> {
+        let Some(hold) = self.hold else { return Ok(()) };
+        if !lim.limited() {
+            return Ok(());
+        }
+        let end = at + len;
+        let need = {
+            let state = self.hashes.lock();
+            let Some(hashes) = &state.0 else { return Ok(()) };
+            let across = self.across(at).is_some_and(|(k, r)| r.end <= end && !hashes.contains_key(&k));
+            let inside = self.pages(at, end).filter(|(k, _)| !hashes.contains_key(k)).count();
+            let target = hash_mem(hashes.len().saturating_add(usize::from(across)).saturating_add(inside));
+            target.saturating_sub(state.1)
+        };
+        if need > 0 {
+            lim.charge(hold, need)?;
+            let give = {
+                let mut state = self.hashes.lock();
+                if state.0.is_some() {
+                    state.1 = state.1.saturating_add(need);
+                    0
+                } else {
+                    need
+                }
+            };
+            self.give_freed(give);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_hashes(&self) -> usize {
+        self.hashes.lock().0.as_ref().map_or(0, alloc::collections::BTreeMap::len)
     }
 
     /// The pages, each as its index among all and its bytes, that lie wholly in `at..end`.
@@ -385,9 +478,13 @@ impl<'t> Signing<'t> {
     /// on as many threads as the work is worth if `spread`.
     pub(crate) fn hash_inside(&self, at: usize, data: &[u8], spread: bool) {
         let todo: Vec<_> = {
-            let hashes = self.hashes.lock();
+            let state = self.hashes.lock();
+            let Some(hashes) = &state.0 else { return };
             self.pages(at, at + data.len()).filter(|(k, _)| !hashes.contains_key(k)).collect()
         };
+        if todo.is_empty() {
+            return;
+        }
         let jobs = todo.len().div_ceil(CHUNK_PAGES);
         let work = HASH_WORK * todo.iter().map(|(_, r)| r.len() as u64).sum::<u64>() / 1000;
         let threads = if spread { crate::decode_threads(jobs, (jobs, work)) } else { 1 };
@@ -397,31 +494,39 @@ impl<'t> Signing<'t> {
                 .map(|(k, r)| (*k, ndelta_sha256::sha256(&data[r.start - at..r.end - at])))
                 .collect::<Vec<_>>()
         });
-        let mut hashes = self.hashes.lock();
-        hashes.extend(found.into_iter().flatten());
+        let mut state = self.hashes.lock();
+        if let Some(hashes) = &mut state.0 {
+            hashes.extend(found.into_iter().flatten());
+        }
     }
 
     /// Forgets the hashes of the pages that overlap `changed` (rewritten since they were hashed).
     pub(crate) fn forget(&self, changed: core::ops::Range<usize>) {
-        let mut hashes = self.hashes.lock();
-        for (&t, &first) in self.tables.iter().zip(&self.first) {
-            let (from, to) = (changed.start.max(t.start), changed.end.min(t.start + t.limit));
-            if from < to {
-                let pages = first + ((from - t.start) >> t.page_log)..first + (to - t.start).div_ceil(t.page());
-                let gone: Vec<usize> = hashes.range(pages).map(|(&k, _)| k).collect();
-                for k in gone {
-                    hashes.remove(&k);
+        let freed = {
+            let mut state = self.hashes.lock();
+            let Some(hashes) = &mut state.0 else { return };
+            for (&t, &first) in self.tables.iter().zip(&self.first) {
+                let (from, to) = (changed.start.max(t.start), changed.end.min(t.start + t.limit));
+                if from < to {
+                    let pages = first + ((from - t.start) >> t.page_log)..first + (to - t.start).div_ceil(t.page());
+                    let gone: Vec<usize> = hashes.range(pages).map(|(&k, _)| k).collect();
+                    for k in gone {
+                        hashes.remove(&k);
+                    }
                 }
             }
-        }
+            self.take_freed(&mut state)
+        };
+        self.give_freed(freed);
     }
 
     /// Writes `data`, the final data from `at` on, after `carry`, the bytes before it of the page
     /// `at` is inside of: hashes the pages it completes that are not yet (with that page from
     /// `carry`), puts the hashes into the slots it holds, and leaves in `carry` the bytes of the
     /// page its end is inside of. Returns `Ok(false)` on a signature validation refusal (non-zero
-    /// slot, missing hash, or carry mismatch) so the caller can finish checking the inner delta
-    /// before reporting `Error::Corrupt`, while propagating real `out` I/O errors directly.
+    /// slot, missing hash, or carry mismatch) after clearing the hash cache so the caller can
+    /// finish checking the inner delta before reporting `Error::Corrupt`, while propagating real
+    /// `out` I/O errors directly.
     pub(crate) fn write(
         &self,
         at: usize,
@@ -432,12 +537,16 @@ impl<'t> Signing<'t> {
         let end = at + data.len();
         if let Some((k, r)) = self.across(at).filter(|(_, r)| r.end <= end) {
             if carry.len() != at - r.start {
+                self.refuse();
                 return Ok(false);
             }
             #[allow(clippy::disallowed_methods)] // at most a page (64 KiB)
             carry.extend_from_slice(&data[..r.end - at]);
-            #[allow(clippy::disallowed_methods)] // one a page of the tables' (4 KiB at least each) of the output
-            self.hashes.lock().entry(k).or_insert_with(|| ndelta_sha256::sha256(carry));
+            let mut state = self.hashes.lock();
+            if let Some(hashes) = &mut state.0 {
+                #[allow(clippy::disallowed_methods)] // one a page of the tables' (4 KiB at least each) of the output
+                hashes.entry(k).or_insert_with(|| ndelta_sha256::sha256(carry));
+            }
         }
         self.hash_inside(at, data, true);
         match self.across(end) {
@@ -458,25 +567,38 @@ impl<'t> Signing<'t> {
             let (s, e) = (t.slots.max(from), t.slot_bytes().end.min(end));
             // The encoder zeroed the slots it leaves to the decoder (FORMAT.md, filter 8).
             if data[s - at..e - at].iter().any(|&b| b != 0) {
+                self.refuse();
                 return Ok(false);
             }
             out(&data[from - at..s - at])?;
             #[allow(clippy::disallowed_methods)] // the slots of one chunk of the output, at most its bytes
             let mut bytes = Vec::with_capacity(e - s + 64);
-            let mut hashes = self.hashes.lock();
-            for k in first + (s - t.slots) / 32..first + (e - t.slots).div_ceil(32) {
-                let Some(hash) = hashes.get(&k) else {
-                    return Ok(false);
-                };
-                #[allow(clippy::disallowed_methods)] // within its room: the slots of one chunk
-                bytes.extend_from_slice(hash);
-                // A slot written whole needs its hash no more.
-                let slot = t.slots + 32 * (k - first);
-                if slot >= s && slot + 32 <= e {
-                    hashes.remove(&k);
+            let (missing, freed) = {
+                let mut state = self.hashes.lock();
+                let Some(hashes) = &mut state.0 else { return Ok(false) };
+                let mut missing = false;
+                for k in first + (s - t.slots) / 32..first + (e - t.slots).div_ceil(32) {
+                    let Some(hash) = hashes.get(&k) else {
+                        missing = true;
+                        break;
+                    };
+                    #[allow(clippy::disallowed_methods)] // within its room: the slots of one chunk
+                    bytes.extend_from_slice(hash);
+                    // A slot written to its end needs its hash no more.
+                    let slot = t.slots + 32 * (k - first);
+                    if slot + 32 <= e {
+                        hashes.remove(&k);
+                    }
                 }
+                if missing {
+                    state.0 = None;
+                }
+                (missing, self.take_freed(&mut state))
+            };
+            self.give_freed(freed);
+            if missing {
+                return Ok(false);
             }
-            drop(hashes);
             let skip = (s - t.slots) % 32;
             out(&bytes[skip..skip + e - s])?;
             from = e;

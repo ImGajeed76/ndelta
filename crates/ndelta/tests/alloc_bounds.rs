@@ -3186,3 +3186,141 @@ fn xz_streams_past_what_a_vec_holds_stop_the_threads() {
         assert!(peak < count * 28 + (4 << 20), "limit {limit}: peak {peak}");
     }
 }
+
+/// Council round 27 (Astra F2): streaming Filter 8 must charge its live page-hash cache (including
+/// map overhead) against `max_memory` deterministically across thread counts, and on signature
+/// validation refusal must clear the cache and prevent further hash accumulation while inner
+/// validation finishes. Unlike `streamed_within`, this checks the strict incremental streaming
+/// bound without adding `room(out)`.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn contract_holds_for_streaming_filter8_hashes() {
+    const SEG_LOG: u64 = 19;
+    const SEG: usize = 1 << SEG_LOG;
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let write_varint = |out: &mut Vec<u8>, mut v: u64| loop {
+        let mut b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if v == 0 {
+            break;
+        }
+    };
+    // Astra F2's 21-byte fast-layout body: emits one literal byte (`0x00` or `0x01`) then copies
+    // at distance 1 to fill a 512 KiB segment (`log = 19`).
+    let fast_zero: [u8; 21] = [
+        0x07, 0xff, 0x00, 0x01, 0x07, 0xff, 0x01, 0x88, 0x01, 0x07, 0xff, 0x02, 0x97, 0x01, 0x07,
+        0xff, 0x01, 0x01, 0x55, 0x01, 0x20,
+    ];
+    let mut fast_ones = fast_zero;
+    fast_ones[2] = 0x01;
+
+    let build_f8_fast = |tables: &[(u64, u64, u64, u64)], segs: usize, ones_first: bool| -> (Vec<u8>, usize) {
+        let total = segs * SEG;
+        let mut d = vec![0x20u8, 8];
+        write_varint(&mut d, tables.len() as u64);
+        for &(start, limit, gap, page_log) in tables {
+            for v in [start, limit, gap, page_log] {
+                write_varint(&mut d, v);
+            }
+        }
+        let diff = i64::try_from(total).unwrap();
+        write_varint(&mut d, ((diff << 1) ^ (diff >> 63)).cast_unsigned() << 4 | 2 << 2 | 0b10);
+        write_varint(&mut d, SEG_LOG);
+        for k in 0..segs {
+            d.push(0x00); // cursor = 0
+            d.push(0x57); // (21 << 2) | 3 (LAYOUT_FAST)
+            d.extend_from_slice(if ones_first && k == 0 { &fast_ones } else { &fast_zero });
+        }
+        (d, total)
+    };
+
+    // 1. Valid large-table witness: on 64-bit, Astra's exact 8 GiB (2^33) table with 16,513
+    // 512 KiB segments under `max_memory(1 MiB)` (~380 KB delta; 67 MiB raw hashes unfixed).
+    // On 32-bit, a 256 MiB table under `max_memory(64 KiB)`.
+    #[cfg(target_pointer_width = "64")]
+    let (valid_delta, valid_total, valid_m) = {
+        let (d, t) = build_f8_fast(&[(0, 1u64 << 33, 0, 12)], 16_384 + 128 + 1, false);
+        (d, t, 1usize << 20)
+    };
+    #[cfg(target_pointer_width = "32")]
+    let (valid_delta, valid_total, valid_m) = {
+        let (d, t) = build_f8_fast(&[(0, 256u64 << 20, 0, 12)], 512 + 4 + 1, false);
+        (d, t, 64usize << 10)
+    };
+
+    for threads in [1usize, 2, 8] {
+        let opts = ndelta::DecodeOptions::default()
+            .max_output(valid_total)
+            .max_memory(Some(valid_m))
+            .threads(threads)
+            .stream_ahead(Some(0));
+        let baseline = reset_peak();
+        let err_stream = ndelta::decode_stream_mut(&mut [], &valid_delta[..], std::io::sink(), opts)
+            .expect_err("valid large-table Filter 8 stream must hit TooLarge");
+        let peak_stream = peak_delta(baseline);
+        assert_eq!(err_stream.get_ref().and_then(|e| e.downcast_ref::<ndelta::Error>()), Some(&ndelta::Error::TooLarge));
+        let most = valid_m + threads * W + 67 * valid_delta.len() + (3 * threads + 2) * room(SEG);
+        eprintln!(
+            "F2 valid large-table stream ({} B delta): threads {threads}, max_memory {valid_m}: peak {peak_stream}, bound {most}",
+            valid_delta.len()
+        );
+        assert!(peak_stream <= most, "F2 valid stream ({threads} threads): peak {peak_stream} > {most}");
+
+        let baseline = reset_peak();
+        let err_mapped = ndelta::decode_mapped_mut(&mut [], &valid_delta, std::io::sink(), opts)
+            .expect_err("valid large-table Filter 8 mapped must hit TooLarge");
+        let peak_mapped = peak_delta(baseline);
+        assert_eq!(err_mapped.get_ref().and_then(|e| e.downcast_ref::<ndelta::Error>()), Some(&ndelta::Error::TooLarge));
+        assert!(peak_mapped <= most, "F2 valid mapped ({threads} threads): peak {peak_mapped} > {most}");
+    }
+
+    // 2. Refusal witness: table 0 `(0, 1, 0, 12)` refuses on segment 0's non-zero slot `[1..33)`,
+    // followed by a 256 MiB table (65,536 pages -> ~6.9 MiB live BTreeMap unfixed). After refusal
+    // the cache stays empty, inner validation finishes and reports `Corrupt` across all thread
+    // counts, and peak heap stays well below both the streaming bound and the unfixed hash map.
+    let (refuse_delta, refuse_total) = build_f8_fast(
+        &[(0, 1, 0, 12), (SEG as u64, 256u64 << 20, 0, 12)],
+        1 + 512 + 4,
+        true,
+    );
+    let refuse_m = 1usize << 20;
+    for threads in [1usize, 2, 8] {
+        let opts = ndelta::DecodeOptions::default()
+            .max_output(refuse_total)
+            .max_memory(Some(refuse_m))
+            .threads(threads)
+            .stream_ahead(Some(0));
+        let baseline = reset_peak();
+        let err = ndelta::decode_stream_mut(&mut [], &refuse_delta[..], std::io::sink(), opts)
+            .expect_err("refusal witness must return Corrupt");
+        let peak = peak_delta(baseline);
+        assert_eq!(err.get_ref().and_then(|e| e.downcast_ref::<ndelta::Error>()), Some(&ndelta::Error::Corrupt));
+        let most = refuse_m + threads * W + 67 * refuse_delta.len() + (3 * threads + 2) * room(SEG);
+        eprintln!(
+            "F2 refusal stream ({} B delta): threads {threads}, max_memory {refuse_m}: peak {peak}, bound {most}",
+            refuse_delta.len()
+        );
+        assert!(peak <= most, "F2 refusal ({threads} threads): peak {peak} > {most}");
+        assert!(peak < 4 << 20, "F2 refusal ({threads} threads): peak {peak} accumulated post-refusal hashes");
+    }
+
+    // 3. Valid small control: 2-segment signed stream (table = 1 segment = 128 pages -> 16,896 B)
+    // succeeds under `max_memory(64 KiB)` identically across thread counts and matches `decode`.
+    let (ctrl_delta, ctrl_total) = build_f8_fast(&[(0, SEG as u64, 0, 12)], 2, false);
+    let expected = ndelta::decode(b"", &ctrl_delta).unwrap();
+    for threads in [1usize, 2, 8] {
+        let opts = ndelta::DecodeOptions::default()
+            .max_output(ctrl_total)
+            .max_memory(Some(64 << 10))
+            .threads(threads)
+            .stream_ahead(Some(0));
+        let mut out = Vec::new();
+        let n = ndelta::decode_stream_mut(&mut [], &ctrl_delta[..], &mut out, opts).unwrap();
+        assert_eq!(n, ctrl_total as u64);
+        assert_eq!(out, expected);
+    }
+}

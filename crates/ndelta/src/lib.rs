@@ -188,14 +188,15 @@ use core::fmt;
 /// it carries a check value of its output ([`Options::check`]), which finds the rest
 /// ([`Error::Mismatch`]).
 ///
-/// Every entry point names a refused delta with the same error, with three allowances (FORMAT.md,
-/// "Errors"): on 32-bit targets a count past the address space is [`Error::Corrupt`] where 64-bit
-/// targets read on to [`Error::Truncated`]; a delta declaring more output than can be held that
-/// is damaged as well may be [`Error::TooLarge`] to [`decode`] and [`Decoder`] (which hold the
-/// whole output) and corrupt or truncated to the stream decoders (which meet the damage first);
-/// and with a finite [`DecodeOptions::max_memory`], an in-place stream decoder that undoes a
-/// filter as it writes may name an undo refusal ([`Error::TooLarge`]) before a later segment's
-/// decode fault.
+/// Every entry point names a refused delta with the same error, with two format allowances
+/// (FORMAT.md, "Errors") and one finite-memory allowance: on 32-bit targets a count past the
+/// address space is [`Error::Corrupt`] where 64-bit targets read on to [`Error::Truncated`]; a
+/// delta declaring more output than can be held that is damaged as well may be [`Error::TooLarge`]
+/// to [`decode`] and [`Decoder`] (which hold the whole output) and corrupt or truncated to the
+/// stream decoders (which meet the damage first); and with a finite [`DecodeOptions::max_memory`],
+/// entry points with different memory needs (such as copying vs in-place filtering, incremental
+/// filter undo, or streaming Filter 8 page hashes) may name [`Error::TooLarge`] where another
+/// entry point meets a decode fault first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
@@ -468,13 +469,15 @@ impl DecodeOptions {
     /// filter's copy, base64's runs expanded, a font's tables, the words layer's dictionary and
     /// rewritten base as they are made, the call-site rows, the base before a
     /// zstd frame), the tables layers make from the output (the unwind filters' and call-site
-    /// tables, the span of a table a stream decoder restores, the pieces of a level-0 delta it
+    /// tables, the span of a table a stream decoder restores, the page hashes a stream decoder
+    /// holds for signed images, the pieces of a level-0 delta it
     /// writes), the literals a segment holds apart from its copies, a layer's inner output, an
     /// archive entry's output, a history's versions. A
     /// step that needs more than `bytes` beside what the layers outside it hold fails with
     /// [`Error::TooLarge`], on any number of threads alike; one that fits waits for other
     /// threads to give memory back, so the output and the errors are those of one thread. With
-    /// a limit, a container scans its base and rebuilds its streams on one thread and archive
+    /// a limit, a container scans its base and rebuilds its streams on one thread, signed
+    /// streaming decodes run segments on one thread, and archive
     /// entries holding memory decode one at a time (the work inside each still on all threads).
     #[must_use]
     pub const fn max_memory(self, bytes: Option<usize>) -> Self {

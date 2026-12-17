@@ -415,6 +415,20 @@ impl<'a> Lim<'a> {
         Ok(())
     }
 
+    /// Charges `bytes` directly to an active hold `to` in this chain (such as streaming Filter 8
+    /// page hashes) against the decode's memory budget before allocating them.
+    #[cfg(feature = "std")]
+    #[inline(never)]
+    pub(crate) fn charge(self, to: &Hold<'_>, bytes: usize) -> Result<(), Error> {
+        if self.limited() && bytes > 0 {
+            #[cfg(debug_assertions)]
+            watch::check(self.mem);
+            self.mem.budget.take(self.mem.held(), bytes, false)?;
+            to.mem.own.fetch_add(bytes, core::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
     /// Holds `bytes` while inner decodes run, as the budget's holder (waiting for its place): the
     /// memory a layer keeps while its inner delta decodes, which may take more. The outputs of
     /// decodes with the hold's limits are charged where these charge them.

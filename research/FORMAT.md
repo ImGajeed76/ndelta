@@ -2388,15 +2388,16 @@ whose `VirtualAddress <= r < VirtualAddress +` cut raw size, if all of it lies i
 cut raw data and ends no later than `pdata.1`; else it is *not found*. The *fixed ranges* are the
 headers (offset 0 to the end of the section table), the exception table and the base relocation
 directory (as for filter 7, if any). Two ranges *overlap* if both are non-empty and they share a
-byte (for record-piece and candidate-header overlap lookups, any range starting at or above `2^32`
-also counts as overlapping every query).
+byte (for record-piece and candidate-header overlap lookups, if any range in that set starts at or
+above `2^32` — the queried range itself included — every lookup in that set counts as overlapping).
 
 *Records*: the exception table's entries' unwind RVAs (u32 at +8), distinct, in increasing
 order, each with the start (u32 at +0) of the first entry naming it; at its 4 bytes found at
 offset `o`: flags `b[o] >> 3`, code count `n = b[o + 2]`, `q = o + 4 + 2 * ((n + 1) & ~1)`, and
 `x` = 8 bytes (handler RVA, handler data word) if `flags & 3`, else 12 (a chained entry) if
-`flags & 4`, else 0; the record is kept if its `q - o + x` bytes from its RVA are found. Its
-*piece* is `o .. q + x`. *FuncInfo candidates*: for each kept record with `x = 8`, in order,
+`flags & 4`, else 0. If its `q - o + x` bytes from its RVA are found, the record is *kept* with
+*piece* `o .. q + x`; otherwise it is not kept (neither stepped nor naming a FuncInfo), and its
+4-byte header `o .. o + 4` still enters the *record pieces* set. *FuncInfo candidates*: for each kept record with `x = 8`, in order,
 the data word `w` (u32 at `q + 4`) if its 40 bytes are found (at `f`); every found candidate
 enters the *headers* set as `f .. f + 40` (each distinct once) and advances the running maximum
 `last` (initialized to `0`), even if its magic does not match. A candidate is *rewritten* if

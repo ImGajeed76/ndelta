@@ -727,9 +727,13 @@ fn pe_unwind_in(data: &mut [u8], at: usize, layout: &PeLayout, (forward, dry): (
         let (flags, codes) = (data[o - at] >> 3, usize::from(data[o - at + 2]));
         let body = 4 + 2 * ((codes + 1) & !1);
         let extra = if flags & 3 != 0 { 8 } else if flags & 4 != 0 { 12 } else { 0 };
+        #[allow(clippy::disallowed_methods)] // within the room made
         if layout.at(rva, body + extra).is_some() {
-            #[allow(clippy::disallowed_methods)] // within the room made
             records.push((o, o + body, extra, word(data, first)));
+        } else {
+            // Keep the 4-byte discovery header as a non-stepped blocking piece so forward
+            // rewrites cannot alter `flags`/`codes` and admit a different record on inverse.
+            records.push((o, o + 4, 0, 0));
         }
     }
     let pieces = Pieces::new(collected(records.iter().map(|r| Pieces::key((r.0, r.1 + r.2))))?, false);
@@ -5038,8 +5042,8 @@ mod tests {
     }
 
     /// A `Pieces` key starting at or past 2^32 (`u64::MAX`) must short-circuit every overlap query
-    /// even when another piece starts at exactly 2^32 - 1 (same upper 32 bits in `sort_by_high`),
-    /// in either input order, and collapse to `[u64::MAX]` with `longest = 0` so lookups stay O(1)
+    /// in O(1) via `self.1 == u32::MAX as usize`, even when another piece starts at exactly
+    /// 2^32 - 1 (same upper 32 bits in `sort_by_high`), in either input order
     /// (council r26, Neon B1 / Opus E1 / Astra F2).
     #[test]
     fn pieces_sentinel_tie_at_4_gib_minus_one() {
@@ -5168,5 +5172,57 @@ mod tests {
         pe_unwind(&mut overlap_coded, true);
         assert_eq!(get32(&overlap_coded, 0x220), 0x5678, "w0 = 0 header must remain protected in headers");
         assert_eq!(get32(&overlap_coded, 0x358), 0x020u32.wrapping_sub(0x140), "w3 own header offset still rewrites");
+    }
+
+    /// Filter 13 must keep a non-stepped 4-byte blocking piece whenever `layout.at(rva, 4)`
+    /// succeeds but `layout.at(rva, body + extra)` fails, so forward record steps or `FuncInfo`
+    /// writes cannot alter the 4-byte discovery header and admit a new overlapping record on
+    /// inverse (council r27, Astra F1).
+    #[test]
+    fn pe_unwind_non_fitting_discovery_header_is_invertible() {
+        let put16 = |b: &mut [u8], o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+        let put32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+
+        // Astra F1 small 3-entry PE32+ witness: record C starts at 0x384 (inside B's handler word
+        // at 0x384..0x388) with codes = 0xff so its 516-byte extent does not fit.
+        let mut img = vec![0u8; 0x400];
+        img[0..2].copy_from_slice(b"MZ");
+        put32(&mut img, 0x3c, 0x80);
+        img[0x80..0x84].copy_from_slice(b"PE\0\0");
+        put16(&mut img, 0x84, 0x8664);
+        put16(&mut img, 0x86, 1);
+        put16(&mut img, 0x94, 240);
+        put16(&mut img, 0x98, 0x20b);
+        put32(&mut img, 0x98 + 108, 16);
+        put32(&mut img, 0x98 + 136, 0x11c0);
+        put32(&mut img, 0x98 + 140, 36);
+        let sh = 0x98 + 240;
+        put32(&mut img, sh + 8, 0x200);
+        put32(&mut img, sh + 12, 0x1000);
+        put32(&mut img, sh + 16, 0x200);
+        put32(&mut img, sh + 20, 0x200);
+        put32(&mut img, 0x3c8, 0x1160);
+        put32(&mut img, 0x3d4, 0x1180);
+        put32(&mut img, 0x3e0, 0x1184);
+        let rec = [0x08u8, 0, 0, 0, 0, 0, 0xff, 0, 0, 0, 0, 0];
+        img[0x360..0x36c].copy_from_slice(&rec);
+        img[0x380..0x38c].copy_from_slice(&rec);
+
+        let mut coded = img.clone();
+        pe_unwind(&mut coded, true);
+        // C's 4-byte blocking piece [0x384, 0x388) prevents B's handler at 0x384..0x388 from being
+        // stepped, keeping byte 0x386 == 0xff in both directions.
+        assert_eq!(coded[0x386], 0xff);
+        let mut restored = coded.clone();
+        pe_unwind(&mut restored, false);
+        assert_eq!(restored, img);
+
+        // Also check full Choice::apply_limited forward + inverse (Filter 13 = pe_all).
+        let choice = Choice { filter: PE_UNWIND, go: [0; 2] };
+        let mut full = img.clone();
+        choice.apply_limited(&mut full, 0, true, crate::Lim::none(usize::MAX)).unwrap();
+        assert_eq!(full[0x386], 0xff);
+        choice.apply_limited(&mut full, 1, false, crate::Lim::none(usize::MAX)).unwrap();
+        assert_eq!(full, img);
     }
 }

@@ -2341,14 +2341,19 @@ fn filtered_stream_error_order_matches_decode() {
     assert_eq!(decoded(&bad_pe, &[0x20, 13, 0x40], opts), Err(ndelta::Error::Corrupt));
 
     // 3. Filter 8 around Filter 10 (DEX_OFFSETS) on non-DEX base with cut core header (Opus S1)
-    // and with oversized valid core header under `max_output`: remap fails with `Corrupt` first.
+    // and with oversized valid core header under `max_output`: remap fails ahead of core checks
+    // (`Corrupt` with `jvm`, `MissingFeature("jvm")` without `jvm`; council r27, Astra F3).
+    #[cfg(feature = "jvm")]
+    let f10_err = ndelta::Error::Corrupt;
+    #[cfg(not(feature = "jvm"))]
+    let f10_err = ndelta::Error::MissingFeature("jvm");
     let f8_f10_cut = wrap_filter8(0, 16, 0, 12, &[0x20, 10, 0, 0x82]);
-    assert_eq!(decoded(b"", &f8_f10_cut, opts), Err(ndelta::Error::Corrupt));
+    assert_eq!(decoded(b"", &f8_f10_cut, opts), Err(f10_err));
     let valid_inner = ndelta::encode_with(b"", &[0u8; 64], ndelta::Options::level(1).check(false).containers(false));
     let mut f10_valid = vec![0x20u8, 10, 0];
     f10_valid.extend_from_slice(&valid_inner);
     let f8_f10_big = wrap_filter8(0, 16, 0, 12, &f10_valid);
-    assert_eq!(decoded(b"", &f8_f10_big, opts.max_output(1)), Err(ndelta::Error::Corrupt));
+    assert_eq!(decoded(b"", &f8_f10_big, opts.max_output(1)), Err(f10_err));
 
     // 4. Filter 8 streaming slot refusal vs later inner segment `UnsupportedVersion` across all
     // entry points (both segmented core and Filter 7 around segmented core).
@@ -2407,4 +2412,155 @@ fn filtered_stream_error_order_matches_decode() {
     let seg_f7_ctrl = build_segmented(Some(7), &[&seg0, &seg_zero, &seg_zero], false);
     assert_eq!(decoded(b"", &seg_f7_bad, opts), Err(ndelta::Error::UnsupportedVersion));
     assert_eq!(decoded(b"", &seg_f7_ctrl, opts), Err(ndelta::Error::Corrupt));
+}
+
+/// Filter 13 must preserve non-fitting 4-byte unwind discovery headers across forward and inverse
+/// passes: both the small 3-entry witness (`decode_stream_mut` / `decode_mapped_mut` on cut and
+/// splice deltas, directly and inside Filter 8) and the encoder-reachable 65-entry 2-section
+/// witness (`encode_with` / `encode_with_mut` with `check(false)` and `check(true)`) must leave
+/// mutable caller buffers intact and decode to exact original bytes (council r27, Astra F1).
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pe_unwind_discovery_header_roundtrip_and_mut_preservation() {
+    let put16 = |b: &mut [u8], o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+    let put32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    let wrap_f8 = |start: u64, limit: u64, gap: u64, page_log: u64, inner: &[u8]| {
+        let mut d = vec![0x20u8, 8];
+        for v in [1u64, start, limit, gap, page_log] {
+            varint(&mut d, v);
+        }
+        d.extend_from_slice(inner);
+        d
+    };
+    let rec = [0x08u8, 0, 0, 0, 0, 0, 0xff, 0, 0, 0, 0, 0];
+
+    // 1. Small 3-entry PE32+ witness.
+    let mut small = vec![0u8; 0x400];
+    small[0..2].copy_from_slice(b"MZ");
+    put32(&mut small, 0x3c, 0x80);
+    small[0x80..0x84].copy_from_slice(b"PE\0\0");
+    put16(&mut small, 0x84, 0x8664);
+    put16(&mut small, 0x86, 1);
+    put16(&mut small, 0x94, 240);
+    put16(&mut small, 0x98, 0x20b);
+    put32(&mut small, 0x98 + 108, 16);
+    put32(&mut small, 0x98 + 136, 0x11c0);
+    put32(&mut small, 0x98 + 140, 36);
+    let sh = 0x98 + 240;
+    put32(&mut small, sh + 8, 0x200);
+    put32(&mut small, sh + 12, 0x1000);
+    put32(&mut small, sh + 16, 0x200);
+    put32(&mut small, sh + 20, 0x200);
+    put32(&mut small, 0x3c8, 0x1160);
+    put32(&mut small, 0x3d4, 0x1180);
+    put32(&mut small, 0x3e0, 0x1184);
+    small[0x360..0x36c].copy_from_slice(&rec);
+    small[0x380..0x38c].copy_from_slice(&rec);
+
+    let opts = ndelta::DecodeOptions::default();
+    let cut = [0x20u8, 0x0d, 0x82];
+    let splice = [0x20u8, 0x0d, 0x15];
+    let cut_f8 = wrap_f8(0, 16, 0, 12, &cut);
+    // Filter 8 table covering bytes [0, 16) with zeroed slot at [0x310, 0x330) inside `small`.
+    let splice_f8 = wrap_f8(0, 16, 0x300, 12, &splice);
+
+    for delta in [&cut[..], &cut_f8[..]] {
+        assert_eq!(decoded(&small, delta, opts), Err(ndelta::Error::Truncated));
+        let mut b_stream = small.clone();
+        let err = ndelta::decode_stream_mut(&mut b_stream, delta, std::io::sink(), opts).unwrap_err();
+        assert_eq!(err.get_ref().and_then(|e| e.downcast_ref::<ndelta::Error>()), Some(&ndelta::Error::Truncated));
+        assert_eq!(b_stream, small, "decode_stream_mut must restore base after error");
+        let mut b_mapped = small.clone();
+        let err = ndelta::decode_mapped_mut(&mut b_mapped, delta, std::io::sink(), opts).unwrap_err();
+        assert_eq!(err.get_ref().and_then(|e| e.downcast_ref::<ndelta::Error>()), Some(&ndelta::Error::Truncated));
+        assert_eq!(b_mapped, small, "decode_mapped_mut must restore base after error");
+    }
+
+    for (delta, has_f8) in [(&splice[..], false), (&splice_f8[..], true)] {
+        let direct = decoded(&small, delta, opts).unwrap();
+        assert_eq!(direct[0x386], 0xff);
+        if has_f8 {
+            assert_eq!(&direct[..0x310], &small[..0x310]);
+            assert_eq!(&direct[0x330..], &small[0x330..]);
+        } else {
+            assert_eq!(direct, small);
+        }
+        let mut b_stream = small.clone();
+        let mut out_stream = Vec::new();
+        ndelta::decode_stream_mut(&mut b_stream, delta, &mut out_stream, opts).unwrap();
+        assert_eq!(out_stream, direct);
+        assert_eq!(b_stream, small, "decode_stream_mut must restore base after success");
+        let mut b_mapped = small.clone();
+        let mut out_mapped = Vec::new();
+        ndelta::decode_mapped_mut(&mut b_mapped, delta, &mut out_mapped, opts).unwrap();
+        assert_eq!(out_mapped, direct);
+        assert_eq!(b_mapped, small, "decode_mapped_mut must restore base after success");
+    }
+
+    // 2. Encoder-reachable 65-entry / 2-section PE32+ witness.
+    let mut base_orig = vec![0u8; 0x90c];
+    base_orig[0..2].copy_from_slice(b"MZ");
+    put32(&mut base_orig, 0x3c, 0x80);
+    base_orig[0x80..0x84].copy_from_slice(b"PE\0\0");
+    put16(&mut base_orig, 0x84, 0x8664);
+    put16(&mut base_orig, 0x86, 2);
+    put16(&mut base_orig, 0x94, 240);
+    put16(&mut base_orig, 0x98, 0x20b);
+    put32(&mut base_orig, 0x98 + 108, 16);
+    put32(&mut base_orig, 0x98 + 136, 0x2000);
+    put32(&mut base_orig, 0x98 + 140, 65 * 12);
+    // Section 0: VA 0x1000, raw [0x200, 0x600)
+    put32(&mut base_orig, sh + 8, 0x400);
+    put32(&mut base_orig, sh + 12, 0x1000);
+    put32(&mut base_orig, sh + 16, 0x400);
+    put32(&mut base_orig, sh + 20, 0x200);
+    // Section 1: VA 0x2000, raw [0x600, 0x90c) (.pdata)
+    put32(&mut base_orig, sh + 40 + 8, 65 * 12);
+    put32(&mut base_orig, sh + 40 + 12, 0x2000);
+    put32(&mut base_orig, sh + 40 + 16, 65 * 12);
+    put32(&mut base_orig, sh + 40 + 20, 0x600);
+    for i in 0..64usize {
+        let off = 0x200 + 16 * i;
+        base_orig[off..off + 12].copy_from_slice(&rec);
+        put32(&mut base_orig, 0x600 + 12 * i + 8, u32::try_from(0x1000 + 16 * i).unwrap());
+    }
+    // Entry 65 names 0x13f4 (inside the 64th handler at raw 0x5f4..0x5f8).
+    put32(&mut base_orig, 0x600 + 12 * 64 + 8, 0x13f4);
+
+    let mut new_orig = base_orig.clone();
+    new_orig[0x40] ^= 0x5a;
+
+    for check in [false, true] {
+        let enc_opts = ndelta::Options::level(3)
+            .check(check)
+            .containers(false)
+            .fonts(false)
+            .base64(false)
+            .words(false)
+            .call_sites(false)
+            .codesign(false);
+        let d_copy = ndelta::encode_with(&base_orig[..], &new_orig, enc_opts);
+        let mut b_mut = base_orig.clone();
+        let mut n_mut = new_orig.clone();
+        let d_mut = ndelta::encode_with_mut(&mut b_mut, &mut n_mut, enc_opts);
+        assert_eq!(b_mut, base_orig, "encode_with_mut must preserve base (check={check})");
+        assert_eq!(n_mut, new_orig, "encode_with_mut must preserve new (check={check})");
+        assert_eq!(d_copy, d_mut, "encode_with and encode_with_mut must emit identical deltas (check={check})");
+        if !check {
+            assert_eq!(&d_copy[..2], &[0x20, 13], "witness must select Filter 13");
+        }
+        for delta in [&d_copy, &d_mut] {
+            assert_eq!(decoded(&base_orig, delta, opts).unwrap(), new_orig);
+            let mut b_s = base_orig.clone();
+            let mut out_s = Vec::new();
+            ndelta::decode_stream_mut(&mut b_s, &delta[..], &mut out_s, opts).unwrap();
+            assert_eq!(out_s, new_orig);
+            assert_eq!(b_s, base_orig);
+            let mut b_m = base_orig.clone();
+            let mut out_m = Vec::new();
+            ndelta::decode_mapped_mut(&mut b_m, delta, &mut out_m, opts).unwrap();
+            assert_eq!(out_m, new_orig);
+            assert_eq!(b_m, base_orig);
+        }
+    }
 }
