@@ -2304,7 +2304,7 @@ impl Choice {
     /// scratch held when `keep_undo`) and verifying [`Choice::holds`]. On `ELF_TABLES` and
     /// `MACHO_TABLES`, pre-table passes run first so `scratch` and `holds` see the post-pre
     /// tables and roll back on error, leaving `base` unchanged.
-    #[cfg(feature = "std")]
+    #[cfg(any(feature = "std", feature = "containers", test))]
     #[inline(never)]
     pub(crate) fn filter_base<'a>(self, base: &mut [u8], lim: crate::Lim<'a>, keep_undo: bool) -> Result<crate::sync::Hold<'a>, Error> {
         let with_addends = self.filter & ADDENDS != 0;
