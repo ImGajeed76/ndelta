@@ -2381,7 +2381,7 @@ lying in the file; each section's raw size cut to `min(SizeOfRawData, file_len -
 sections without `IMAGE_SCN_MEM_EXECUTE` (`0x20000000`) whose cut raw size is nonzero and whose
 `PointerToRawData < pdata.1`. If there is no exception table or no such section, that side has
 *no unwind layout*: its unwind data stays as it is (only filter 7 applies), and none of the
-unwind work checks below run on that side. Else its *span* is `min(start, pdata.0) .. pdata.1`,
+unwind work checks below run on that side (except the filter 16 base check below). Else its *span* is `min(start, pdata.0) .. pdata.1`,
 of length `L = span.1 - span.0`. An address range of `len` bytes at RVA `r` lies in the file at
 `PointerToRawData + r - VirtualAddress` of the first section without `IMAGE_SCN_MEM_EXECUTE`
 whose `VirtualAddress <= r < VirtualAddress +` cut raw size, if all of it lies in that section's

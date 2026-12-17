@@ -1515,18 +1515,6 @@ fn frame_entries_in(frames: &mut [u8], (addr, encoding): (u64, u8), index: &mut 
     Ok(())
 }
 
-/// The relocation and unwind tables of an ELF64 file ([`rela`], [`unwind`]).
-fn elf_tables(data: &mut [u8], forward: bool) -> Result<(), Full> {
-    if forward {
-        rela(data, true);
-        unwind(data, true)
-    } else {
-        unwind(data, false)?;
-        rela(data, false);
-        Ok(())
-    }
-}
-
 /// The unwind tables of a thin 64-bit Mach-O image ([`macho_tables`]): the file range of
 /// `__TEXT,__unwind_info`, that of `__TEXT,__eh_frame` and its address (if it has one), the
 /// image's base address (the `__TEXT` segment's) and whether it is ARM64 code.
@@ -2282,7 +2270,7 @@ impl Choice {
     /// `data` (the base: `side` 0, the new data: 1) with the filter applied (`forward`) or undone;
     /// [`Full`] where its tables cannot be held (32-bit targets), `data` left part rewritten.
     pub(crate) fn applied(self, data: &mut [u8], side: usize, forward: bool) -> Result<(), Full> {
-        apply(self.filter, self.go[side], self.filter & ADDENDS << side != 0, data, forward)
+        apply(self.filter, self.go[side], self.filter & ADDENDS << side != 0, data, forward, false)
     }
 
     /// [`Choice::applied`] where its tables can be held.
@@ -2295,40 +2283,53 @@ impl Choice {
     /// `has_*` checks, [`Choice::holds`]), or undoing it: only memory the system no longer gives
     /// can fail then, and that aborts, as it does anywhere (the caller's data must not be left
     /// part rewritten).
-    #[inline(never)]
     pub(crate) fn apply_held(self, data: &mut [u8], side: usize, forward: bool) {
-        apply_or_abort(|| self.applied(data, side, forward));
+        self.apply_held_pre(data, side, forward, false);
+    }
+
+    #[inline(never)]
+    fn apply_held_pre(self, data: &mut [u8], side: usize, forward: bool, pre_done: bool) {
+        apply_or_abort(|| apply(self.filter, self.go[side], self.filter & ADDENDS << side != 0, data, forward, pre_done));
+    }
+
+    /// Runs any pass that precedes the unwind pass (`ELF_TABLES` forward: `go_funcs`, `addends`,
+    /// `rela`; `MACHO_TABLES` forward: `go_funcs`; `ELF_TABLES | ARM64_CODE` inverse: `arm64`),
+    /// or rolls it back when `undo`.
+    #[inline(never)]
+    fn pre_unwind(self, data: &mut [u8], side: usize, forward: bool, undo: bool) -> bool {
+        let table = table_filter(self.filter);
+        if forward && (table == ELF_TABLES || (table == MACHO_TABLES && self.filter & GO_FUNCS != 0)) {
+            apply_pre(self.filter, self.go[side], self.filter & ADDENDS << side != 0, data, !undo);
+            true
+        } else if !forward && table == ELF_TABLES && self.filter & ARM64_CODE != 0 {
+            arm64(data, undo);
+            true
+        } else {
+            false
+        }
     }
 
     /// Filters `base` in place (`side` 0, forward), reserving scratch from `lim` (keeping undo
     /// scratch held when `keep_undo`) and verifying [`Choice::holds`]. On `ELF_TABLES` and
-    /// `MACHO_TABLES`, pre-table passes run first so `scratch` and `holds` see the post-pre
-    /// tables and roll back on error, leaving `base` unchanged.
+    /// `MACHO_TABLES`, pre-unwind passes (`go_funcs`, `addends`, and for `ELF_TABLES` also
+    /// `rela`) run first so `scratch` and `holds` see the post-pre tables and roll back on error,
+    /// leaving `base` unchanged.
     #[cfg(any(feature = "std", feature = "containers", test))]
     #[inline(never)]
     pub(crate) fn filter_base<'a>(self, base: &mut [u8], lim: crate::Lim<'a>, keep_undo: bool) -> Result<crate::sync::Hold<'a>, Error> {
-        let with_addends = self.filter & ADDENDS != 0;
-        let pre = matches!(table_filter(self.filter), ELF_TABLES | MACHO_TABLES)
-            && (self.filter & GO_FUNCS != 0 || with_addends);
-        if pre {
-            apply_pre(self.filter, self.go[0], with_addends, base, true);
-        }
+        let pre = self.pre_unwind(base, 0, true, false);
         let forward = self.scratch(base, lim, true);
         let undo = if keep_undo && forward > 0 { self.scratch(base, lim, false) } else { 0 };
         let held = match lim.hold(forward).and_then(|h| self.holds(base, 0, true).map(|()| h)) {
             Ok(h) => h,
             Err(e) => {
                 if pre {
-                    apply_pre(self.filter, self.go[0], with_addends, base, false);
+                    self.pre_unwind(base, 0, true, true);
                 }
                 return Err(e);
             }
         };
-        if pre {
-            apply_or_abort(|| apply_body(self.filter, base, true));
-        } else {
-            self.apply_held(base, 0, true);
-        }
+        self.apply_held_pre(base, 0, true, pre);
         if forward > undo {
             held.give(forward - undo);
         }
@@ -2341,18 +2342,12 @@ impl Choice {
     /// span, or where a growth fails (the data, a copy or the decoder's output, given up).
     #[inline(never)]
     pub(crate) fn apply_limited(self, data: &mut [u8], side: usize, forward: bool, lim: crate::Lim<'_>) -> Result<(), Error> {
-        let with_addends = self.filter & ADDENDS << side != 0;
-        let pre = forward
-            && matches!(table_filter(self.filter), ELF_TABLES | MACHO_TABLES)
-            && (self.filter & GO_FUNCS != 0 || with_addends);
-        if pre {
-            apply_pre(self.filter, self.go[side], with_addends, data, true);
-        }
+        let pre = self.pre_unwind(data, side, forward, false);
         let _held = match lim.take(self.scratch(data, lim, forward)).and_then(|h| self.holds(data, side, forward).map(|()| h)) {
             Ok(h) => h,
             Err(e) => {
                 if pre {
-                    apply_pre(self.filter, self.go[side], with_addends, data, false);
+                    self.pre_unwind(data, side, forward, true);
                 }
                 return Err(e);
             }
@@ -2371,13 +2366,7 @@ impl Choice {
             }
             return Ok(());
         }
-        if forward && !pre {
-            apply_pre(self.filter, self.go[side], with_addends, data, true);
-        }
-        apply_body(self.filter, data, forward)?;
-        if !forward {
-            apply_pre(self.filter, self.go[side], with_addends, data, false);
-        }
+        apply(self.filter, self.go[side], self.filter & ADDENDS << side != 0, data, forward, pre)?;
         Ok(())
     }
 
@@ -2585,6 +2574,7 @@ fn apply_or_abort(f: impl FnOnce() -> Result<(), Full>) {
 #[inline(never)]
 fn apply_pre(filter: u64, go: usize, with_addends: bool, data: &mut [u8], forward: bool) {
     let with_go = filter & GO_FUNCS != 0;
+    let with_rela = matches!(table_filter(filter), ELF_RELA | ELF_TABLES);
     if forward {
         if with_go {
             go_funcs(data, go, true);
@@ -2592,7 +2582,13 @@ fn apply_pre(filter: u64, go: usize, with_addends: bool, data: &mut [u8], forwar
         if with_addends {
             addends(data, true);
         }
+        if with_rela {
+            rela(data, true);
+        }
     } else {
+        if with_rela {
+            rela(data, false);
+        }
         if with_addends {
             addends(data, false);
         }
@@ -2602,35 +2598,30 @@ fn apply_pre(filter: u64, go: usize, with_addends: bool, data: &mut [u8], forwar
     }
 }
 
+/// `data` with filter `filter` applied (`forward`) or undone; Go's function table from the
+/// header at `go`, the RELATIVE relocations' words first if `with_addends` ([`addends`]).
+/// When `pre_done` is set, [`Choice::pre_unwind`] has already run the pre-unwind passes.
+/// [`Full`] where the unwind tables' lists cannot be held (32-bit targets), the data left part
+/// rewritten: [`Choice::apply_limited`] asks first where that must not happen.
 #[inline(never)]
-fn apply_body(filter: u64, data: &mut [u8], forward: bool) -> Result<(), Full> {
-    if filter & ARM64_CODE != 0 && !forward {
+fn apply(filter: u64, go: usize, with_addends: bool, data: &mut [u8], forward: bool, pre_done: bool) -> Result<(), Full> {
+    if forward && !pre_done {
+        apply_pre(filter, go, with_addends, data, true);
+    }
+    if filter & ARM64_CODE != 0 && !forward && !pre_done {
         arm64(data, false);
     }
     match table_filter(filter) {
         ARM64 => arm64(data, forward),
-        ELF_RELA => rela(data, forward),
         PE_TABLES => pe_tables(data, forward),
         PE_UNWIND => pe_all(data, forward)?,
-        ELF_TABLES => elf_tables(data, forward)?,
+        ELF_TABLES => unwind(data, forward)?,
         MACHO_TABLES => macho_tables(data, forward)?,
         _ => {}
     }
     if filter & ARM64_CODE != 0 && forward {
         arm64(data, true);
     }
-    Ok(())
-}
-
-/// `data` with filter `filter` applied (`forward`) or undone; Go's function table from the
-/// header at `go`, the RELATIVE relocations' words first if `with_addends` ([`addends`]).
-/// [`Full`] where the unwind tables' lists cannot be held (32-bit targets), the data left part
-/// rewritten: [`Choice::apply_limited`] asks first where that must not happen.
-fn apply(filter: u64, go: usize, with_addends: bool, data: &mut [u8], forward: bool) -> Result<(), Full> {
-    if forward {
-        apply_pre(filter, go, with_addends, data, true);
-    }
-    apply_body(filter, data, forward)?;
     if !forward {
         apply_pre(filter, go, with_addends, data, false);
     }
@@ -5505,5 +5496,122 @@ mod tests {
         drop(held);
         choice.apply_held(&mut work, 0, false);
         assert_eq!(work, img);
+    }
+
+    #[test]
+    fn elf_tables_rela_and_arm64_charge_post_pre_scratch() {
+        let put16 = |b: &mut [u8], o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+        let put32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        let put64 = |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+
+        // Part A (R29 F1): plain Filter 11 (ELF_TABLES) where SHT_RELA overlaps .eh_frame_hdr
+        // and introduces the [1, 0x1b, 0x03, 0x3b] header magic only after forward rela.
+        let mut img = vec![0u8; 0x20400];
+        img[0..6].copy_from_slice(b"\x7fELF\x02\x01");
+        put64(&mut img, 0x28, 0x200);
+        put16(&mut img, 0x3a, 0x40);
+        put16(&mut img, 0x3c, 5);
+        put16(&mut img, 0x3e, 1);
+        // Sec 1: .shstrtab at [0x340, 0x380)
+        put32(&mut img, 0x240 + 4, 3);
+        put64(&mut img, 0x240 + 0x18, 0x340);
+        put64(&mut img, 0x240 + 0x20, 0x40);
+        img[0x340..0x359].copy_from_slice(b"\0.eh_frame_hdr\0.eh_frame\0");
+        // Sec 2: .eh_frame_hdr at [0x100, 0x140)
+        put32(&mut img, 0x280, 1);
+        put32(&mut img, 0x280 + 4, 1);
+        put64(&mut img, 0x280 + 0x10, 0x1000);
+        put64(&mut img, 0x280 + 0x18, 0x100);
+        put64(&mut img, 0x280 + 0x20, 0x40);
+        // Sec 3: .eh_frame at [0x400, 0x20400) (128 KiB -> unwind_scratch >= 768 KiB)
+        put32(&mut img, 0x2c0, 15);
+        put32(&mut img, 0x2c0 + 4, 1);
+        put64(&mut img, 0x2c0 + 0x10, 0x2000);
+        put64(&mut img, 0x2c0 + 0x18, 0x400);
+        put64(&mut img, 0x2c0 + 0x20, 0x20000);
+        // Sec 4: SHT_RELA at [0xe8, 0x118) (2 entries of 24 B; entry 1 r_offset sits at 0x100)
+        put32(&mut img, 0x300 + 4, 4);
+        put64(&mut img, 0x300 + 0x18, 0xe8);
+        put64(&mut img, 0x300 + 0x20, 48);
+        put64(&mut img, 0x300 + 0x38, 24);
+        put64(&mut img, 0xe8, 1);
+        put64(&mut img, 0x100, u64::from(u32::from_le_bytes([1, 0x1b, 0x03, 0x3b])) + 1);
+
+        assert!(unwind_tables(&img[..]).is_none(), "pre-rela image must have no ELF unwind tables");
+        let mut probe = img.clone();
+        rela(&mut probe, true);
+        let post = unwind_tables(&probe[..]).expect("post-rela image must expose ELF unwind tables");
+        assert!(unwind_scratch(post) >= 6 * 0x20000);
+
+        let f11 = Choice { filter: ELF_TABLES, go: [0; 2] };
+        let small = crate::sync::Budget::new(64 * 1024);
+        let small_mem = crate::sync::Mem::root(&small);
+        let mut copy = img.clone();
+        assert_eq!(f11.filter_base(&mut copy, small_mem.lim(usize::MAX), true).map(|_| ()), Err(Error::TooLarge));
+        assert_eq!(copy, img, "filter_base must roll back rela on post-rela scratch refusal");
+        assert_eq!(f11.apply_limited(&mut copy, 0, true, small_mem.lim(usize::MAX)), Err(Error::TooLarge));
+        assert_eq!(copy, img, "apply_limited must roll back rela on post-rela scratch refusal");
+
+        let large = crate::sync::Budget::new(2 * 1024 * 1024);
+        let large_mem = crate::sync::Mem::root(&large);
+        let mut work = img.clone();
+        let held = f11.filter_base(&mut work, large_mem.lim(usize::MAX), true).unwrap();
+        assert_ne!(work, img);
+        drop(held);
+        f11.apply_held(&mut work, 0, false);
+        assert_eq!(work, img);
+        f11.apply_limited(&mut work, 0, true, large_mem.lim(usize::MAX)).unwrap();
+        assert_ne!(work, img);
+        f11.apply_limited(&mut work, 0, false, large_mem.lim(usize::MAX)).unwrap();
+        assert_eq!(work, img);
+
+        // Part B (R29 F2): Filter 139 (ELF_TABLES | ARM64_CODE) inverse where an aligned BL word
+        // at the end of ".eh_frame_hdr\0" in .shstrtab is hidden until arm64(false) runs.
+        let mut plain = vec![0u8; 0x20400];
+        plain[0..6].copy_from_slice(b"\x7fELF\x02\x01");
+        put16(&mut plain, 0x12, 183); // EM_AARCH64
+        put64(&mut plain, 0x20, 0x40); // phoff
+        put64(&mut plain, 0x28, 0x200); // shoff
+        put16(&mut plain, 0x36, 56); // phentsize
+        put16(&mut plain, 0x38, 1); // phnum
+        put16(&mut plain, 0x3a, 0x40); // shentsize
+        put16(&mut plain, 0x3c, 4); // shnum
+        put16(&mut plain, 0x3e, 1); // shstrndx
+        // PT_LOAD PF_X covering [0x80, 0x20400)
+        put32(&mut plain, 0x40, 1);
+        put32(&mut plain, 0x40 + 4, 1);
+        put64(&mut plain, 0x40 + 8, 0x80);
+        put64(&mut plain, 0x40 + 0x20, 0x20380);
+        // Sec 1: .shstrtab at [0x300, 0x340); ".eh_frame_hdr\0" at 0x301..0x30f, 0x94 at 0x30f
+        // makes aligned word 0x30c..0x310 = [b'd', b'r', 0, 0x94] (BL opcode).
+        put32(&mut plain, 0x240 + 4, 3);
+        put64(&mut plain, 0x240 + 0x18, 0x300);
+        put64(&mut plain, 0x240 + 0x20, 0x40);
+        plain[0x301..0x30f].copy_from_slice(b".eh_frame_hdr\0");
+        plain[0x30f] = 0x94;
+        plain[0x320..0x32a].copy_from_slice(b".eh_frame\0");
+        // Sec 2: .eh_frame_hdr at [0x100, 0x140)
+        put32(&mut plain, 0x280, 1);
+        put32(&mut plain, 0x280 + 4, 1);
+        put64(&mut plain, 0x280 + 0x10, 0x1000);
+        put64(&mut plain, 0x280 + 0x18, 0x100);
+        put64(&mut plain, 0x280 + 0x20, 0x40);
+        plain[0x100..0x104].copy_from_slice(&[1, 0x1b, 0x03, 0x3b]);
+        // Sec 3: .eh_frame at [0x400, 0x20400) (128 KiB -> unwind_scratch >= 768 KiB)
+        put32(&mut plain, 0x2c0, 0x20);
+        put32(&mut plain, 0x2c0 + 4, 1);
+        put64(&mut plain, 0x2c0 + 0x10, 0x2000);
+        put64(&mut plain, 0x2c0 + 0x18, 0x400);
+        put64(&mut plain, 0x2c0 + 0x20, 0x20000);
+
+        let f139 = Choice { filter: ELF_TABLES | ARM64_CODE, go: [0; 2] };
+        let mut filtered = plain.clone();
+        f139.apply(&mut filtered, 1, true);
+        assert!(unwind_tables(&filtered[..]).is_none(), "forward ARM64 must hide .eh_frame_hdr name");
+        let mut copy = filtered.clone();
+        assert_eq!(f139.apply_limited(&mut copy, 1, false, small_mem.lim(usize::MAX)), Err(Error::TooLarge));
+        assert_eq!(copy, filtered, "apply_limited inverse must roll back arm64 on post-arm64 refusal");
+        f139.apply_limited(&mut copy, 1, false, large_mem.lim(usize::MAX)).unwrap();
+        assert_eq!(copy, plain);
     }
 }

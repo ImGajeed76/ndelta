@@ -2742,3 +2742,118 @@ fn pre_table_go_enforces_max_memory_and_restores_base() {
     assert_eq!(decoded(&img, &splice, ample).unwrap(), img);
 }
 
+/// On plain Filter 11 (`ELF_TABLES`), an `SHT_RELA` table overlapping `.eh_frame_hdr` can expose
+/// a large `.eh_frame` only after `rela(true)` runs (R29 F1). Using an empty-output inner delta
+/// and a budget larger than the base copy (`256 KiB` > `129 KiB` base, < `768 KiB` unwind scratch)
+/// ensures every entry point refuses specifically on the base's post-`rela` scratch check and
+/// mutable entry points restore the caller's base bit for bit.
+#[test]
+fn elf_tables_rela_enforces_max_memory_and_restores_base() {
+    let put16 = |b: &mut [u8], o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+    let put32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    let put64 = |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+
+    let mut img = vec![0u8; 0x20400];
+    img[0..6].copy_from_slice(b"\x7fELF\x02\x01");
+    put64(&mut img, 0x28, 0x200);
+    put16(&mut img, 0x3a, 0x40);
+    put16(&mut img, 0x3c, 5);
+    put16(&mut img, 0x3e, 1);
+    put32(&mut img, 0x240 + 4, 3);
+    put64(&mut img, 0x240 + 0x18, 0x340);
+    put64(&mut img, 0x240 + 0x20, 0x40);
+    img[0x340..0x359].copy_from_slice(b"\0.eh_frame_hdr\0.eh_frame\0");
+    put32(&mut img, 0x280, 1);
+    put32(&mut img, 0x280 + 4, 1);
+    put64(&mut img, 0x280 + 0x10, 0x1000);
+    put64(&mut img, 0x280 + 0x18, 0x100);
+    put64(&mut img, 0x280 + 0x20, 0x40);
+    put32(&mut img, 0x2c0, 15);
+    put32(&mut img, 0x2c0 + 4, 1);
+    put64(&mut img, 0x2c0 + 0x10, 0x2000);
+    put64(&mut img, 0x2c0 + 0x18, 0x400);
+    put64(&mut img, 0x2c0 + 0x20, 0x20000);
+    put32(&mut img, 0x300 + 4, 4);
+    put64(&mut img, 0x300 + 0x18, 0xe8);
+    put64(&mut img, 0x300 + 0x20, 48);
+    put64(&mut img, 0x300 + 0x38, 24);
+    put64(&mut img, 0xe8, 1);
+    put64(&mut img, 0x100, u64::from(u32::from_le_bytes([1, 0x1b, 0x03, 0x3b])) + 1);
+
+    let mut delta = vec![0x20u8, 11];
+    delta.extend_from_slice(&ndelta::encode(&img, b""));
+
+    let tight = ndelta::DecodeOptions::default().max_memory(Some(256 * 1024));
+    assert_eq!(decoded(&img, &delta, tight), Err(ndelta::Error::TooLarge));
+    let mut b_stream = img.clone();
+    let err = ndelta::decode_stream_mut(&mut b_stream, &delta[..], std::io::sink(), tight).unwrap_err();
+    assert_eq!(error(&err), ndelta::Error::TooLarge);
+    assert_eq!(b_stream, img, "decode_stream_mut must restore base on Filter 11 post-rela refusal");
+    let mut b_mapped = img.clone();
+    let err = ndelta::decode_mapped_mut(&mut b_mapped, &delta, std::io::sink(), tight).unwrap_err();
+    assert_eq!(error(&err), ndelta::Error::TooLarge);
+    assert_eq!(b_mapped, img, "decode_mapped_mut must restore base on Filter 11 post-rela refusal");
+
+    let ample = ndelta::DecodeOptions::default().max_memory(Some(2 << 20));
+    assert_eq!(decoded(&img, &delta, ample).unwrap(), b"");
+}
+
+/// On Filter 139 (`ELF_TABLES | ARM64_CODE`), an aligned `BL`-shaped word at the end of
+/// `.eh_frame_hdr\0` in `.shstrtab` hides the unwind tables in the filtered output until
+/// `arm64(false)` runs on output undo (R29 F2). Every entry point must charge the post-`arm64`
+/// unwind scratch against `max_memory` and refuse with `TooLarge` against any base.
+#[test]
+fn elf_tables_arm64_undo_enforces_max_memory() {
+    let put16 = |b: &mut [u8], o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+    let put32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    let put64 = |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+
+    let mut plain = vec![0u8; 0x20400];
+    plain[0..6].copy_from_slice(b"\x7fELF\x02\x01");
+    put16(&mut plain, 0x12, 183);
+    put64(&mut plain, 0x20, 0x40);
+    put64(&mut plain, 0x28, 0x200);
+    put16(&mut plain, 0x36, 56);
+    put16(&mut plain, 0x38, 1);
+    put16(&mut plain, 0x3a, 0x40);
+    put16(&mut plain, 0x3c, 4);
+    put16(&mut plain, 0x3e, 1);
+    put32(&mut plain, 0x40, 1);
+    put32(&mut plain, 0x40 + 4, 1);
+    put64(&mut plain, 0x40 + 8, 0x80);
+    put64(&mut plain, 0x40 + 0x20, 0x20380);
+    put32(&mut plain, 0x240 + 4, 3);
+    put64(&mut plain, 0x240 + 0x18, 0x300);
+    put64(&mut plain, 0x240 + 0x20, 0x40);
+    plain[0x301..0x30f].copy_from_slice(b".eh_frame_hdr\0");
+    plain[0x30f] = 0x94;
+    plain[0x320..0x32a].copy_from_slice(b".eh_frame\0");
+    put32(&mut plain, 0x280, 1);
+    put32(&mut plain, 0x280 + 4, 1);
+    put64(&mut plain, 0x280 + 0x10, 0x1000);
+    put64(&mut plain, 0x280 + 0x18, 0x100);
+    put64(&mut plain, 0x280 + 0x20, 0x40);
+    plain[0x100..0x104].copy_from_slice(&[1, 0x1b, 0x03, 0x3b]);
+    put32(&mut plain, 0x2c0, 0x20);
+    put32(&mut plain, 0x2c0 + 4, 1);
+    put64(&mut plain, 0x2c0 + 0x10, 0x2000);
+    put64(&mut plain, 0x2c0 + 0x18, 0x400);
+    put64(&mut plain, 0x2c0 + 0x20, 0x20000);
+
+    // Forward-code the single aligned BL word at 0x30c: pc = 0x30c >> 2 = 0xc3, c = 1.
+    let mut filtered = plain.clone();
+    let v = u32::from_le_bytes(plain[0x30c..0x310].try_into().unwrap());
+    let coded = (v & 0xfc00_0000) | (v.wrapping_add(0x30c >> 2) & 0x03ff_ffff);
+    filtered[0x30c..0x310].copy_from_slice(&coded.to_le_bytes());
+
+    let mut delta = vec![0x20u8, 0x8b, 0x01]; // Filter 139 = ELF_TABLES | ARM64_CODE
+    delta.extend_from_slice(&ndelta::encode(b"", &filtered));
+
+    let tight = ndelta::DecodeOptions::default().max_memory(Some(384 * 1024));
+    assert_eq!(decoded(b"", &delta, tight), Err(ndelta::Error::TooLarge));
+
+    let ample = ndelta::DecodeOptions::default().max_memory(Some(2 << 20));
+    assert_eq!(decoded(b"", &delta, ample).unwrap(), plain);
+}
+
+

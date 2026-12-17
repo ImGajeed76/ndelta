@@ -417,7 +417,8 @@ impl<'t> Signing<'t, '_> {
 
     /// Clears the hash cache on refusal and releases its budget charge so neither in-flight nor
     /// subsequent worker calls can retain or add hashes while inner validation completes.
-    fn refuse(&self) {
+    #[inline(never)]
+    pub(crate) fn refuse(&self) {
         let freed = {
             let mut state = self.hashes.lock();
             state.0 = None;

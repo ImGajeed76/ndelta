@@ -1299,6 +1299,11 @@ fn decode_filtered(
             .and(Err(e))
             .map_err(invalid),
     };
+    if written.is_err()
+        && let Some(sign) = sign
+    {
+        sign.refuse();
+    }
     drop(filtered);
     written.map(Some)
 }
