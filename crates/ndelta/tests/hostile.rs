@@ -2867,9 +2867,10 @@ fn elf_tables_arm64_undo_enforces_max_memory() {
     let mut delta = vec![0x20u8, 0x8b, 0x01]; // Filter 139 = ELF_TABLES | ARM64_CODE
     delta.extend_from_slice(&ndelta::encode(b"", &filtered));
 
-    // Explicitly segmented inner delta (LAYOUT_SEGMENTED, 3 segments of 64 KiB) so streaming
-    // entry points enter `decode_filtered` -> `Undo::plan` (declines ARM64_CODE) -> whole-output
-    // `apply_limited` fallback.
+    // Explicitly segmented inner delta (LAYOUT_SEGMENTED, 64 KiB segment stride: two 64 KiB
+    // segments plus a 1 KiB tail) so streaming/mapped entry points enter `decode_filtered` ->
+    // `Undo::plan` (declines ARM64_CODE) -> whole-output `apply_limited` fallback (while
+    // `decode_with`/`Decoder` enforce the same guard via `decoding.rs`).
     let read_varint = |b: &[u8]| -> (u64, usize) {
         let (mut v, mut s) = (0u64, 0u32);
         for (i, &byte) in b.iter().enumerate() {

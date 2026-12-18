@@ -1425,6 +1425,14 @@ const _: () = assert!(FUNCTION_BYTES >= 2 * size_of::<(u64, u32)>() && FUNCTION_
 /// 170 MiB on i686, 128 MiB on wasm32 and arm32.
 const TABLES_HELD: usize = isize::MAX.unsigned_abs() / (FUNCTION_BYTES / 4);
 
+#[cfg(all(test, feature = "std"))]
+std::thread_local! {
+    /// Test-only cap on [`Choice::holds`]'s [`TABLES_HELD`] bypass and ELF `.eh_frame` limit
+    /// (`usize::MAX`: disabled), so unit tests can trigger post-`pre_unwind` capacity refusals
+    /// inside `filter_in_place` and `encode_with_mut` without >170 MiB fixtures.
+    static TEST_FRAME_CAP: core::cell::Cell<usize> = const { core::cell::Cell::new(usize::MAX) };
+}
+
 /// `index` by FDE offset, functions that name the same FDE in their order (sorting the offsets
 /// with the positions, which the decoder's other sorts share, not the entries).
 #[allow(clippy::cast_possible_truncation)]
@@ -2267,9 +2275,10 @@ pub(crate) struct Choice {
 }
 
 impl Choice {
-    /// `data` (the base: `side` 0, the new data: 1) with the filter applied (`forward`) or undone;
-    /// [`Full`] where its tables cannot be held (32-bit targets), `data` left part rewritten.
-    #[cfg(any(all(target_pointer_width = "64", not(test)), test))]
+    /// `data` (the base: `side` 0, the new data: 1) with the filter applied (`forward`) or undone
+    /// (compiled on 64-bit targets, where [`Full`] is uninhabited, and in tests, where [`Full`]
+    /// can be injected and leaves `data` part rewritten).
+    #[cfg(any(target_pointer_width = "64", test))]
     pub(crate) fn applied(self, data: &mut [u8], side: usize, forward: bool) -> Result<(), Full> {
         apply(self.filter, self.go[side], self.filter & ADDENDS << side != 0, data, forward, false)
     }
@@ -2342,7 +2351,7 @@ impl Choice {
     /// (no `max_memory` limit), returning `false` and leaving `data` unchanged where the filter
     /// does not hold or is not apart. On 64-bit non-test builds [`Full`] is uninhabited and
     /// `TABLES_HELD` exceeds any representable address space, so only `PE_UNWIND` can refuse
-    /// ([`Choice::apart`]); on 32-bit targets and in tests, [`Choice::pre_unwind`] runs first so
+    /// (`Choice::apart`); on 32-bit targets and in tests, [`Choice::pre_unwind`] runs first so
     /// [`Choice::holds`] checks the post-pre unwind tables and rolls back on refusal.
     pub(crate) fn filter_in_place(self, data: &mut [u8], side: usize) -> bool {
         #[cfg(all(target_pointer_width = "64", not(test)))]
@@ -2410,10 +2419,18 @@ impl Choice {
     /// in-place decoder did not ask; C20 sweep N3). `data` is returned unchanged.
     #[inline(never)]
     pub(crate) fn holds(self, data: &mut [u8], side: usize, forward: bool) -> Result<(), Error> {
+        #[cfg(all(test, feature = "std"))]
+        let cap = TEST_FRAME_CAP.with(core::cell::Cell::get);
         let holds = match table_filter(self.filter) {
             PE_UNWIND => self.pe_holds(data, side, forward),
+            #[cfg(all(test, feature = "std"))]
+            _ if data.len() <= TABLES_HELD.min(cap) => true,
+            #[cfg(not(all(test, feature = "std")))]
             _ if data.len() <= TABLES_HELD => true,
             MACHO_TABLES => macho_unwind_tables(&*data).is_none_or(|m| macho_frames_hold(&m) && info_holds(&data[m.info.0..m.info.1], !forward)),
+            #[cfg(all(test, feature = "std"))]
+            ELF_TABLES => unwind_tables(&*data).is_none_or(|u| unwind_holds(u) && u.frames.1 - u.frames.0 <= cap),
+            #[cfg(not(all(test, feature = "std")))]
             ELF_TABLES => unwind_tables(&*data).is_none_or(unwind_holds),
             _ => true,
         };
@@ -2424,7 +2441,7 @@ impl Choice {
     /// unwind data once at most ([`pe_unwind_in`] `dry`; C25), and Go's function table, rewritten
     /// first, lies after it and does not introduce a PE unwind layout where none existed before
     /// it. `data` is returned unchanged.
-    #[cfg(any(all(target_pointer_width = "64", not(test)), test))]
+    #[cfg(any(target_pointer_width = "64", test))]
     pub(crate) fn apart(self, data: &mut [u8], side: usize) -> bool {
         table_filter(self.filter) != PE_UNWIND || self.pe_holds(data, side, true)
     }
@@ -5656,9 +5673,23 @@ mod tests {
         assert_eq!(copy, plain);
     }
 
-    /// Council R30 Sol F1: mutable encoding (`encode_with_mut`) must run post-pre-pass
-    /// `filter_in_place` preflight on both sides, rolling back pre passes and any already-filtered
-    /// side before falling back to the plain delta, matching `encode_with`.
+    /// Runs `f` with [`TEST_FRAME_CAP`] set to `cap`, restoring the previous cap on return or panic.
+    #[cfg(feature = "std")]
+    fn with_frame_cap<R>(cap: usize, f: impl FnOnce() -> R) -> R {
+        struct Reset(usize);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_FRAME_CAP.with(|c| c.set(self.0));
+            }
+        }
+        let prev = TEST_FRAME_CAP.with(|c| c.replace(cap));
+        let _reset = Reset(prev);
+        f()
+    }
+
+    /// Council R30 Sol F1 & R31 Opus B1 / Sol B2: mutable encoding (`encode_with_mut`) must run
+    /// post-pre-pass `filter_in_place` preflight on both sides, rolling back pre passes and any
+    /// already-filtered side before falling back to the plain delta, matching `encode_with`.
     #[test]
     fn encode_with_mut_refusal_restores_both_sides_and_falls_back() {
         // Part A: PE_UNWIND pair where one side is apart and the other has shared FuncInfos.
@@ -5682,8 +5713,8 @@ mod tests {
         }
 
         // Part B: side 1 `filter_in_place` and `apply_limited` on `ELF_TABLES | (ADDENDS << 1)`
-        // (Filter 75) where both `addends` and `rela` mutate bytes before `scratch`/`holds` check
-        // the post-rela unwind tables.
+        // (Filter 75) where both `addends` and `rela` mutate bytes and `rela` reveals `.eh_frame_hdr`
+        // before `scratch`/`holds` check the post-rela unwind tables.
         let put16 = |b: &mut [u8], o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
         let put32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
         let put64 = |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
@@ -5740,10 +5771,103 @@ mod tests {
         assert_eq!(f75.apply_limited(&mut copy, 1, true, small_mem.lim(usize::MAX)), Err(Error::TooLarge));
         assert_eq!(copy, img, "side 1 apply_limited must roll back both rela and addends on refusal");
 
+        // Directly exercise `filter_in_place`'s `pre && holds.is_err()` rollback branch and
+        // `filtered` parity when `holds` refuses the post-RELA 128 KiB `.eh_frame`.
+        #[cfg(feature = "std")]
+        with_frame_cap(64 * 1024, || {
+            let mut work = img.clone();
+            assert!(!f75.filter_in_place(&mut work, 1), "filter_in_place must refuse post-RELA overflow");
+            assert_eq!(work, img, "filter_in_place must roll back both rela and addends on refusal");
+            assert!(f75.filtered(&img, 1).is_none(), "filtered must refuse identically to filter_in_place");
+        });
+
         let mut work = img.clone();
         assert!(f75.filter_in_place(&mut work, 1));
         assert_eq!(f75.filtered(&img, 1).as_deref(), Some(work.as_slice()));
         f75.apply_held(&mut work, 1, false);
         assert_eq!(work, img);
+    }
+
+    /// Council R31 Opus B1 / Sol B2: end-to-end `encode_with_mut` vs `encode_with` on an
+    /// `ELF_TABLES | ADDENDS | (ADDENDS << 1)` pair where one side fits [`TEST_FRAME_CAP`] and
+    /// the other exceeds it, verifying pre-pass rollback, side-0 restoration, and plain fallback.
+    #[cfg(feature = "std")]
+    #[test]
+    fn encode_with_mut_elf_capacity_refusal_restores_both_sides_and_falls_back() {
+        let put16 = |b: &mut [u8], o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+        let put32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        let put64 = |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+
+        let make_elf = |frames_len: usize, seed: u64| {
+            let mut e = vec![0u8; 0x1000 + frames_len];
+            e[0..6].copy_from_slice(b"\x7fELF\x02\x01");
+            put16(&mut e, 0x12, 62); // EM_X86_64
+            put64(&mut e, 0x28, 0x100);
+            put16(&mut e, 0x3a, 0x40);
+            put16(&mut e, 0x3c, 6);
+            put16(&mut e, 0x3e, 1);
+            // Sec 1: .shstrtab at [0x280, 0x2c0)
+            put32(&mut e, 0x140 + 4, 3);
+            put64(&mut e, 0x140 + 0x18, 0x280);
+            put64(&mut e, 0x140 + 0x20, 0x40);
+            e[0x280..0x299].copy_from_slice(b"\0.eh_frame_hdr\0.eh_frame\0");
+            // Sec 2: SHT_RELA at [0x300, 0x900) — 64 R_X86_64_RELATIVE entries
+            put32(&mut e, 0x180 + 4, 4);
+            put64(&mut e, 0x180 + 0x18, 0x300);
+            put64(&mut e, 0x180 + 0x20, 64 * 24);
+            put64(&mut e, 0x180 + 0x38, 24);
+            // Sec 3: writable SHT_PROGBITS at [0x900, 0xb00), addr 0x10000
+            put32(&mut e, 0x1c0 + 4, 1);
+            put64(&mut e, 0x1c0 + 8, 1); // SHF_WRITE
+            put64(&mut e, 0x1c0 + 0x10, 0x10000);
+            put64(&mut e, 0x1c0 + 0x18, 0x900);
+            put64(&mut e, 0x1c0 + 0x20, 64 * 8);
+            for k in 0..64usize {
+                let addend = seed + 0x1000 * (k as u64 + 1);
+                put64(&mut e, 0x300 + 24 * k, 0x10000 + 8 * k as u64);
+                put64(&mut e, 0x300 + 24 * k + 8, 8);
+                put64(&mut e, 0x300 + 24 * k + 16, addend);
+                put64(&mut e, 0x900 + 8 * k, addend);
+            }
+            // Sec 4: .eh_frame_hdr at [0xb00, 0xd0c) — 64 entries
+            put32(&mut e, 0x200, 1);
+            put32(&mut e, 0x200 + 4, 1);
+            put64(&mut e, 0x200 + 0x10, 0x20000);
+            put64(&mut e, 0x200 + 0x18, 0xb00);
+            put64(&mut e, 0x200 + 0x20, 12 + 64 * 8);
+            e[0xb00..0xb04].copy_from_slice(&[1, 0x1b, 0x03, 0x3b]);
+            put32(&mut e, 0xb08, 64);
+            for k in 0..64u32 {
+                put32(&mut e, 0xb0c + 8 * k as usize, 0x1000 + 0x20 * k);
+                put32(&mut e, 0xb0c + 8 * k as usize + 4, 0x10000);
+            }
+            // Sec 5: .eh_frame at [0x1000, 0x1000 + frames_len)
+            put32(&mut e, 0x240, 15);
+            put32(&mut e, 0x240 + 4, 1);
+            put64(&mut e, 0x240 + 0x10, 0x30000);
+            put64(&mut e, 0x240 + 0x18, 0x1000);
+            put64(&mut e, 0x240 + 0x20, frames_len as u64);
+            e
+        };
+        let elf_ok = make_elf(0x1000, 0x1111_0000);
+        let elf_big = make_elf(0x20000, 0x2222_0000);
+        let opts = crate::Options::default().threads(1);
+        let expected_choice = Some(Choice { filter: ELF_TABLES | ADDENDS | (ADDENDS << 1), go: [0; 2] });
+        assert_eq!(choice(&elf_ok, &elf_big, opts.level, false), expected_choice);
+        assert_eq!(choice(&elf_big, &elf_ok, opts.level, false), expected_choice);
+
+        with_frame_cap(64 * 1024, || {
+            for (lhs, rhs, label) in [(&elf_ok, &elf_big, "ELF side 1 refusal"), (&elf_big, &elf_ok, "ELF side 0 refusal")] {
+                let expected = crate::encode_with(lhs, rhs, opts);
+                let mut b = lhs.clone();
+                let mut n = rhs.clone();
+                let got = crate::encode_with_mut(&mut b, &mut n, opts);
+                assert_eq!(b, *lhs, "{label}: base must be restored");
+                assert_eq!(n, *rhs, "{label}: new must be restored");
+                assert_eq!(got, expected, "{label}: mutable and immutable fallback deltas must match");
+                assert_ne!(got.first(), Some(&FILTER_BYTE), "{label}: refused pair must fall back to plain delta");
+                assert_eq!(crate::decode(lhs, &got).unwrap(), *rhs, "{label}: fallback delta must decode");
+            }
+        });
     }
 }
