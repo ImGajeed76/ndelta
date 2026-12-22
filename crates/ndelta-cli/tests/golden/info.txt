@@ -1,24 +1,28 @@
 Usage: ndelta info [options] BASE DELTA
-       ndelta info [options] EARLIER... DELTA
+       ndelta info --decode [options] EARLIER... DELTA
 
-Show the size DELTA rebuilds, its format, and what a decoder needs.
+Show the size DELTA rebuilds, its format, and what a decoder needs. Fast and
+header-only by default; pass --decode to decode a history.
 
 Examples:
   ndelta info old.txt patch.nd
-  ndelta info --json old.txt patch.nd   # one JSON object, for scripts
-  ndelta info v1.txt -d v2.nd v3.nd     # inspect after a history
+  ndelta info --json old.txt patch.nd          # one JSON object, for scripts
+  ndelta info --decode v1.txt -d v2.nd v3.nd   # decode history for exact size
 
 Options:
-  -d DELTA            pass an earlier version as a delta instead of a full file
-  --threads N         use up to N threads when inspecting a history (default:
-                      auto, up to all cores)
-  --max-output SIZE   refuse deltas rebuilding more than SIZE when inspecting a
-                      history (K/M/G/T; default: unlimited)
-  --max-memory SIZE   cap extra decode memory to SIZE when inspecting a history
-                      (K/M/G/T; default: unlimited)
+  --decode            decode DELTA (and earlier versions) to compute exact
+                      rebuilt size
   --json              print one JSON object on stdout, including errors
   -vv                 print debug trace on stderr (same as NDELTA_LOG=debug)
   --color WHEN        color output: always, never, or auto (default: auto)
   -h, --help          show this help
+
+With --decode:
+  -d DELTA            pass an earlier version as a delta instead of a full file
+  --threads N         use up to N threads (default: auto, up to all cores)
+  --max-output SIZE   refuse deltas rebuilding more than SIZE (K/M/G/T;
+                      default: unlimited)
+  --max-memory SIZE   cap extra decode memory to SIZE (K/M/G/T; default:
+                      unlimited)
 
 Exit status: 0 ok, 1 error (input or delta), 2 usage error.

@@ -78,4 +78,4 @@ When stderr is not a terminal, `ndelta` disables color, omits the summary, and p
 - `NDELTA_THREADS` caps threads (`--threads` wins); `NDELTA_COLOR=never` or `NO_COLOR=1` disables color even on TTYs (`--color` wins). No config file is read.
 - Exit codes: `0` done (or closed stdout pipe), `1` runtime failure, `2` usage error. A closed stdout pipe exits `0` deliberately; under `set -o pipefail`, a failing downstream command still fails the pipeline.
 
-See also: [Decode many deltas in one process](./batch-decode.md).
+See also: [Batch encode and decode in one process](./batch-decode.md).

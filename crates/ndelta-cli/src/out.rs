@@ -227,7 +227,7 @@ pub(crate) struct Temp {
 impl Temp {
     /// Renames the temporary file over its target (or to it, where it may not replace one);
     /// removes it if that fails.
-    fn commit(&mut self) -> io::Result<()> {
+    pub(crate) fn commit(&mut self) -> io::Result<()> {
         let done = if self.replace {
             fs::rename(&self.path, &self.target).map(|()| None)
         } else {
@@ -297,7 +297,7 @@ pub(crate) enum PrepareError {
 }
 
 impl PrepareError {
-    fn into_reason(self) -> String {
+    pub(crate) fn into_reason(self) -> String {
         match self {
             Self::Declined(s) | Self::Exists(s) | Self::CannotWrite(s) => s,
         }
@@ -307,7 +307,7 @@ impl PrepareError {
 /// Whether an existing output file is replaced.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Replace {
-    /// Yes (`-f`, `--list` items).
+    /// Yes (`-f`).
     Yes,
     /// After a yes at the terminal.
     Ask,
@@ -434,7 +434,7 @@ fn open_special(target: &Path) -> io::Result<Result<fs::File, fs::Metadata>> {
 /// `-o /dev/stdout`, `/dev/fd/N`) is kept: written through, as the system follows it (council
 /// round 13, Opus L3: the text, followed by hand, named nothing, and a temporary file was refused
 /// in `/proc/self/fd`).
-fn follow_links(path: &Path) -> PathBuf {
+pub(crate) fn follow_links(path: &Path) -> PathBuf {
     let mut p = path.to_path_buf();
     for _ in 0..40 {
         match fs::symlink_metadata(&p) {
@@ -720,17 +720,52 @@ impl Output {
     }
 }
 
+/// Fast read-only pre-check for `--list` items when `!force`: rejects an existing regular file
+/// (or directory) before spending CPU encoding or decoding, without creating temp files or
+/// truncating in-place targets.
+pub(crate) fn check_output_creatable(path: &Path, force: bool) -> Result<(), String> {
+    let text = path.as_os_str();
+    if text.is_empty() {
+        return Err("empty path".to_owned());
+    }
+    if path.file_name().is_none() || text.to_string_lossy().ends_with(std::path::is_separator) {
+        return Err("path names a directory, not a file".to_owned());
+    }
+    let target = follow_links(path);
+    if let Ok(m) = fs::metadata(&target) {
+        if m.is_dir() {
+            return Err("is a directory".to_owned());
+        }
+        if !force && m.is_file() {
+            return Err("already exists (pass -f to overwrite)".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// Formats an input read error cleanly for `--list` items (recognizing directories on Windows).
+#[cold]
+#[inline(never)]
+pub(crate) fn read_err(path: &Path, e: &io::Error) -> String {
+    if is_dir(path) {
+        format!("{}: is a directory", path.display())
+    } else {
+        format!("{}: {}", path.display(), why(e))
+    }
+}
+
 /// Writes `data` to the file `path` whole, then puts it in place (the `--list` items; `inputs`
 /// as for [`prepare`]). Refuses existing outputs unless `force` is true (never prompts in batch
-/// mode). The error is why it could not.
+/// mode). Drops the temp file handle before `Temp` on any write error so Windows can unlink it.
 pub(crate) fn write_whole(path: &Path, data: &[u8], inputs: &[&Path], force: bool) -> Result<(), String> {
     let fail = |e: &io::Error| why(e);
     let replace = if force { Replace::Yes } else { Replace::No };
     match prepare(path, inputs, false, replace).map_err(PrepareError::into_reason)? {
         Prepared::Direct(mut file) => file.write_all(data).map_err(|e| fail(&e)),
         Prepared::Temp(mut file, mut temp) => {
-            file.write_all(data).map_err(|e| fail(&e))?;
+            let res = file.write_all(data);
             drop(file);
+            res.map_err(|e| fail(&e))?;
             temp.commit().map_err(|e| fail(&e))
         }
     }

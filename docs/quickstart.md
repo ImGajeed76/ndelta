@@ -146,11 +146,11 @@ ndelta info handbook-v1.md v2.nd
 
 !!! output
     ```text
-    delta     16 bytes
-    rebuilds  414 bytes
+    delta     16 B
+    rebuilds  414 B
     check     none
-    coded as  copies and literals, coded for fast decoding
-    needs     the base alone; no optional parts
+    format    fast copies and literals
+    requires  base file only
     ```
 
 ## 4. Rebuild and verify the new file

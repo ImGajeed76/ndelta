@@ -8,6 +8,9 @@ ndelta \- encode, decode, and inspect small deltas between file versions
 .B ndelta encode
 [\fIoptions\fR] \fIEARLIER...\fR \fINEW\fR [\fB\-o\fR \fIDELTA\fR]
 .br
+.B ndelta encode
+[\fIoptions\fR] \fB\-\-list\fR \fIFILE\fR
+.br
 .B ndelta decode
 [\fIoptions\fR] \fIBASE\fR \fIDELTA\fR [\fB\-o\fR \fINEW\fR]
 .br
@@ -21,7 +24,7 @@ ndelta \- encode, decode, and inspect small deltas between file versions
 [\fIoptions\fR] \fIBASE\fR \fIDELTA\fR
 .br
 .B ndelta info
-[\fIoptions\fR] \fIEARLIER...\fR \fIDELTA\fR
+\fB\-\-decode\fR [\fIoptions\fR] \fIEARLIER...\fR \fIDELTA\fR
 .br
 .SH DESCRIPTION
 Given an old version of a file (BASE) and a new one (NEW), ndelta writes a compact delta that rebuilds NEW from BASE.
@@ -59,10 +62,10 @@ smaller than \-4, slower to encode
 smallest deltas, slowest to decode (expands xz and high\-level zstd)
 .TP
 .BI \-o " PATH"
-write output to PATH atomically (\- for stdout; default when redirected)
+write output atomically to PATH (\- or piped: stdout)
 .TP
 .B \-f, \-\-force
-overwrite existing output without asking (required to overwrite when not in a terminal)
+overwrite existing output without asking (required to overwrite when not in a terminal, and for \-\-list)
 .TP
 .BI \-d " DELTA"
 pass an earlier version as a delta instead of a full file
@@ -73,11 +76,14 @@ append a 5\-byte integrity check verified on decode
 .BI \-\-threads " N"
 use up to N threads (default: all cores; output is identical for any N)
 .TP
+.BI \-\-list " FILE"
+batch\-encode from a TSV (BASE<TAB>NEW<TAB>DELTA) or JSON/JSONL manifest (FILE or \-); requires \-f to overwrite
+.TP
 .B \-\-stream
 encode NEW in bounded\-memory windows for huge files (NEW must be a regular file)
 .TP
 .B \-\-json
-print a JSON summary on stdout, including errors (requires \-o PATH)
+print a JSON summary on stdout, including errors (requires \-o PATH, except with \-\-list)
 .TP
 .B \-q
 suppress summary, progress, and notes
@@ -92,7 +98,7 @@ color output: always, never, or auto (default: auto)
 show this help
 .TP
 .B \-\-help\-all
-show tuning flags, history limits, feature switches, and \-\-limit
+show tuning, history limits, feature switches, and \-\-limit
 .TP
 .BI \-\-level " N"
 set compression level 0\-6 (same as \-0..\-6; default: 3)
@@ -162,7 +168,7 @@ disable word\-dictionary text rewriting at \-5 and \-6
 .SH OPTIONS OF DECODE
 .TP
 .BI \-o " PATH"
-write output to PATH atomically (\- for stdout; default when redirected)
+write output atomically to PATH (\- or piped: stdout)
 .TP
 .B \-f, \-\-force
 overwrite existing output without asking (required to overwrite when not in a terminal, and for \-\-list)
@@ -180,10 +186,10 @@ refuse deltas rebuilding more than SIZE (K/M/G/T = KiB..TiB; default: unlimited)
 cap extra decode memory to SIZE (K/M/G/T; default: unlimited; pair with \-\-max\-output for untrusted deltas)
 .TP
 .BI \-\-list " FILE"
-batch\-decode BASE<TAB>DELTA<TAB>OUT lines (FILE or \-); requires \-f to overwrite existing outputs
+batch\-decode from a TSV (BASE<TAB>NEW<TAB>DELTA) or JSON/JSONL manifest (FILE or \-); requires \-f to overwrite
 .TP
 .B \-\-json
-print a JSON summary on stdout, including errors (requires \-o PATH)
+print a JSON summary on stdout, including errors (requires \-o PATH, except with \-\-list)
 .TP
 .B \-q
 suppress summary, progress, and notes
@@ -198,17 +204,20 @@ color output: always, never, or auto (default: auto)
 show this help
 .SH OPTIONS OF INFO
 .TP
+.B \-\-decode
+decode DELTA (and earlier versions) to compute exact rebuilt size
+.TP
 .BI \-d " DELTA"
-pass an earlier version as a delta instead of a full file
+pass an earlier version as a delta instead of a full file (requires \-\-decode)
 .TP
 .BI \-\-threads " N"
-use up to N threads when inspecting a history (default: auto, up to all cores)
+use up to N threads (default: auto, up to all cores) (requires \-\-decode)
 .TP
 .BI \-\-max\-output " SIZE"
-refuse deltas rebuilding more than SIZE when inspecting a history (K/M/G/T; default: unlimited)
+refuse deltas rebuilding more than SIZE (K/M/G/T; default: unlimited) (requires \-\-decode)
 .TP
 .BI \-\-max\-memory " SIZE"
-cap extra decode memory to SIZE when inspecting a history (K/M/G/T; default: unlimited)
+cap extra decode memory to SIZE (K/M/G/T; default: unlimited) (requires \-\-decode)
 .TP
 .B \-\-json
 print one JSON object on stdout, including errors

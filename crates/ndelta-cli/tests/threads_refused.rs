@@ -95,7 +95,7 @@ fn the_tool_works_where_threads_are_refused() {
     // A list of three items on up to four workers.
     let list = dir.join("list");
     let outs: Vec<PathBuf> = (0..3).map(|k| dir.join(format!("out{k}"))).collect();
-    let lines: Vec<String> = outs.iter().map(|o| format!("{}\t{}\t{}", p(&b), p(&many), p(o))).collect();
+    let lines: Vec<String> = outs.iter().map(|o| format!("{}\t{}\t{}", p(&b), p(o), p(&many))).collect();
     fs::write(&list, lines.join("\n")).unwrap();
     ok(&ndelta(&["decode", "-q", "--threads", "4", "--list", p(&list)], true));
     for o in &outs {

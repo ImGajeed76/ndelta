@@ -1,5 +1,6 @@
 Usage: ndelta encode [options] BASE NEW [-o DELTA]
        ndelta encode [options] EARLIER... NEW [-o DELTA]
+       ndelta encode [options] --list FILE
 
 Create a delta from BASE to NEW, or after a version history.
 
@@ -7,6 +8,7 @@ Examples:
   ndelta encode old.txt new.txt -o patch.nd       # default level -3
   ndelta encode -5 v1.tar v2.tar -o v2.nd         # smaller, slower encode
   ndelta encode v1.txt -d v2.nd v3.txt -o v3.nd   # from version history
+  ndelta encode --list items.txt                  # batch from TSV/JSON
   ndelta encode old.bin - -o patch.nd < new.bin   # read NEW from stdin
 
 Levels (-0 to -6, or --level N):
@@ -21,24 +23,24 @@ Levels (-0 to -6, or --level N):
 History: Pass EARLIER versions oldest first (each a full file, or -d DELTA).
 
 Options:
-  -o PATH         write output to PATH atomically (- for stdout; default when
-                  redirected)
+  -o PATH         write output atomically to PATH (- or piped: stdout)
   -f, --force     overwrite existing output without asking (required to
-                  overwrite when not in a terminal)
+                  overwrite when not in a terminal, and for --list)
   -d DELTA        pass an earlier version as a delta instead of a full file
   --check         append a 5-byte integrity check verified on decode
   --threads N     use up to N threads (default: all cores; output is identical
                   for any N)
+  --list FILE     batch-encode from a TSV (BASE<TAB>NEW<TAB>DELTA) or
+                  JSON/JSONL manifest (FILE or -); requires -f to overwrite
   --stream        encode NEW in bounded-memory windows for huge files (NEW must
                   be a regular file)
   --json          print a JSON summary on stdout, including errors (requires -o
-                  PATH)
+                  PATH, except with --list)
   -q              suppress summary, progress, and notes
   -v              print summary even when stderr is not a terminal (-vv for
                   debug trace)
   --color WHEN    color output: always, never, or auto (default: auto)
   -h, --help      show this help
-  --help-all      show tuning flags, history limits, feature switches, and
-                  --limit
+  --help-all      show tuning, history limits, feature switches, and --limit
 
 Exit status: 0 ok, 1 error (input, delta, or output), 2 usage error.

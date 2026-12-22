@@ -7,15 +7,14 @@ Rebuild NEW from BASE and DELTA, or after a version history.
 Examples:
   ndelta decode old.txt patch.nd -o new.txt
   ndelta decode v1.txt -d v2.nd v3.nd -o v3.txt   # from version history
-  ndelta decode --list items.txt                  # batch-decode a TSV list
+  ndelta decode --list items.txt                  # batch from TSV/JSON
   ndelta decode old.bin - -o new.bin < patch.nd   # read DELTA from stdin
 
 History: Pass EARLIER versions oldest first (each a full file, or -d DELTA).
 Only versions referenced by DELTA are rebuilt; run 'ndelta info' to check.
 
 Options:
-  -o PATH             write output to PATH atomically (- for stdout; default
-                      when redirected)
+  -o PATH             write output atomically to PATH (- or piped: stdout)
   -f, --force         overwrite existing output without asking (required to
                       overwrite when not in a terminal, and for --list)
   -d DELTA            pass an earlier version as a delta instead of a full file
@@ -24,10 +23,10 @@ Options:
                       KiB..TiB; default: unlimited)
   --max-memory SIZE   cap extra decode memory to SIZE (K/M/G/T; default:
                       unlimited; pair with --max-output for untrusted deltas)
-  --list FILE         batch-decode BASE<TAB>DELTA<TAB>OUT lines (FILE or -);
-                      requires -f to overwrite existing outputs
+  --list FILE         batch-decode from a TSV (BASE<TAB>NEW<TAB>DELTA) or
+                      JSON/JSONL manifest (FILE or -); requires -f to overwrite
   --json              print a JSON summary on stdout, including errors
-                      (requires -o PATH)
+                      (requires -o PATH, except with --list)
   -q                  suppress summary, progress, and notes
   -v                  print summary even when stderr is not a terminal (-vv for
                       debug trace)

@@ -10,9 +10,9 @@ Commands:
 Examples:
   ndelta encode old.txt new.txt -o patch.nd   # default level -3 (-0 to -6)
   ndelta decode old.txt patch.nd -o new.txt   # rebuild new.txt
-  ndelta decode --list items.txt              # batch-decode a TSV list
+  ndelta decode --list items.txt              # batch from a list (also encode)
 
-History: All commands accept EARLIER... versions oldest first in place of BASE.
+History: Pass multiple earlier versions in place of BASE (oldest first).
 
 Environment: NO_COLOR, NDELTA_COLOR, NDELTA_THREADS, NDELTA_LOG=debug (flags
 override env).

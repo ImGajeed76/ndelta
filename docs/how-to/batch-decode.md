@@ -1,6 +1,6 @@
 ---
-title: Decode many deltas in one process
-description: Decode batches of deltas without per-file startup overhead using ndelta decode --list on the CLI or a reused Decoder in Rust.
+title: Batch encode and decode in one process
+description: Encode or decode batches of deltas without per-file startup overhead using ndelta encode/decode --list on the CLI or a reused Encoder/Decoder in Rust.
 authors:
   - handle: imgajeed
   - name: Gemini
@@ -24,23 +24,31 @@ docolin:
   next: ./stream-large-files.md
 ---
 
-# Decode many deltas in one process
+# Batch encode and decode in one process
 
 Skip per-file startup and table setup: batch files in one CLI run or reuse a `Decoder` in Rust.
 
 === "CLI"
-    Create a tab-separated manifest `batch/items.txt` (`BASE<TAB>DELTA<TAB>OUT`):
+    Create a tab-separated manifest `batch/items.txt` (`BASE<TAB>NEW<TAB>DELTA`) for simple pairs:
 
     ```text
-    batch/ch1-v1.md	batch/ch1.nd	batch/ch1-out.md
-    batch/ch2-v1.md	batch/ch2.nd	batch/ch2-out.md
-    batch/ch3-v1.md	batch/ch3.nd	batch/ch3-out.md
+    batch/ch1-v1.md	batch/ch1-v2.md	batch/ch1.nd
+    batch/ch2-v1.md	batch/ch2-v2.md	batch/ch2.nd
+    batch/ch3-v1.md	batch/ch3-v2.md	batch/ch3.nd
     ```
 
-    Decode it across all cores (or `--list -` for stdin):
+    Or use JSONL / a JSON array for multi-version histories, earlier `-d` deltas, or mixed batches:
+
+    ```json
+    {"base": "batch/ch1-v1.md", "new": "batch/ch1-v2.md", "delta": "batch/ch1.nd"}
+    {"earlier": ["batch/ch1-v1.md", {"delta": "batch/ch1.nd"}], "new": "batch/ch1-v3.md", "delta": "batch/ch1-v3.nd"}
+    ```
+
+    Encode or decode it across all cores using the exact same manifest (or `--list -` for stdin):
 
     ```bash
-    ndelta decode --list batch/items.txt
+    ndelta encode --list batch/items.txt
+    ndelta decode -f --list batch/items.txt
     ```
 
     !!! output
@@ -48,8 +56,9 @@ Skip per-file startup and table setup: batch files in one CLI run or reuse a `De
         decoded 3 items in 0.5 ms
         ```
 
-    - Overwrites existing outputs without prompting.
-    - All non-empty lines run; failures skip writing `OUT`, print to stderr, and exit `1` at the end.
+    - Refuses to overwrite existing outputs unless `-f` / `--force` is passed.
+    - Independent items run in parallel; chained items where a later entry reads an earlier entry's output wait automatically.
+    - All items run; failures skip writing that item's output, print to stderr, and exit `1` at the end.
 
     Use `--threads N` to cap workers, `--json` for structured output, or `--max-output SIZE --max-memory SIZE` for untrusted inputs; see [CLI reference](../reference/cli.md#batch-list-format) for manifest rules and option details.
 

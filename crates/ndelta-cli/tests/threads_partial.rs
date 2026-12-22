@@ -145,7 +145,7 @@ fn the_tool_goes_on_where_some_threads_are_refused() {
     let (many, out) = (dir.join("many.nd"), dir.join("out"));
     let list = dir.join("list");
     let outs: Vec<PathBuf> = (0..3).map(|k| dir.join(format!("out{k}"))).collect();
-    let lines: Vec<String> = outs.iter().map(|o| format!("{}\t{}\t{}", p(&b), p(&one), p(o))).collect();
+    let lines: Vec<String> = outs.iter().map(|o| format!("{}\t{}\t{}", p(&b), p(o), p(&one))).collect();
     fs::write(&list, lines.join("\n")).unwrap();
     for more in [0, 1, 2, 3, 7] {
         let Some(o) = ndelta(&["encode", "-q", "-f", "-1", "--stream", "--threads", "8", p(&b), p(&n), "-o", p(&many)], Some(more)) else { return };

@@ -306,7 +306,7 @@ ndelta encode v3.md v4.md -o v4-single.nd
     wrote v4-single.nd: 907 -> 248 bytes (27.3% of new) in 1.1 ms
     ```
 
-`ndelta` reuses `v3.md` for the template and `v2.md` for the runbooks. Pass `/dev/null` as a placeholder base to check `needs` before fetching earlier versions from storage:
+`ndelta` reuses `v3.md` for the template and `v2.md` for the runbooks. Pass `/dev/null` as a placeholder base to check `requires` before fetching earlier versions from storage:
 
 ```bash
 ndelta info /dev/null v4-history.nd
@@ -314,12 +314,11 @@ ndelta info /dev/null v4-history.nd
 
 !!! output
     ```text
-    delta     12 bytes
-    rebuilds  unknown without the earlier versions
+    delta     12 B
+    rebuilds  unknown (pass --decode with earlier versions)
     check     none
-    coded as  history (versions 1, 2 back) > copies and literals, coded for fast
-              decoding
-    needs     the 2 versions before it; no optional parts
+    format    history, fast copies and literals
+    requires  2 earlier versions
     ```
 
 An exact revert to `v1.md` encodes in 1 byte:

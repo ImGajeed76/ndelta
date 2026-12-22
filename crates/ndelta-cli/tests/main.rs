@@ -105,7 +105,7 @@ mod usage {
             assert!(stdout(&o).contains(form), "{args:?}: {}", stdout(&o));
         }
         let encode = stdout(&ndelta(&["encode", "--help"]));
-        for fact in ["-4   smaller than -3", "-d DELTA", "--check", "--stream", "--threads N", "--help-all", "Exit status"] {
+        for fact in ["-4   smaller than -3", "-d DELTA", "--check", "--list FILE", "BASE<TAB>NEW<TAB>DELTA", "--stream", "--threads N", "--help-all", "Exit status"] {
             assert!(encode.contains(fact), "{fact}: {encode}");
         }
         let encode_all = stdout(&ndelta(&["encode", "--help-all"]));
@@ -113,11 +113,11 @@ mod usage {
             assert!(encode_all.contains(fact), "{fact}: {encode_all}");
         }
         let decode = stdout(&ndelta(&["decode", "--help"]));
-        for fact in ["--max-output SIZE", "--max-memory SIZE", "--list FILE", "BASE<TAB>DELTA<TAB>OUT", "Examples:"] {
+        for fact in ["--max-output SIZE", "--max-memory SIZE", "--list FILE", "BASE<TAB>NEW<TAB>DELTA", "Examples:"] {
             assert!(decode.contains(fact), "{fact}: {decode}");
         }
         let info = stdout(&ndelta(&["info", "--help"]));
-        assert!(info.contains("--json") && info.contains("--max-memory SIZE"), "{info}");
+        assert!(info.contains("--json") && info.contains("--decode") && info.contains("--max-memory SIZE"), "{info}");
     }
 
     #[test]
@@ -164,8 +164,13 @@ mod usage {
         usage_error(&["encode", "--stream=yes", "a", "b"], "--stream takes no value", "ndelta encode --help");
         usage_error(&["decode", "-", "b"], "BASE must be a file, not stdin", "ndelta decode --help");
         usage_error(
+            &["encode", "--list", "x", "a"],
+            "--list takes every path from its file: ndelta encode [options] --list FILE",
+            "ndelta encode --help",
+        );
+        usage_error(
             &["decode", "--list", "x", "a"],
-            "--list takes every path from its file: ndelta decode [--threads N] [--max-output SIZE] [--max-memory SIZE] --list FILE",
+            "--list takes every path from its file: ndelta decode [options] --list FILE",
             "ndelta decode --help",
         );
         usage_error(&["completions", "tcsh"], "completions for bash, zsh or fish, not 'tcsh'", "ndelta --help");
@@ -348,9 +353,9 @@ mod safety {
         let mut line = Vec::new();
         line.extend_from_slice(base.as_os_str().as_bytes());
         line.push(b'\t');
-        line.extend_from_slice(delta.as_os_str().as_bytes());
-        line.push(b'\t');
         line.extend_from_slice(out2.as_os_str().as_bytes());
+        line.push(b'\t');
+        line.extend_from_slice(delta.as_os_str().as_bytes());
         line.push(b'\n');
         fs::write(&list, &line).unwrap();
         let mut list_arg = b"--list=".to_vec();
@@ -490,7 +495,7 @@ mod streams {
         // --list forwards --max-memory to each worker's DecodeOptions.
         let list_out = dir.join("list.gz");
         let list = dir.join("list.tsv");
-        fs::write(&list, format!("{}\t{}\t{}\n", base.display(), delta.display(), list_out.display())).unwrap();
+        fs::write(&list, format!("{}\t{}\t{}\n", base.display(), list_out.display(), delta.display())).unwrap();
         let o = ndelta(&["decode", "--max-memory", "1K", "--list", p(&list)]);
         assert_eq!(o.status.code(), Some(1));
         assert!(stderr(&o).contains("--max-memory 1.0 KiB (1,024 bytes)"), "{}", stderr(&o));
@@ -511,10 +516,10 @@ mod streams {
         ok(&ndelta(&["decode", "--max-memory", "1M", p(&base), "-d", p(&delta), p(&d2), "-o", p(&out)]));
         assert_eq!(fs::read(&out).unwrap(), v2_bytes);
         fs::remove_file(&out).unwrap();
-        let o = ndelta(&["info", "--max-memory", "1K", p(&base), "-d", p(&delta), p(&d2)]);
+        let o = ndelta(&["info", "--decode", "--max-memory", "1K", p(&base), "-d", p(&delta), p(&d2)]);
         assert_eq!(o.status.code(), Some(1), "stderr: {}", stderr(&o));
         assert!(stderr(&o).contains("--max-memory 1.0 KiB (1,024 bytes)"), "{}", stderr(&o));
-        ok(&ndelta(&["info", "--max-memory", "1M", p(&base), "-d", p(&delta), p(&d2)]));
+        ok(&ndelta(&["info", "--decode", "--max-memory", "1M", p(&base), "-d", p(&delta), p(&d2)]));
     }
 
     #[test]
@@ -1136,7 +1141,11 @@ mod history {
         ok(&ndelta(&["encode", p(&v[0]), "-d", p(&d1), p(&v[2]), "-o", p(&d2)]));
         ok(&ndelta(&["decode", p(&v[0]), "-d", p(&d1), p(&d2), "-o", p(&out)]));
         assert_eq!(fs::read(&out).unwrap(), versions[2]);
-        let o = ndelta(&["info", p(&v[0]), "-d", p(&d1), p(&d2)]);
+        // `info` with a history requires --decode so `info` never decodes unexpectedly.
+        let refused = ndelta(&["info", p(&v[0]), "-d", p(&d1), p(&d2)]);
+        assert_eq!(refused.status.code(), Some(2), "stderr: {}", stderr(&refused));
+        assert!(stderr(&refused).contains("pass --decode"), "{}", stderr(&refused));
+        let o = ndelta(&["info", "--decode", p(&v[0]), "-d", p(&d1), p(&d2)]);
         ok(&o);
         let info_out = stdout(&o);
         assert!(
@@ -1144,6 +1153,12 @@ mod history {
                 && info_out.contains(&format!("({} bytes)\n", thousands(versions[2].len() as u64))),
             "{info_out}"
         );
+        // Header-only `info` with a single base notes unused --max-memory without --decode.
+        let note_run = ndelta(&["info", "--max-memory", "1M", p(&v[0]), p(&d1)]);
+        assert!(note_run.status.success(), "stderr: {}", stderr(&note_run));
+        assert!(stderr(&note_run).contains("--max-memory has no effect on info without --decode"), "{}", stderr(&note_run));
+        // `info --decode` also works on a single base.
+        ok(&ndelta(&["info", "--decode", p(&v[0]), p(&d1)]));
         let o = ndelta(&["decode", p(&v[0]), p(&d1), "-d", p(&d2)]);
         assert_eq!(o.status.code(), Some(2), "the last path cannot be a -d delta");
         // With a history ending in -d DELTA, --json base_bytes is the rebuilt previous version's length, not the delta's.
@@ -1186,6 +1201,10 @@ mod history {
             err.contains("requires 2 earlier versions") && err.contains(&format!("ndelta decode V1 '{}' '{}' -o '{}'", bp.display(), dp.display(), out.display())),
             "{err}"
         );
+        let o = ndelta(&["info", p(&bp), p(&dp)]);
+        ok(&o);
+        let text_out = stdout(&o);
+        assert!(text_out.contains("unknown (pass --decode with earlier versions)") && text_out.contains("format    history, "), "{text_out}");
         let o = ndelta(&["info", "--json", p(&bp), p(&dp)]);
         ok(&o);
         assert!(stdout(&o).contains("\"rebuilds_bytes\":null") && stdout(&o).contains("\"versions_needed\":2"), "{}", stdout(&o));
@@ -1243,7 +1262,7 @@ mod history_limits {
 mod list {
     use super::*;
 
-    /// Three items (base, delta, output, expected) in `dir`, and the list naming them.
+    /// Three items (base, delta, output, expected) in `dir`, and the `BASE<TAB>NEW<TAB>DELTA` list naming them.
     fn items(dir: &Path) -> (Vec<[PathBuf; 4]>, String) {
         let mut items = Vec::new();
         let mut list = String::new();
@@ -1255,7 +1274,7 @@ mod list {
             fs::write(&paths[0], &base).unwrap();
             fs::write(&paths[1], ndelta::encode(&base[..], &new)).unwrap();
             fs::write(&paths[3], &new).unwrap();
-            list += &[&paths[0], &paths[1], &paths[2]].map(|p| p.display().to_string()).join("\t");
+            list += &[&paths[0], &paths[2], &paths[1]].map(|p| p.display().to_string()).join("\t");
             list.push('\n');
             items.push(paths);
         }
@@ -1327,7 +1346,7 @@ mod list {
         let dir = scratch("list-output-is-base");
         let (items, _) = items(&dir);
         let before = fs::read(&items[0][0]).unwrap();
-        let list = format!("{}\t{}\t{}\n", items[0][0].display(), items[0][1].display(), items[0][0].display());
+        let list = format!("{}\t{}\t{}\n", items[0][0].display(), items[0][0].display(), items[0][1].display());
         // Without -f, --list refuses to overwrite an existing output and keeps it intact.
         let o = run(&["decode", "--list", "-"], list.as_bytes());
         assert_eq!(o.status.code(), Some(1), "stderr: {}", stderr(&o));
@@ -1371,6 +1390,342 @@ mod list {
         assert_eq!(failed[0].get("line"), Some(&json::Value::Number(2.0)));
         assert!(matches!(failed[0].get("error"), Some(json::Value::String(s)) if !s.is_empty()), "{}", stdout(&o));
         assert!(decoded(&items[0]) && decoded(&items[2]) && !items[1][2].exists());
+    }
+
+    #[test]
+    fn encode_and_decode_share_the_exact_same_list_file() {
+        use std::fmt::Write as _;
+        let dir = scratch("list-roundtrip");
+        let mut list = String::new();
+        let mut expected = Vec::new();
+        for k in 0..3 {
+            let base: Vec<u8> = (0..3000u32).flat_map(|i| format!("line {i} of batch {k}\n").into_bytes()).collect();
+            let mut new = base.clone();
+            new.splice(800..800, format!("batch edit {k}\n").into_bytes());
+            let base_p = dir.join(format!("base {k}"));
+            let new_p = dir.join(format!("new {k}"));
+            let delta_p = dir.join(format!("delta {k}.nd"));
+            fs::write(&base_p, &base).unwrap();
+            fs::write(&new_p, &new).unwrap();
+            let _ = writeln!(list, "{}\t{}\t{}", base_p.display(), new_p.display(), delta_p.display());
+            expected.push((new_p, delta_p, new));
+        }
+        let list_path = dir.join("items.tsv");
+        fs::write(&list_path, &list).unwrap();
+        // Encode all deltas from the list (with --check, verified on decode).
+        for threads in ["1", "2"] {
+            let o = ndelta(&["encode", "-v", "--check", "--threads", threads, "--list", p(&list_path)]);
+            assert!(o.status.success(), "stderr: {}", stderr(&o));
+            assert!(stderr(&o).contains("encoded 3 items in"), "{}", stderr(&o));
+            for (_, delta_p, _) in &expected {
+                assert!(delta_p.exists());
+            }
+            // Re-running without -f refuses to overwrite existing deltas.
+            let refused = ndelta(&["encode", "--list", p(&list_path)]);
+            assert_eq!(refused.status.code(), Some(1), "stderr: {}", stderr(&refused));
+            assert!(stderr(&refused).contains("already exists (pass -f to overwrite)"), "{}", stderr(&refused));
+            // Re-running with -f succeeds.
+            ok(&ndelta(&["encode", "-f", "--check", "--threads", threads, "--list", p(&list_path)]));
+            for (_, delta_p, _) in &expected {
+                if threads == "1" {
+                    fs::remove_file(delta_p).unwrap();
+                }
+            }
+        }
+        // Remove NEW files, then decode using the EXACT same list file without modifying it.
+        for (new_p, _, _) in &expected {
+            fs::remove_file(new_p).unwrap();
+        }
+        let o = ndelta(&["decode", "-v", "--list", p(&list_path)]);
+        assert!(o.status.success(), "stderr: {}", stderr(&o));
+        assert!(stderr(&o).contains("decoded 3 items in"), "{}", stderr(&o));
+        for (new_p, _, want) in &expected {
+            assert_eq!(fs::read(new_p).unwrap(), *want);
+        }
+        // Also verify `decode -f --list` overwrites existing NEW files in place using the same list.
+        ok(&ndelta(&["decode", "-f", "--list", p(&list_path)]));
+        for (new_p, _, want) in &expected {
+            assert_eq!(fs::read(new_p).unwrap(), *want);
+        }
+    }
+
+    #[test]
+    fn encode_list_stream_stdin_json_and_partial_failures() {
+        use std::fmt::Write as _;
+        use super::info::json;
+        let dir = scratch("list-encode-features");
+        let mut list = String::new();
+        let mut expected = Vec::new();
+        for k in 0..3 {
+            let base: Vec<u8> = (0..2000u32).flat_map(|i| format!("row {i} of file {k}\n").into_bytes()).collect();
+            let mut new = base.clone();
+            new.splice(500..500, format!("stream edit {k}\n").into_bytes());
+            let base_p = dir.join(format!("b{k}"));
+            let new_p = dir.join(format!("n{k}"));
+            let delta_p = dir.join(format!("d{k}.nd"));
+            fs::write(&base_p, &base).unwrap();
+            fs::write(&new_p, &new).unwrap();
+            let _ = writeln!(list, "{}\t{}\t{}", base_p.display(), new_p.display(), delta_p.display());
+            expected.push((base_p, new_p, delta_p, new));
+        }
+        // --stream + stdin list + --json
+        let o = run(&["encode", "-1", "--stream", "--json", "--list", "-"], list.as_bytes());
+        ok(&o);
+        let v = json::parse(&stdout(&o)).unwrap();
+        assert_eq!(v.get("items"), Some(&json::Value::Number(3.0)));
+        assert_eq!(v.get("failed"), Some(&json::Value::Array(Vec::new())));
+        // Verify streamed deltas decode cleanly with the exact same list via stdin.
+        for (_, new_p, _, _) in &expected {
+            fs::remove_file(new_p).unwrap();
+        }
+        ok(&run(&["decode", "--list", "-"], list.as_bytes()));
+        for (_, new_p, _, want) in &expected {
+            assert_eq!(fs::read(new_p).unwrap(), *want);
+        }
+        // Partial failure: missing NEW on line 2 + malformed line 4.
+        for (_, _, delta_p, _) in &expected {
+            fs::remove_file(delta_p).unwrap();
+        }
+        fs::remove_file(&expected[1].1).unwrap();
+        let bad_list = format!("{list}only_two\tcolumns\n");
+        let list_path = dir.join("bad.tsv");
+        fs::write(&list_path, &bad_list).unwrap();
+        let o = ndelta(&["encode", "--list", p(&list_path)]);
+        assert_eq!(o.status.code(), Some(1));
+        let err = stderr(&o);
+        assert!(err.contains(&format!("ndelta: {}:2: {}: no such file\n", list_path.display(), expected[1].1.display())), "{err}");
+        assert!(err.contains(&format!("ndelta: {}:4: expected BASE<TAB>NEW<TAB>DELTA (or a JSON object)\n", list_path.display())), "{err}");
+        assert!(err.ends_with("ndelta: 2 of 4 items failed (2 written; pass -f to overwrite on retry)\n"), "{err}");
+        assert!(expected[0].2.exists() && !expected[1].2.exists() && expected[2].2.exists());
+    }
+
+    #[test]
+    fn json_array_and_jsonl_histories_and_chained_dependencies() {
+        let dir = scratch("list-json-history-chain");
+        let noise = |seed: u64, len: usize| -> Vec<u8> {
+            let mut x = seed;
+            (0..len)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x >> 24) as u8
+                })
+                .collect()
+        };
+        let v1 = noise(1, 40_000);
+        let v2 = noise(2, 40_000);
+        let mut v3 = v1.clone();
+        v3.extend_from_slice(&v2);
+        v3.extend_from_slice(b"\nv3-extra\n");
+        let mut v4 = v2.clone();
+        v4.extend_from_slice(&v1);
+        v4.extend_from_slice(b"\nv4-extra\n");
+
+        let (p1, p2, p3, p4) = (dir.join("v1.bin"), dir.join("v2.bin"), dir.join("v3.bin"), dir.join("v4.bin"));
+        let (d2, d3, d4) = (dir.join("d2.nd"), dir.join("d3.nd"), dir.join("d4.nd"));
+        fs::write(&p1, &v1).unwrap();
+        fs::write(&p2, &v2).unwrap();
+        fs::write(&p3, &v3).unwrap();
+        fs::write(&p4, &v4).unwrap();
+
+        // Also an independent item with spaces/Unicode (and a tab on Unix, illegal on Win32).
+        let sp_base = dir.join("sp base.txt");
+        let sp_new = dir.join(if cfg!(unix) { "sp\tnew.txt" } else { "sp café.txt" });
+        let sp_delta = dir.join("sp delta.nd");
+        let sp_b = b"hello world\n".repeat(400);
+        let sp_n = [sp_b.clone(), b"extra line\n".to_vec()].concat();
+        fs::write(&sp_base, &sp_b).unwrap();
+        fs::write(&sp_new, &sp_n).unwrap();
+
+        // Pretty-printed JSON array mixing:
+        // - line 2: single-base pair writing d2 (encode) / v2 (decode)
+        // - line 3: history referencing {"delta": d2} -> depends on line 2 during encode!
+        // - line 4: full-file history [v1, v2, v3] -> depends on lines 2 & 3 during decode!
+        // - line 5: independent item with space/tab in path
+        let j = |path: &Path| {
+            let s = path.display().to_string();
+            let mut out = String::from("\"");
+            for ch in s.chars() {
+                match ch {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\t' => out.push_str("\\t"),
+                    c => out.push(c),
+                }
+            }
+            out.push('"');
+            out
+        };
+        let manifest = format!(
+            "[\n  {{\"base\": {}, \"new\": {}, \"delta\": {}}},\n  {{\"earlier\": [{}, {{\"delta\": {}}}], \"new\": {}, \"delta\": {}}},\n  {{\"earlier\": [{}, {}, {}], \"new\": {}, \"delta\": {}}},\n  {{\"base\": {}, \"new\": {}, \"delta\": {}}}\n]\n",
+            j(&p1), j(&p2), j(&d2),
+            j(&p1), j(&d2), j(&p3), j(&d3),
+            j(&p1), j(&p2), j(&p3), j(&p4), j(&d4),
+            j(&sp_base), j(&sp_new), j(&sp_delta),
+        );
+        let manifest_path = dir.join("batch.json");
+        fs::write(&manifest_path, &manifest).unwrap();
+
+        // Encode across 4 threads: line 3 automatically waits for line 2 to write d2.nd!
+        ok(&ndelta(&["encode", "--threads", "4", "--list", p(&manifest_path)]));
+        assert!(d2.exists() && d3.exists() && d4.exists() && sp_delta.exists());
+
+        // Remove all NEW files, then decode across 4 threads using the EXACT same batch.json:
+        // line 4 automatically waits for lines 2 & 3 to write v2.bin and v3.bin!
+        for path in [&p2, &p3, &p4, &sp_new] {
+            fs::remove_file(path).unwrap();
+        }
+        ok(&ndelta(&["decode", "--threads", "4", "--list", p(&manifest_path)]));
+        assert_eq!(fs::read(&p2).unwrap(), v2);
+        assert_eq!(fs::read(&p3).unwrap(), v3);
+        assert_eq!(fs::read(&p4).unwrap(), v4);
+        assert_eq!(fs::read(&sp_new).unwrap(), sp_n);
+
+        // Mixed TSV + JSONL in one file + failed producer skips dependent item cleanly.
+        let (x1, x2, xd) = (dir.join("x1"), dir.join("x2"), dir.join("xd.nd"));
+        fs::write(&x1, &sp_b).unwrap();
+        fs::write(&x2, &sp_n).unwrap();
+        let missing = dir.join("missing.bin");
+        let chain_out1 = dir.join("c1.nd");
+        let chain_out2 = dir.join("c2.nd");
+        let mixed = format!(
+            "{}\t{}\t{}\n{{\"earlier\":[{}, {{\"delta\":{}}}], \"new\":{}, \"delta\":{}}}\n{}\t{}\t{}\n",
+            missing.display(), p2.display(), chain_out1.display(),
+            j(&p1), j(&chain_out1), j(&p3), j(&chain_out2),
+            x1.display(), x2.display(), xd.display(),
+        );
+        let mixed_path = dir.join("mixed.list");
+        fs::write(&mixed_path, &mixed).unwrap();
+        let o = ndelta(&["encode", "--threads", "4", "--list", p(&mixed_path)]);
+        assert_eq!(o.status.code(), Some(1));
+        let err = stderr(&o);
+        assert!(err.contains(&format!("{}:1: {}: no such file\n", mixed_path.display(), missing.display())), "{err}");
+        assert!(err.contains(&format!("{}:2: skipped: depends on failed line 1 ('{}')\n", mixed_path.display(), chain_out1.display())), "{err}");
+        assert!(xd.exists(), "independent TSV line 3 still succeeded");
+        assert!(!chain_out1.exists() && !chain_out2.exists());
+    }
+
+    #[test]
+    fn war_dependencies_and_relative_vs_absolute_paths_stay_consistent() {
+        let dir = scratch("list-war-and-abs");
+        let x_old = b"original-X-content\n".repeat(400);
+        let x_new = b"overwritten-X-content\n".repeat(400);
+        let a_old = b"base-A-content\n".repeat(400);
+        let a_new = b"rebuilt-A-content\n".repeat(400);
+        let out2_want = [&a_new[..], &x_old[..], b"extra\n"].concat();
+
+        let (a_base, a_out, x_path, out2) = (dir.join("a_base"), dir.join("a_out"), dir.join("x"), dir.join("out2"));
+        let (da, d2, dx) = (dir.join("da.nd"), dir.join("d2.nd"), dir.join("dx.nd"));
+        fs::write(&a_base, &a_old).unwrap();
+        fs::write(&da, ndelta::encode(&a_old[..], &a_new)).unwrap();
+        fs::write(&d2, ndelta::encode(&[ndelta::Version::Data(&a_new[..]), ndelta::Version::Data(&x_old[..])][..], &out2_want).unwrap()).unwrap();
+        fs::write(&dx, ndelta::encode(&x_old[..], &x_new)).unwrap();
+
+        // 3-line WAR repro:
+        // Line 1 writes a_out (relative), Line 2 reads [abs(a_out), x] -> writes out2,
+        // Line 3 overwrites x -> must wait until Line 2 finishes reading original x!
+        let manifest = format!(
+            "[\n  {{\"base\": \"a_base\", \"new\": \"a_out\", \"delta\": \"da.nd\"}},\n  {{\"earlier\": [\"{}\", \"x\"], \"new\": \"out2\", \"delta\": \"d2.nd\"}},\n  {{\"base\": \"x\", \"new\": \"x\", \"delta\": \"dx.nd\"}}\n]\n",
+            a_out.display().to_string().replace('\\', "\\\\"),
+        );
+        let manifest_path = dir.join("war.json");
+        fs::write(&manifest_path, &manifest).unwrap();
+
+        for threads in ["1", "4"] {
+            fs::write(&x_path, &x_old).unwrap();
+            let _ = fs::remove_file(&a_out);
+            let _ = fs::remove_file(&out2);
+            let o = command().current_dir(&dir).args(["decode", "-f", "--threads", threads, "--list", "war.json"]).stdin(Stdio::null()).output().unwrap();
+            ok(&o);
+            assert_eq!(fs::read(&a_out).unwrap(), a_new, "threads={threads}: a_out");
+            assert_eq!(fs::read(&out2).unwrap(), out2_want, "threads={threads}: out2 read overwritten x!");
+            assert_eq!(fs::read(&x_path).unwrap(), x_new, "threads={threads}: x");
+        }
+    }
+
+    #[test]
+    fn info_decode_and_decode_json_ignore_unused_corrupt_intervening_delta() {
+        use super::info::json;
+        let dir = scratch("info-decode-unused-delta");
+        let v1 = b"version one content\n".repeat(400);
+        let v2 = b"version two content\n".repeat(400);
+        // v3 reverts exactly to v1 (only references 2 versions ago, ignoring v2).
+        let d3 = ndelta::encode(&[ndelta::Version::Data(&v1[..]), ndelta::Version::Data(&v2[..])][..], &v1).unwrap();
+        let (p1, bad_d2, p3, out) = (dir.join("v1"), dir.join("bad_d2.nd"), dir.join("d3.nd"), dir.join("out"));
+        fs::write(&p1, &v1).unwrap();
+        fs::write(&bad_d2, b"corrupt-unused-delta").unwrap();
+        fs::write(&p3, &d3).unwrap();
+        let o = ndelta(&["info", "--decode", p(&p1), "-d", p(&bad_d2), p(&p3)]);
+        ok(&o);
+        assert!(stdout(&o).contains(&format!("({} bytes)", thousands(v1.len() as u64))), "{}", stdout(&o));
+        let dec = ndelta(&["decode", "--json", p(&p1), "-d", p(&bad_d2), p(&p3), "-o", p(&out)]);
+        ok(&dec);
+        let v = json::parse(&stdout(&dec)).unwrap();
+        assert_eq!(v.get("base_bytes"), Some(&json::Value::Null), "{}", stdout(&dec));
+        assert_eq!(fs::read(&out).unwrap(), v1);
+    }
+
+    #[test]
+    fn malformed_json_array_aborts_before_writing_and_brackets_tsv_works() {
+        let dir = scratch("list-malformed-array");
+        let (b, n, d) = (dir.join("[]"), dir.join("{}"), dir.join("out.nd"));
+        fs::write(&b, b"base data\n".repeat(200)).unwrap();
+        fs::write(&n, b"new data\n".repeat(200)).unwrap();
+        // Literal `[]` and `{}` TSV paths work cleanly.
+        let tsv = dir.join("brackets.tsv");
+        fs::write(&tsv, "[]\t{}\tout.nd\n").unwrap();
+        let o = command().current_dir(&dir).args(["encode", "--list", "brackets.tsv"]).stdin(Stdio::null()).output().unwrap();
+        ok(&o);
+        assert!(d.exists());
+
+        // Malformed JSON array starting with `null` aborts before running any item.
+        let bad = dir.join("bad.json");
+        let never = dir.join("never.nd");
+        fs::write(&bad, format!("[\n  null\n  {{\"base\": \"[]\", \"new\": \"{{}}\", \"delta\": \"{}\"}}\n]\n", never.display().to_string().replace('\\', "\\\\"))).unwrap();
+        let o = command().current_dir(&dir).args(["encode", "--list", p(&bad)]).stdin(Stdio::null()).output().unwrap();
+        assert_eq!(o.status.code(), Some(1));
+        assert!(!never.exists(), "malformed JSON array must abort before writing any item");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_output_orders_subsequent_reader() {
+        let dir = scratch("list-dangling-symlink");
+        let base = b"hello dangling symlink\n".repeat(400);
+        let new = [base.clone(), b"extra\n".to_vec()].concat();
+        let (bp, np, real_d, out_p, link_d) = (dir.join("base"), dir.join("new"), dir.join("real.nd"), dir.join("rebuilt"), dir.join("link.nd"));
+        fs::write(&bp, &base).unwrap();
+        fs::write(&np, &new).unwrap();
+        std::os::unix::fs::symlink(&real_d, &link_d).unwrap();
+        // Line 1 writes through dangling `link.nd` -> creates `real.nd`; Line 2 reads `real.nd` as `-d` delta!
+        let manifest = dir.join("m.json");
+        fs::write(
+            &manifest,
+            format!(
+                "[\n  {{\"base\": \"{}\", \"new\": \"{}\", \"delta\": \"{}\"}},\n  {{\"earlier\": [\"{}\", {{\"delta\": \"{}\"}}], \"new\": \"{}\", \"delta\": \"{}\"}}\n]\n",
+                bp.display(), np.display(), link_d.display(),
+                bp.display(), real_d.display(), np.display(), out_p.display(),
+            ),
+        )
+        .unwrap();
+        ok(&ndelta(&["encode", "--threads", "4", "--list", p(&manifest)]));
+        assert!(real_d.exists() && out_p.exists());
+    }
+
+    #[test]
+    fn minified_json_array_reports_distinct_item_numbers() {
+        use super::info::json;
+        let dir = scratch("list-minified-array");
+        let m = dir.join("min.json");
+        fs::write(&m, r#"[{"base":"missing1","new":"o1","delta":"d1"},{"base":"missing2","new":"o2","delta":"d2"}]"#).unwrap();
+        let o = ndelta(&["decode", "--json", "--list", p(&m)]);
+        assert_eq!(o.status.code(), Some(1));
+        let v = json::parse(&stdout(&o)).unwrap();
+        let Some(json::Value::Array(failed)) = v.get("failed") else { panic!("{}", stdout(&o)) };
+        assert_eq!(failed.len(), 2);
+        assert_eq!(failed[0].get("item"), Some(&json::Value::Number(1.0)));
+        assert_eq!(failed[1].get("item"), Some(&json::Value::Number(2.0)));
     }
 }
 
@@ -1483,12 +1838,12 @@ mod review {
         let history = [ndelta::Version::Data(&v[0][..]), ndelta::Version::Delta(&fs::read(&d1).unwrap()[..])];
         let d2 = dir.join("d2");
         fs::write(&d2, ndelta::encode(&history[..], &v[2]).unwrap()).unwrap();
-        let o = ndelta(&["info", p(&v0), "-d", p(&d1), p(&d2)]);
+        let o = ndelta(&["info", "--decode", p(&v0), "-d", p(&d1), p(&d2)]);
         ok(&o);
         let out = stdout(&o);
         assert!(out.contains("delta     ") && out.contains(&format!("({} bytes)", thousands(v[2].len() as u64))) && out.contains("\nformat    ") && out.contains("\nrequires  "), "{out}");
         assert!(!out.contains("0 earlier versions"), "{out}");
-        let o = ndelta(&["info", "--json", p(&v0), "-d", p(&d1), p(&d2)]);
+        let o = ndelta(&["info", "--decode", "--json", p(&v0), "-d", p(&d1), p(&d2)]);
         ok(&o);
         assert!(stdout(&o).contains(&format!("\"rebuilds_bytes\":{}", v[2].len())), "{}", stdout(&o));
     }

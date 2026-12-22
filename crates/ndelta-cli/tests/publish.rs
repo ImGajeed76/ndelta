@@ -229,7 +229,7 @@ fn a_file_named_dash_is_stdin_on_the_command_line_only() {
     let expected = delta(&dir, &new);
     fs::copy(dir.join("base"), dir.join("-")).unwrap();
     fs::write(dir.join("delta"), &expected).unwrap();
-    fs::write(dir.join("list"), "-\tdelta\tlocked/out\n").unwrap();
+    fs::write(dir.join("list"), "-\tlocked/out\tdelta\n").unwrap();
     let locked = dir.join("locked");
     fs::create_dir(&locked).unwrap();
     fs::write(locked.join("out"), b"old").unwrap();
@@ -304,7 +304,7 @@ fn list_outputs_named_as_temporary_files_keep_their_data() {
     // Every other item named as the temporary file of the item before it would be (one a
     // temporary file each, numbered from 0 in the order the items start).
     let outputs: Vec<String> = (0..items).map(|i| if i % 2 == 0 { format!("out{i}") } else { format!(".ndelta-{}-{}.tmp", run.id(), i - 1) }).collect();
-    let list: Vec<String> = outputs.iter().enumerate().map(|(i, out)| format!("base\tdelta{i}\t{out}\n")).collect();
+    let list: Vec<String> = outputs.iter().enumerate().map(|(i, out)| format!("base\t{out}\tdelta{i}\n")).collect();
     run.stdin.take().unwrap().write_all(list.concat().as_bytes()).unwrap();
     let o = run.wait_with_output().unwrap();
     let wrong: Vec<&String> = outputs.iter().zip(&news).filter(|(out, new)| fs::read(dir.join(out)).ok().as_ref() != Some(*new)).map(|(out, _)| out).collect();
@@ -351,7 +351,7 @@ fn list_outputs_linked_to_temporary_names_keep_their_data() {
     for i in (1..items).step_by(2) {
         std::os::unix::fs::symlink(format!(".ndelta-{}-{}.tmp", run.id(), i - 1), dir.join(format!("link{i}"))).unwrap();
     }
-    let list: Vec<String> = outputs.iter().enumerate().map(|(i, out)| format!("base\tdelta{i}\t{out}\n")).collect();
+    let list: Vec<String> = outputs.iter().enumerate().map(|(i, out)| format!("base\t{out}\tdelta{i}\n")).collect();
     run.stdin.take().unwrap().write_all(list.concat().as_bytes()).unwrap();
     let o = run.wait_with_output().unwrap();
     let wrong: Vec<&String> = outputs.iter().zip(&news).filter(|(out, new)| fs::read(dir.join(out)).ok().as_ref() != Some(*new)).map(|(out, _)| out).collect();

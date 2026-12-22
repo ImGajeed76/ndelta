@@ -72,11 +72,11 @@ The decoder does not need to know the level.
   inputs. Without `-o` the output goes to stdout, which is refused when stdout is a terminal;
   `-o -` writes to stdout anyway.
 - **An existing file is not replaced silently** (since 2026-11, as gzip and zstd do). At a
-  terminal the tool asks (`'x' exists; overwrite? [y/N]`); elsewhere it refuses with exit status
-  1 and the hint to add `-f`. `-f`/`--force` replaces without asking, also an input: `ndelta
-  decode -f a.txt patch -o a.txt` updates `a.txt` in place safely. **Scripts that overwrite their
-  outputs need `-f`** (or remove the file first). `--list` items and `-o -` are unaffected. Nothing
-  ever prompts when stdin is not a terminal.
+  terminal the tool asks (`'x' already exists. Overwrite? [y/N]`); elsewhere (and for `--list`
+  items) it refuses with exit status 1 and the hint to add `-f`. `-f`/`--force` replaces without
+  asking, also an input: `ndelta decode -f a.txt patch -o a.txt` updates `a.txt` in place safely.
+  **Scripts and `--list` runs that overwrite existing outputs need `-f`** (or remove the file
+  first). `-o -` is unaffected. Nothing ever prompts when stdin is not a terminal.
 - **stdin and stdout.** DELTA (decode) or NEW (encode) may be `-` to read it from stdin; BASE is
   always a file. A reader that closes stdout early (`| head`) ends the run quietly.
 - **Exit status:** 0 done, 1 failed (an input, the delta or the output), 2 usage error. Usage
@@ -122,9 +122,9 @@ Commands:
 Examples:
   ndelta encode old.txt new.txt -o patch.nd   # default level -3 (-0 to -6)
   ndelta decode old.txt patch.nd -o new.txt   # rebuild new.txt
-  ndelta decode --list items.txt              # batch-decode a TSV list
+  ndelta decode --list items.txt              # batch from a list (also encode)
 
-History: All commands accept EARLIER... versions oldest first in place of BASE.
+History: Pass multiple earlier versions in place of BASE (oldest first).
 
 Environment: NO_COLOR, NDELTA_COLOR, NDELTA_THREADS, NDELTA_LOG=debug (flags
 override env).
@@ -139,6 +139,7 @@ Run 'ndelta <command> --help' for command options.
 ```text
 Usage: ndelta encode [options] BASE NEW [-o DELTA]
        ndelta encode [options] EARLIER... NEW [-o DELTA]
+       ndelta encode [options] --list FILE
 
 Create a delta from BASE to NEW, or after a version history.
 
@@ -146,6 +147,7 @@ Examples:
   ndelta encode old.txt new.txt -o patch.nd       # default level -3
   ndelta encode -5 v1.tar v2.tar -o v2.nd         # smaller, slower encode
   ndelta encode v1.txt -d v2.nd v3.txt -o v3.nd   # from version history
+  ndelta encode --list items.txt                  # batch from TSV/JSON
   ndelta encode old.bin - -o patch.nd < new.bin   # read NEW from stdin
 
 Levels (-0 to -6, or --level N):
@@ -160,25 +162,25 @@ Levels (-0 to -6, or --level N):
 History: Pass EARLIER versions oldest first (each a full file, or -d DELTA).
 
 Options:
-  -o PATH         write output to PATH atomically (- for stdout; default when
-                  redirected)
+  -o PATH         write output atomically to PATH (- or piped: stdout)
   -f, --force     overwrite existing output without asking (required to
-                  overwrite when not in a terminal)
+                  overwrite when not in a terminal, and for --list)
   -d DELTA        pass an earlier version as a delta instead of a full file
   --check         append a 5-byte integrity check verified on decode
   --threads N     use up to N threads (default: all cores; output is identical
                   for any N)
+  --list FILE     batch-encode from a TSV (BASE<TAB>NEW<TAB>DELTA) or
+                  JSON/JSONL manifest (FILE or -); requires -f to overwrite
   --stream        encode NEW in bounded-memory windows for huge files (NEW must
                   be a regular file)
   --json          print a JSON summary on stdout, including errors (requires -o
-                  PATH)
+                  PATH, except with --list)
   -q              suppress summary, progress, and notes
   -v              print summary even when stderr is not a terminal (-vv for
                   debug trace)
   --color WHEN    color output: always, never, or auto (default: auto)
   -h, --help      show this help
-  --help-all      show tuning flags, history limits, feature switches, and
-                  --limit
+  --help-all      show tuning, history limits, feature switches, and --limit
 
 Exit status: 0 ok, 1 error (input, delta, or output), 2 usage error.
 ```
@@ -195,15 +197,14 @@ Rebuild NEW from BASE and DELTA, or after a version history.
 Examples:
   ndelta decode old.txt patch.nd -o new.txt
   ndelta decode v1.txt -d v2.nd v3.nd -o v3.txt   # from version history
-  ndelta decode --list items.txt                  # batch-decode a TSV list
+  ndelta decode --list items.txt                  # batch from TSV/JSON
   ndelta decode old.bin - -o new.bin < patch.nd   # read DELTA from stdin
 
 History: Pass EARLIER versions oldest first (each a full file, or -d DELTA).
 Only versions referenced by DELTA are rebuilt; run 'ndelta info' to check.
 
 Options:
-  -o PATH             write output to PATH atomically (- for stdout; default
-                      when redirected)
+  -o PATH             write output atomically to PATH (- or piped: stdout)
   -f, --force         overwrite existing output without asking (required to
                       overwrite when not in a terminal, and for --list)
   -d DELTA            pass an earlier version as a delta instead of a full file
@@ -212,10 +213,10 @@ Options:
                       KiB..TiB; default: unlimited)
   --max-memory SIZE   cap extra decode memory to SIZE (K/M/G/T; default:
                       unlimited; pair with --max-output for untrusted deltas)
-  --list FILE         batch-decode BASE<TAB>DELTA<TAB>OUT lines (FILE or -);
-                      requires -f to overwrite existing outputs
+  --list FILE         batch-decode from a TSV (BASE<TAB>NEW<TAB>DELTA) or
+                      JSON/JSONL manifest (FILE or -); requires -f to overwrite
   --json              print a JSON summary on stdout, including errors
-                      (requires -o PATH)
+                      (requires -o PATH, except with --list)
   -q                  suppress summary, progress, and notes
   -v                  print summary even when stderr is not a terminal (-vv for
                       debug trace)
@@ -229,27 +230,31 @@ Exit status: 0 ok, 1 error (input, delta, or output), 2 usage error.
 <!-- help info -->
 ```text
 Usage: ndelta info [options] BASE DELTA
-       ndelta info [options] EARLIER... DELTA
+       ndelta info --decode [options] EARLIER... DELTA
 
-Show the size DELTA rebuilds, its format, and what a decoder needs.
+Show the size DELTA rebuilds, its format, and what a decoder needs. Fast and
+header-only by default; pass --decode to decode a history.
 
 Examples:
   ndelta info old.txt patch.nd
-  ndelta info --json old.txt patch.nd   # one JSON object, for scripts
-  ndelta info v1.txt -d v2.nd v3.nd     # inspect after a history
+  ndelta info --json old.txt patch.nd          # one JSON object, for scripts
+  ndelta info --decode v1.txt -d v2.nd v3.nd   # decode history for exact size
 
 Options:
-  -d DELTA            pass an earlier version as a delta instead of a full file
-  --threads N         use up to N threads when inspecting a history (default:
-                      auto, up to all cores)
-  --max-output SIZE   refuse deltas rebuilding more than SIZE when inspecting a
-                      history (K/M/G/T; default: unlimited)
-  --max-memory SIZE   cap extra decode memory to SIZE when inspecting a history
-                      (K/M/G/T; default: unlimited)
+  --decode            decode DELTA (and earlier versions) to compute exact
+                      rebuilt size
   --json              print one JSON object on stdout, including errors
   -vv                 print debug trace on stderr (same as NDELTA_LOG=debug)
   --color WHEN        color output: always, never, or auto (default: auto)
   -h, --help          show this help
+
+With --decode:
+  -d DELTA            pass an earlier version as a delta instead of a full file
+  --threads N         use up to N threads (default: auto, up to all cores)
+  --max-output SIZE   refuse deltas rebuilding more than SIZE (K/M/G/T;
+                      default: unlimited)
+  --max-memory SIZE   cap extra decode memory to SIZE (K/M/G/T; default:
+                      unlimited)
 
 Exit status: 0 ok, 1 error (input or delta), 2 usage error.
 ```
@@ -260,15 +265,26 @@ Exit status: 0 ok, 1 error (input or delta), 2 usage error.
 ### Many deltas in one process
 
 ```
-ndelta decode --list items.txt      # one BASE<TAB>DELTA<TAB>OUT per line, or --list - for stdin
+ndelta encode --list items.txt      # TSV (BASE<TAB>NEW<TAB>DELTA) or JSON/JSONL, or --list - for stdin
+ndelta decode --list items.txt      # exact same manifest: reads BASE/earlier + DELTA, writes NEW
 ```
 
-For small files, most of a process's time goes on starting it. `--list` decodes every item with
-`--threads N` workers (default: one per core), and each worker reuses one decoder. An updater or
-sync tool applying many per-file deltas saves most of that cost: for 50 deltas of 10–50 KB text,
-each item takes a sixth of the cycles. Every item is tried. Each failure is reported on stderr as
-`LINE: PATH: ERROR` and that item's output is not written. The exit status is 1 if any item
-failed.
+For small files, most of a process's time goes on starting it and setting up encoder/decoder
+tables. `--list` processes every item with `--threads N` workers (default: one per core), each
+reusing one `Encoder` or `Decoder`. Simple manifests can be plain TSV (`BASE<TAB>NEW<TAB>DELTA`);
+for multi-version histories, `-d` delta entries, or paths with tabs, use JSONL (one object per
+line) or a JSON array:
+
+```json
+{"base": "a_v1.bin", "new": "a_v2.bin", "delta": "a_d2.nd"}
+{"earlier": ["b_v1.bin", {"delta": "b_d2.nd"}], "new": "b_v3.bin", "delta": "b_d3.nd"}
+```
+
+Both `encode --list` and `decode --list` take the exact same manifest so it needs no rewriting
+between encoding and decoding. Independent items run in parallel across all cores; if a later
+item reads an earlier item's output, it waits automatically. Existing outputs are refused unless
+`-f` is passed. Every item is tried; each failure is reported on stderr as `LIST:LINE: ERROR` and
+that item's output is not written. The exit status is 1 if any item failed.
 
 ### Histories
 

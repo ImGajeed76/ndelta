@@ -90,11 +90,11 @@ ndelta info handbook-v1.tar.gz handbook-tar-l3.nd
 
 !!! output
     ```text
-    delta     222 bytes
-    rebuilds  1,644 bytes
+    delta     222 B
+    rebuilds  1.6 KiB (1,644 bytes)
     check     none
-    coded as  archives and compressed streams, expanded
-    needs     the base alone; the optional parts containers (cargo features)
+    format    containers (expanded archives/streams)
+    requires  base file; features: containers
     ```
 
 With `containers` disabled:
@@ -105,9 +105,9 @@ ndelta info handbook-v1.tar.gz handbook-nocont.nd
 
 !!! output
     ```text
-    delta     1,599 bytes
-    rebuilds  1,644 bytes
+    delta     1.6 KiB (1,599 bytes)
+    rebuilds  1.6 KiB (1,644 bytes)
     check     none
-    coded as  copies and literals, in separate streams
-    needs     the base alone; no optional parts
+    format    copies and literals
+    requires  base file only
     ```
