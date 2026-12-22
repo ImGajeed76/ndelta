@@ -55,7 +55,7 @@ All public items are exported at the crate root (`ndelta::*`). `ndelta` is pure 
 | --- | --- | --- |
 | Simple in-memory encode or decode | `ndelta::encode`, `ndelta::decode` | [Functions](./rust/functions.md#one-shot-encoding-and-decoding) |
 | Custom level, `--check`, or untrusted caps | `ndelta::encode_with`, `ndelta::decode_with` | [Functions](./rust/functions.md#one-shot-encoding-and-decoding) |
-| Avoid copying huge binaries during filter passes | `ndelta::encode_with_mut`, `ndelta::decode_stream_mut` | [Functions](./rust/functions.md#one-shot-encoding-and-decoding) |
+| Avoid copying huge binaries during filter passes | `ndelta::encode_with_mut`, `ndelta::decode_stream_mut` | [Functions](./rust/functions.md#one-shot-encoding-and-decoding) / [Streaming](./rust/functions.md#streaming-std-feature) |
 | High-throughput loop over many small files | `Encoder::encode_into`, `Decoder::decode_into` | [Functions](./rust/functions.md#encoder-and-decoder) |
 | Multi-gigabyte files with bounded RAM (`std`) | `ndelta::encode_stream`, `ndelta::decode_stream` | [Functions](./rust/functions.md#streaming-std-feature) |
 | Encode or decode a slice of older versions | `&[Version]` passed to `encode` / `decode` | [Histories](./rust/histories.md#version) |

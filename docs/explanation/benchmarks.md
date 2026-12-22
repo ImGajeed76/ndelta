@@ -58,7 +58,7 @@ The tables and figures below report **Milestone 16** (2026-11-09, `ndelta` commi
 
 Full `c` (size ratio) / `s` encode / `s` decode table:
 
-| Group (pairs) | Level 1 (`c` / `s` enc / `s` dec) | Level 3 (`c` / `s` enc / `s` dec) | Level 5 (`c` / `s` enc / `s` dec) |
+| Group (pairs) | Level 1 | Level 3 | Level 5 |
 | --- | --- | --- | --- |
 | Data (368) | 1.18 / 1.07 / 1.24 | 0.91 / 0.34 / 1.19 | 0.79 / 0.04 / 0.70 |
 | Documents (320) | 1.18 / 1.03 / 1.15 | 1.00 / 0.36 / 1.09 | 0.90 / 0.14 / 0.67 |

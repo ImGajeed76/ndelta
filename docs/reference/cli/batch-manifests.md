@@ -37,7 +37,7 @@ Both `ndelta encode --list FILE` and `ndelta decode --list FILE` read the exact 
 - **Top-level JSON array:** If the first non-empty line begins with a JSON array (`[ ... ]`), the entire manifest is parsed as one JSON array of item objects. Broken top-level JSON syntax aborts the run before executing any item.
 - **Line mode (TSV and JSONL):** Otherwise, the manifest is parsed line by line. Empty lines are skipped, and TSV rows and JSON objects can be freely mixed in the same file.
 
-!!! tip "Escaping TSV filenames starting with `[` or `{`"
+!!! tip "Escaping TSV filenames starting with brackets or braces"
     If a literal TSV `BASE` path starts with `[` or `{` (such as `{"...`, `[]`, or `{}`), prefix it with `./` so it is never mistaken for JSON.
 
 ## TSV format (simple pairs)
@@ -67,7 +67,11 @@ Use JSON objects for multi-version histories, earlier `-d` deltas, mixed batches
 ### History object
 
 ```json
-{"earlier": ["v1.bin", {"delta": "d2.nd"}], "new": "v3.bin", "delta": "d3.nd"}
+{
+  "earlier": ["v1.bin", {"delta": "d2.nd"}],
+  "new": "v3.bin",
+  "delta": "d3.nd"
+}
 ```
 
 ### Schema fields

@@ -26,7 +26,7 @@ docolin:
 
 # Use ndelta in scripts and pipelines
 
-`ndelta` behaves predictably when run from CI jobs, build scripts, or shell pipelines: it never waits on an interactive prompt, disables ANSI color on pipes by default, and never reads hidden config files.
+`ndelta` behaves predictably in CI jobs, build scripts, and shell pipelines: when stdin or stderr is not a terminal, it never waits on an interactive prompt, disables ANSI color by default, and never reads hidden config files. Pass `-f` whenever a script intends to overwrite an existing file unattended.
 
 The examples below use `handbook-v1.md` and `handbook-v2.md` from [Quickstart](../quickstart.md).
 
@@ -71,7 +71,7 @@ The examples below use `handbook-v1.md` and `handbook-v2.md` from [Quickstart](.
 
 ## 1. Overwrite outputs safely with `-f`
 
-In an interactive terminal, `ndelta` asks before replacing an existing file. When stdin is not a terminal, it refuses immediately with exit code `1` so scripts never hang waiting for input.
+In an interactive terminal (when both stdin and stderr are TTYs and no input is `-`), `ndelta` asks before replacing an existing file. Otherwise it refuses immediately with exit code `1` so non-interactive scripts never hang waiting for input.
 
 Pass `-f` (`--force`) when your script intends to replace an existing target:
 
@@ -86,7 +86,7 @@ By default, `ndelta` writes to a temporary file in the same directory and rename
 
 ## 2. Stream through stdin and stdout
 
-`BASE` must always be a regular file on disk so `ndelta` can read and index it randomly. Both `NEW` (on `encode`) and `DELTA` (on `decode` and `info`) accept `-` to read from stdin.
+`BASE` cannot be `-` (stdin), though regular files, named pipes, and process substitutions (`<(cmd)`) all work. Both `NEW` (on `encode`, without `--stream`) and `DELTA` (on `decode` and `info`) accept `-` to read from stdin.
 
 When stdout is piped or redirected, you can omit `-o` (or pass `-o -`) to stream the output directly. `ndelta` refuses to dump raw binary output to an interactive terminal.
 
@@ -100,7 +100,7 @@ The first command reads `NEW` from stdin (`-`) and writes the delta to the pipe 
 
 ## 3. Parse structured output with `--json`
 
-Pass `--json` to `encode`, `decode`, or `info` to get one JSON object on stdout. Errors are also printed as JSON on stdout instead of plain text on stderr, so a caller only needs to parse one stream.
+Pass `--json` to `encode`, `decode`, or `info` to get one compact JSON object on stdout (the examples below are pretty-printed for readability). Errors are also printed as JSON on stdout instead of plain text on stderr, so a caller only needs to parse one stream.
 
 For single-file `encode` and `decode`, `--json` requires `-o PATH` pointing to a real file so the JSON report never collides with raw binary bytes on stdout (`--list --json` prints `items` and `failed` without `-o`).
 
@@ -110,7 +110,15 @@ ndelta encode --json -f handbook-v1.md handbook-v2.md -o v2.nd
 
 !!! output
     ```json
-    {"output":"v2.nd","base_bytes":404,"new_bytes":414,"delta_bytes":16,"ratio":0.038647,"seconds":0.000516,"level":3}
+    {
+      "output": "v2.nd",
+      "base_bytes": 404,
+      "new_bytes": 414,
+      "delta_bytes": 16,
+      "ratio": 0.038647,
+      "seconds": 0.000516,
+      "level": 3
+    }
     ```
 
 Because stdout is a single JSON object, tools like `jq` can pull fields directly into shell variables or CI logs:
@@ -130,7 +138,14 @@ ndelta info --json handbook-v1.md v2.nd
 
 !!! output
     ```json
-    {"delta_bytes":16,"rebuilds_bytes":414,"checked":false,"layers":["fast layout"],"features":[],"versions_needed":1}
+    {
+      "delta_bytes": 16,
+      "rebuilds_bytes": 414,
+      "checked": false,
+      "layers": ["fast layout"],
+      "features": [],
+      "versions_needed": 1
+    }
     ```
 
 When a `--json` command fails, it writes one error object to stdout before exiting. Runtime errors exit `1`:

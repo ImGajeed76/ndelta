@@ -157,9 +157,12 @@ Command-line flags always override environment variables, and `ndelta` never rea
 
 Color precedence from highest to lowest:
 
-```text
---json (always off) > --color > NDELTA_COLOR > NO_COLOR > CLICOLOR_FORCE > TTY and TERM != dumb
-```
+1. `--json` (always off)
+2. `--color`
+3. `NDELTA_COLOR`
+4. `NO_COLOR`
+5. `CLICOLOR_FORCE`
+6. Terminal detection (stderr is a TTY and `TERM != dumb`)
 
 ## Exit status
 

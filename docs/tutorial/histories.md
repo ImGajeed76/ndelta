@@ -11,6 +11,7 @@ docolin:
   type: tutorial
   applies_to:
     - ndelta >= 0.1
+    - rust >= 1.92
   language: en
   difficulty: intermediate
   time_estimate: 10m
@@ -32,7 +33,7 @@ Pass earlier versions (files or deltas) to `ndelta`; the encoder considers the v
 flowchart LR
     v1["v1.md\nRunbooks"] --> v2["v2.md\nRunbooks (edited)"]
     v2 --> v3["v3.md\nPostmortem template"]
-    v3 -. "copies template" .-> v4["v4.md\nTemplate + Runbooks (12 B delta)"]
+    v3 -. "copies template" .-> v4["v4.md\nTemplate + Runbooks\n(12 B delta)"]
     v2 -. "copies runbooks" .-> v4
 ```
 
@@ -394,12 +395,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(rebuilt, vec![v1.clone(), v2.clone(), v3.clone(), v4.clone()]);
     println!("rebuilt {} versions identically", rebuilt.len());
 
-    let history = [Version::Data(&v1), Version::Delta(&deltas[1]), Version::Delta(&deltas[2])];
-    let mut resumed = Chain::after(&history, Options::level(3), DecodeOptions::new())?; // (3)!
+    let history = [
+        Version::Data(&v1),
+        Version::Delta(&deltas[1]),
+        Version::Delta(&deltas[2]),
+    ];
+    let dec = DecodeOptions::new();
+    let mut resumed = Chain::after(&history, Options::level(3), dec)?; // (3)!
     let v4_again = resumed.push(&v4);
     assert_eq!(v4_again, deltas[3]);
     assert_eq!(ndelta::decode(&history, &deltas[3])?, v4); // (4)!
-    println!("resumed Chain::after wrote identical {}-byte v4 delta", v4_again.len());
+    println!(
+        "resumed Chain::after wrote identical {}-byte v4 delta",
+        v4_again.len()
+    );
     Ok(())
 }
 ```
@@ -408,6 +417,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 2. Decoding ignores encode levels; `Options` here only sizes how many earlier versions the reader retains.
 3. Rebuilds only the retained versions once to resume encoding from a stored snapshot + deltas (`Version::Delta(&deltas[0])` also works).
 4. One-shot random-access decode against a stored slice without constructing a `Chain`.
+
+Run `cargo run --quiet`:
 
 !!! output
     ![Terminal output of cargo run --quiet showing v1 to v4 delta sizes (269, 8, 135, 12 bytes), 4 versions rebuilt identically, and Chain::after matching 12-byte v4 delta](../assets/terminal/histories-rust-light.png){ .light-only }

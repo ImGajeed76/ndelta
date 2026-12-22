@@ -72,17 +72,31 @@ ndelta decode -f --list batch/items.txt
 
 ## 2. Histories and chained items with JSON
 
-When a batch includes multi-version histories, earlier `-d` deltas, or filenames containing tabs, use JSONL (one object per line, which can also be mixed with TSV lines) or a JSON array. Add a third chapter-1 version and write `batch/manifest.jsonl`:
+When a batch includes multi-version histories, earlier `-d` deltas, or filenames containing tabs, use a JSON array or JSONL (one object per line, which can also be mixed with TSV lines). Add a third chapter-1 version and write `batch/manifest.json`:
 
 ```bash
 printf 'v3 chapter 1\n' > batch/ch1-v3.md
-cat <<'EOF' > batch/manifest.jsonl
-{"base": "batch/ch1-v1.md", "new": "batch/ch1-v2.md", "delta": "batch/ch1.nd"}
-{"earlier": ["batch/ch1-v1.md", {"delta": "batch/ch1.nd"}], "new": "batch/ch1-v3.md", "delta": "batch/ch1-v3.nd"}
-{"base": "batch/ch2-v1.md", "new": "batch/ch2-v2.md", "delta": "batch/ch2.nd"}
+cat <<'EOF' > batch/manifest.json
+[
+  {
+    "base": "batch/ch1-v1.md",
+    "new": "batch/ch1-v2.md",
+    "delta": "batch/ch1.nd"
+  },
+  {
+    "earlier": ["batch/ch1-v1.md", {"delta": "batch/ch1.nd"}],
+    "new": "batch/ch1-v3.md",
+    "delta": "batch/ch1-v3.nd"
+  },
+  {
+    "base": "batch/ch2-v1.md",
+    "new": "batch/ch2-v2.md",
+    "delta": "batch/ch2.nd"
+  }
+]
 EOF
 
-ndelta encode -f --list batch/manifest.jsonl
+ndelta encode -f --list batch/manifest.json
 ```
 
 `ndelta` inspects every item's inputs and outputs before starting workers. Independent items run in parallel across all cores, while any item that reads an earlier item's output waits automatically for its producer to finish (for `encode --list` above, item 2 waits for `ch1.nd`; on `decode --list`, `ch1.nd` is already an input on disk):

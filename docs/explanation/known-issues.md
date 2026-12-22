@@ -28,8 +28,6 @@ docolin:
 
 `ndelta` is currently `0.1.0` pre-release: installation is git-only (not on crates.io yet), and CLI flags or Rust library APIs may still change between minor versions (the version 1 wire format itself is frozen; see [Delta format](../reference/format.md)).
 
-Below are the practical caveats that are easiest to run into.
-
 ## `zstd` and `xz` framing limits
 
 - **`zstd` expansion** only targets frames written from a pipe (omitting a content size in the frame header, as `makepkg`, `tar --zstd`, and `zstd < file` do) at levels `3`-`4` or `16`-`21` (with `--zstd-high` / `-6`). Standalone file commands like `zstd file.tar` embed a content size and are not expanded.

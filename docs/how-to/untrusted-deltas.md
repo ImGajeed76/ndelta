@@ -78,11 +78,13 @@ By default, both output size and the decoder's memory are unlimited. For untrust
   - **8 MiB per thread** (or **64 MiB per thread** when decoding `-6` context-mixing deltas),
   - **the rebuilt output** (`--max-output`), and
   - **about 3× what archives inside your `BASE` expand to** plus per-byte layer tables.
+
   See [`DecodeOptions::max_memory`](../reference/rust/options.md#peak-heap-accounting) for the exact peak-heap formula and worst-case terms.
 
 === "CLI"
     ```bash
-    ndelta decode --max-output 200 --max-memory 4M handbook-v1.md v2.nd -o rebuilt-small.md
+    ndelta decode --max-output 200 --max-memory 4M \
+      handbook-v1.md v2.nd -o rebuilt-small.md
     ```
 
     !!! output "Expected error" { type=warning }

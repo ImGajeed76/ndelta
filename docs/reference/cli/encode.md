@@ -38,7 +38,7 @@ ndelta encode [options] --list FILE
 
 Pass `-0` through `-6` or `--level N` (default `-3`). Decoders do not need to know which level was used; output bytes are deterministic across platforms and `--threads` counts. See [Choose a compression level](../../how-to/choose-a-level.md) for benchmark guidance.
 
-| Level | Coder & parser | Default layers | Default `--max-slowdown` |
+| Level | Coder & parser | Default layers | Slowdown cap |
 | --- | --- | --- | --- |
 | `-0` | Raw literals and varint copies (no entropy coding) | None | - |
 | `-1` | Greedy parse + fast tANS | `jvm` (bare `.dex`) | `125` |
@@ -52,7 +52,7 @@ Pass `-0` through `-6` or `--level N` (default `-3`). Decoders do not need to kn
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `-o PATH` | stdout (non-TTY) | Write delta atomically to `PATH` (`-` forces stdout even on a TTY). |
+| `-o PATH` | stdout | Write delta atomically to `PATH` (default when stdout is non-TTY; `-` forces stdout even on a TTY). |
 | `-f`, `--force` | off | Overwrite existing output without prompting. Required to overwrite non-interactively and with `--list`. |
 | `-d DELTA` | - | Pass an earlier history version as a delta rebuilt from preceding entries. Repeatable. |
 | `--check` | off | Append a 4-byte XXH64-low32 integrity checksum (5 bytes on the wire including tag) verified automatically on decode. |
@@ -70,7 +70,7 @@ Pass `-0` through `-6` or `--level N` (default `-3`). Decoders do not need to kn
 | `--words` | off (on at `-5`, `-6`) | Enable base-vocabulary text rewriting at `-1` through `-4` where it shrinks output. |
 | `--zstd-after` | off (on at `-2`) | From `-1` up, code mostly new binary data (such as fonts with new outlines) as one `zstd` frame after the base where clearly smaller (up to `zstd-after-max`). |
 | `--big-streams` | off | Raise compressed-stream expansion limits from 256 MiB per stream / 1 GiB total to 4 GiB / 4 GiB total (32-bit stays 256 MiB), using a few× plain size in encode and decode RAM. Bypasses `archive-stream-from`. |
-| `--max-slowdown PCT\|none` | `-1`..`-3`: `125`, `-4`: `150`, `-5`: `400`, `-6`: `1000` | Pick a smaller coding only if its modelled decode time stays within `PCT`% of the fastest candidate (`100`-`65535`, or lowercase `none` for no cap). Levels 1-3 still price slower codings against size; for size first, use `-5` or `-6` with `none`. Does not limit archive expansion, the font layer, or `-6` binary context mixing. |
+| `--max-slowdown PCT\|none` | by level | Pick a smaller coding only if its modelled decode time stays within `PCT`% of the fastest candidate (`-1`..`-3`: `125`, `-4`: `150`, `-5`: `400`, `-6`: `1000`; `100`-`65535`, or lowercase `none` for no cap). Levels 1-3 still price slower codings against size; for size first, use `-5` or `-6` with `none`. Does not limit archive expansion, the font layer, or `-6` binary context mixing. |
 | `--limit NAME=VALUE` | defaults | Raise, lower, or remove (`none` where allowed) one of the 15 advanced encoder limits; repeatable (`-vv` logs active overrides). See [Limits](../limits.md). |
 
 ## History bounds

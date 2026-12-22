@@ -45,10 +45,15 @@ Returned by `inspect` and `inspect_delta`. Derives `Clone`, `Debug`, `PartialEq`
 ```rust
 #[non_exhaustive]
 pub struct Info {
-    pub output_len: Option<usize>,   // None if history is needed, feature is missing, or base_len omitted on base-relative delta
-    pub versions_needed: usize,      // 1 for single-base, N for history deltas
-    pub checked: bool,               // true if delta carries a 4-byte integrity checksum (5 bytes with tag)
-    pub features: Vec<&'static str>, // outer header Cargo features required (outermost first)
+    /// None if history is needed, a feature is missing, or base_len was omitted
+    /// on a base-relative delta.
+    pub output_len: Option<usize>,
+    /// 1 for single-base deltas, N for multi-version history deltas.
+    pub versions_needed: usize,
+    /// True if the delta carries a 4-byte integrity checksum (5 bytes with tag).
+    pub checked: bool,
+    /// Outer header Cargo features required (outermost first).
+    pub features: Vec<&'static str>,
 }
 ```
 

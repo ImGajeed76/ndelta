@@ -107,15 +107,16 @@ ndelta --version | -V
         ndelta completions bash > ~/.local/share/bash-completion/completions/ndelta
         ```
 
-        Open a new shell (or `source ~/.local/share/bash-completion/completions/ndelta`) to activate.
+        Automatic loading requires the `bash-completion` package. Otherwise, add `source ~/.local/share/bash-completion/completions/ndelta` to `~/.bashrc`.
 
     === "Zsh"
+        Add this line after `autoload -Uz compinit && compinit` in `~/.zshrc`:
+
         ```bash
-        mkdir -p ~/.zfunc
-        ndelta completions zsh > ~/.zfunc/_ndelta
+        source <(ndelta completions zsh)
         ```
 
-        Make sure `fpath=(~/.zfunc $fpath)` appears before `autoload -Uz compinit && compinit` in `~/.zshrc`, then open a new shell.
+        Then open a new shell (or run `source ~/.zshrc`).
 
     === "Fish"
         ```fish
@@ -133,7 +134,9 @@ ndelta --version | -V
     ndelta manpage > ~/.local/share/man/man1/ndelta.1
     ```
 
-    Or preview it directly without installing:
+    If `man` does not search `~/.local/share/man` automatically, add `export MANPATH="$HOME/.local/share/man:"` to your shell profile (the trailing colon preserves system man paths).
+
+    Or preview it directly on Linux (`man-db`) without installing:
 
     ```bash
     ndelta manpage | man -l -

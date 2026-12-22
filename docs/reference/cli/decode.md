@@ -38,7 +38,7 @@ ndelta decode [options] --list FILE
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `-o PATH` | stdout (non-TTY) | Write rebuilt output atomically to `PATH` (`-` forces stdout even on a TTY). |
+| `-o PATH` | stdout | Write rebuilt output atomically to `PATH` (default when stdout is non-TTY; `-` forces stdout even on a TTY). |
 | `-f`, `--force` | off | Overwrite existing output without prompting. Required to overwrite non-interactively and with `--list`. |
 | `-d DELTA` | - | Pass an earlier history version as a delta rebuilt from preceding entries. Repeatable. |
 | `--list FILE` | - | Batch-decode from a TSV, JSONL, or JSON array manifest (`FILE` or `-`), writing each item's `NEW`. Incompatible with positional paths, `-d`, and `-o`. See [Batch manifests](./batch-manifests.md). |
@@ -59,7 +59,7 @@ Always set both `--max-output` and `--max-memory` (and an external subprocess ti
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `--threads N` | adaptive (up to all cores) | Max worker threads (`0` = default). In `--list` mode, sets concurrent manifest workers (default: all cores). |
+| `--threads N` | adaptive | Max worker threads (`0` = adaptive, up to all cores). In `--list` mode, sets concurrent manifest workers (default: all cores). |
 | `--json` | off | Print one JSON summary object to stdout (including errors); requires `-o PATH` pointing to a file except with `--list`. See [JSON schemas](./json-and-env.md#json-output). |
 | `-q` | off | Suppress stderr summary, progress bar, and notes (overrides `-v` for summary; `-vv` still logs debug traces). |
 | `-v`, `-vv` | off | `-v`: print summary even when stderr is not a terminal. `-vv`: also print debug trace lines. |

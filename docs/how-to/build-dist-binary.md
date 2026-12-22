@@ -34,6 +34,7 @@ Build a stripped, statically linked `ndelta` CLI binary with the workspace `dist
 Requires Rust 1.92+ (whose default linker on `x86_64-unknown-linux-gnu` is `rust-lld` 15+) and static glibc libraries (`libc6-dev` / `glibc-static`). The repository defines no `.cargo/config.toml` `rustflags`, so setting `RUSTFLAGS` will not drop repo flags. From a checkout of `ndelta`:
 
 ```bash
+# Static x86-64 Linux release build
 RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-Wl,-z,pack-relative-relocs" \
   cargo build --profile dist --bin ndelta --target x86_64-unknown-linux-gnu # (1)!
 ```

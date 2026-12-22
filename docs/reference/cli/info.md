@@ -36,11 +36,13 @@ ndelta info --decode [options] EARLIER... DELTA
 
 `ndelta info` defaults to fast **header-only** inspection without decoding. Pass `--decode` when you want full verification or the exact rebuilt size of a multi-version history delta.
 
-| Invocation | Reads `BASE`? | `rebuilds` reported? | Verifies embedded checksum? |
+| Form (`ndelta info ...`) | Reads `BASE` | `rebuilds` | Checksum |
 | --- | --- | --- | --- |
-| `ndelta info DELTA` | No | Only for self-sized layers (containers, DEX/class remaps, fonts, base64, standalone zstd, or Mach-O/call-site filters wrapping one) | No |
-| `ndelta info BASE DELTA` | Size only (no decode) | Yes for single-base deltas (unless a required feature is missing); `unknown` for histories | No |
-| `ndelta info --decode EARLIER... DELTA` | Yes (full decode) | Always exact (discarding rebuilt bytes) | Yes, if encoded with `--check` (unchecked deltas can still decode against a wrong base) |
+| `DELTA` | No | Self-sized layers only* | Not checked |
+| `BASE DELTA` | Size only | Single-base deltas (`unknown` for histories) | Not checked |
+| `--decode EARLIER... DELTA` | Full decode | Always exact (output discarded) | Verified if present |
+
+\*Without `BASE`, `rebuilds` is known from headers for containers, DEX/class container remaps, fonts, base64, standalone zstd, and Mach-O/call-site filters wrapping one of those. Even with `--decode`, an unchecked delta (encoded without `--check`) can still decode against a wrong base.
 
 ## Options
 

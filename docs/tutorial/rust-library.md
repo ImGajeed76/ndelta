@@ -90,7 +90,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rebuilt = ndelta::decode(&base, &delta)?;
     assert_eq!(rebuilt, new);
 
-    println!("delta: {} bytes (rebuilt {} bytes, identical)", delta.len(), rebuilt.len());
+    println!(
+        "delta: {} bytes (rebuilt {} bytes, identical)",
+        delta.len(),
+        rebuilt.len()
+    );
     Ok(())
 }
 ```
@@ -119,7 +123,11 @@ Update `src/main.rs` to attach a 4-byte integrity check (5 bytes with tag), insp
         let rebuilt = ndelta::decode(&base, &delta)?;
         assert_eq!(rebuilt, new);
 
-        println!("delta: {} bytes (rebuilt {} bytes, identical)", delta.len(), rebuilt.len());
+        println!(
+            "delta: {} bytes (rebuilt {} bytes, identical)",
+            delta.len(),
+            rebuilt.len()
+        );
         Ok(())
     }
     ```
@@ -142,7 +150,11 @@ Update `src/main.rs` to attach a 4-byte integrity check (5 bytes with tag), insp
         let rebuilt = ndelta::decode_with(&base, &checked, dec_opts)?;
         assert_eq!(rebuilt.len(), expected_len);
 
-        println!("checked delta: {} bytes, rebuilds {} bytes", checked.len(), expected_len);
+        println!(
+            "checked delta: {} bytes, rebuilds {} bytes",
+            checked.len(),
+            expected_len
+        );
         Ok(())
     }
     ```
@@ -224,7 +236,11 @@ use ndelta::{DecodeOptions, Decoder, Error, Options};
         let rebuilt = ndelta::decode_with(&base, &checked, dec_opts)?;
         assert_eq!(rebuilt.len(), expected_len);
 
-        println!("checked delta: {} bytes, rebuilds {} bytes", checked.len(), expected_len);
+        println!(
+            "checked delta: {} bytes, rebuilds {} bytes",
+            checked.len(),
+            expected_len
+        );
 
         let mut wrong_base = base.clone();
         wrong_base[0] ^= b' ';

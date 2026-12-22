@@ -58,25 +58,26 @@ Pass `-0` to `-6` (`--level N`) to `ndelta encode`, or `Options::level(n)` in Ru
 
 Medians from the single-threaded CLI level-frontier run across 209 held-out source-code pairs (`-3`: 1.68 KiB, 0.67 ms) and 33 held-out executable pairs (`-3`: 550 KiB, 54.4 ms), normalized to `-3`; see [Benchmarks](../explanation/benchmarks.md).
 
-| Lvl | Use when | What changes |
-| --- | --- | --- |
-| `-0` | Decode speed first (caches, IPC). | Raw copies and literals; largest delta. |
-| `-1` | Fast encode and decode. | Fastest compressed level; leaves archives compressed. |
-| `-2` | Faster decode than `-3` (especially binaries and archives). | `-3` matching, fast coding (~3× faster decode on executables, ~1.2× larger); expands archives only when fast enough to pay. |
-| `-3` | Default. | Balanced; expands gzip, zip, PNG/PDF, and pipe-written default zstd (`3`-`4`). |
-| `-4` | Smaller than `-3`, faster than `-5`. | Deeper matching with `-3` literal coding. |
-| `-5` | Small releases and downloads. | Slower encode; adds text and ARM64 rewriting. |
-| `-6` | Minimum size. | Text context mixing (slower decode); expands recognized xz and pipe-written high zstd (`16`-`21`). |
+| Lvl | Source (size / dec) | Execs (size / dec) | Use when & what changes |
+| --- | --- | --- | --- |
+| `-0` | `1.62×` / `0.72×` | `2.59×` / `0.15×` | Decode speed first (caches, IPC). Raw copies and literals; largest delta. |
+| `-1` | `1.17×` / `0.94×` | `1.39×` / `0.26×` | Fast encode and decode. Fastest compressed level; leaves archives compressed. |
+| `-2` | `1.01×` / `0.96×` | `1.22×` / `0.31×` | Faster decode than `-3` (~3× faster on executables, ~1.2× larger); expands archives only when fast enough to pay. |
+| `-3` | `1.00×` / `1.00×` | `1.00×` / `1.00×` | **Default.** Balanced; expands gzip, zip, PNG/PDF, and pipe-written default zstd (`3`-`4`). |
+| `-4` | `0.96×` / `1.27×` | `0.94×` / `1.02×` | Smaller than `-3`, faster than `-5`. Deeper matching with `-3` literal coding. |
+| `-5` | `0.94×` / `1.90×` | `0.92×` / `1.37×` | Small releases and downloads. Slower encode; adds text and ARM64 rewriting. |
+| `-6` | `0.90×` / `3.93×` | `0.92×` / `2.31×` | Minimum size. Text context mixing (slower decode); expands recognized xz and pipe-written high zstd (`16`-`21`). |
 
 ## Compare levels on your files
 
 Test candidate levels on a gzipped log where one early line changes:
 
 ```bash
-seq -f 'record-%04g: service=api region=eu-west retries=3 timeout_ms=250' 1 200 \
-  | gzip -n > log-v1.gz
-seq -f 'record-%04g: service=api region=eu-west retries=3 timeout_ms=250' 1 200 \
-  | sed '5s/timeout_ms=250/timeout_ms=500/' | gzip -n > log-v2.gz
+FMT='record-%04g: service=api region=eu-west retries=3 timeout_ms=250'
+seq -f "$FMT" 1 200 | gzip -n > log-v1.gz
+seq -f "$FMT" 1 200 \
+  | sed '5s/timeout_ms=250/timeout_ms=500/' \
+  | gzip -n > log-v2.gz
 
 ndelta encode -1 log-v1.gz log-v2.gz -o v2-l1.nd
 ndelta encode -2 log-v1.gz log-v2.gz -o v2-l2.nd

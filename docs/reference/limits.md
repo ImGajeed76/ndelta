@@ -37,55 +37,57 @@ Every encoder limit in `ndelta` is a default that bounds **encoding memory** or 
 
 ## Encoder limits (`--limit` / `Limits`)
 
+Every `Limits` builder method in Rust uses the matching `snake_case` name (for example `suffix-array-max` maps to `Limits::suffix_array_max`). Pass `none` (or `None` in Rust) where allowed to disable a limit. See [Options and DecodeOptions](./rust/options.md#limits-limit-and-limiterror) for exact parameter types.
+
 ### Search and index memory
 
-| Limit (`--limit` / Rust method) | Default | Range (`none`?) | Protects | When to raise or lower |
-| --- | --- | --- | --- | --- |
-| `suffix-array-max`<br>`suffix_array_max(usize)` | `256M` | `1M`-`1G` (`1G` stored as `1023M`; no `none`) | Memory & time (~10 B/B peak, ~2.5 GiB at default) | Levels 4-6 (and 2-3 for text) build a suffix array over `base + new` up to this size. Raise up to `1G` on large hosts; lower (e.g. `64M`) to cap RAM. |
-| `suffix-array-budget`<br>`suffix_array_budget(Option<usize>)` | `96M` | any, `none` | Memory inside expanded containers | Caps suffix arrays inside expanded layers at `input_size + budget` so a small archive expanding to hundreds of MiB cannot spike RAM. Raise or set `none` for smaller archive deltas; lower to keep container RAM tight. |
-| `index-bits`<br>`index_bits(u32)` | `26` | `16`-`30` (32-bit: `26`; no `none`) | Memory (`2^N × 4` B per table, up to 3 tables; 256 MiB each at `26`) | Each hashed index table holds `2^N` positions; inputs beyond `2 × 2^N` bytes are indexed more sparsely. Raise (`27`-`28`) for > 128 MiB files on big hosts; lower (e.g. `22`, 16 MiB/table) on memory-limited runners. |
+| Limit | Default & range | Protects & when to change |
+| --- | --- | --- |
+| `suffix-array-max` | `256M` (`1M`-`1G`, stored <= `1023M`) | Bounds suffix-array RAM (~10 B/B peak, ~2.5 GiB at default) at levels 4-6 and levels 2-3 for text. Raise up to `1G` on large hosts; lower (e.g. `64M`) to cap RAM. |
+| `suffix-array-budget` | `96M` (any, `none`) | Caps suffix arrays inside expanded layers at `input_size + budget` so small archives cannot spike RAM. Raise or set `none` for smaller archive deltas; lower to keep container RAM tight. |
+| `index-bits` | `26` (`16`-`30`; 32-bit: `26`) | Each hashed index table holds `2^N` positions (`2^N × 4` B/table, up to 3 tables; 256 MiB each at `26`). Raise (`27`-`28`) for > 128 MiB files on big hosts; lower (e.g. `22`, 16 MiB/table) on small runners. |
 
 ### Streaming
 
-| Limit (`--limit` / Rust method) | Default | Range (`none`?) | Protects | When to raise or lower |
-| --- | --- | --- | --- | --- |
-| `stream-window`<br>`stream_window(Option<usize>)` | `2G` | ≥ `1M`, `none` | Memory in stream encoder | Bases up to this size are indexed whole; larger bases use a sliding window around `NEW`, missing farther moves. Raise or set `none` to match across multi-GiB bases; lower to shrink streaming index RAM. |
-| `stream-segment-log`<br>`stream_segment_log(u32)` | `23` (8 MiB) | `16`-`30` (32-bit: `25`; no `none`) | Memory per thread in stream encoder | Splits `NEW` into `2^N`-byte parallel segments (`NEW` shorter than `2 × 2^N`, 16 MiB default, encodes in memory). Raise to copy across wider spans; lower to reduce per-thread RAM. |
-| `archive-stream-from`<br>`archive_stream_from(Option<usize>)` | `1G` | any, `none` (never) | Memory on large in-memory archives | Archives at or above this size with groupable changed entries route through the stream encoder (bypassed by `--big-streams`). Lower to save heap on mid-sized archives; set `none` to keep full in-memory expansion. |
-| `archive-max-plain`<br>`archive_max_plain(u64)` | `2G` | `0`-`4G` (no `none`) | Memory in streamed zip entries (~4 B/B plain) | Stream encoder expands changed zip entries whose old and new plain sizes are each at most this cap. Raise up to `4G` for huge entries; lower to bound heap or set `0` to skip streamed zip expansion. |
+| Limit | Default & range | Protects & when to change |
+| --- | --- | --- |
+| `stream-window` | `2G` (>= `1M`, `none`) | Bases up to this size are indexed whole; larger bases use a sliding window around `NEW`, missing farther moves. Raise or set `none` to match across multi-GiB bases; lower to shrink streaming index RAM. |
+| `stream-segment-log` | `23` / 8 MiB (`16`-`30`; 32-bit: `25`) | Splits `NEW` into `2^N`-byte parallel segments (`NEW` shorter than `2 × 2^N`, 16 MiB default, encodes in memory). Raise to copy across wider spans; lower to reduce per-thread RAM. |
+| `archive-stream-from` | `1G` (any, `none`) | Archives at or above this size with groupable changed entries route through the stream encoder (bypassed by `--big-streams`). Lower to save heap on mid-sized archives; set `none` to keep full in-memory expansion. |
+| `archive-max-plain` | `2G` (`0`-`4G`) | Stream encoder expands changed zip entries whose old and new plain sizes are each at most this cap (~4 B/B plain RAM). Raise up to `4G` for huge entries; lower to bound heap or set `0` to skip streamed zip expansion. |
 
 ### Archives and containers
 
-| Limit (`--limit` / Rust method) | Default | Range (`none`?) | Protects | When to raise or lower |
-| --- | --- | --- | --- | --- |
-| `corrections-full-max`<br>`corrections_full_max(Option<usize>)` | `8M` | any, `none` | Encode time (non-zlib deflate) | Non-zlib deflate streams up to this plain size try the top three predictor settings in full and loose base-following; larger streams code the top one only. Raise for smaller non-zlib deltas; lower for faster archive encoding. |
-| `deflate-analysis-max`<br>`deflate_analysis_max(Option<usize>)` | `256M` | any, `none` | Encode time (huge deflate streams) | Deflate streams above this plain size skip recipe search, base-following, and corrections, using only zlib's stream settings (only `--big-streams` exceeds the default). Raise or set `none` with `--big-streams` if huge non-zlib streams need full analysis. |
-| `xz-memory`<br>`xz_memory(Option<usize>)` | `1G` | any, `none` | Memory for parallel `.xz` rebuild | RAM budget for parallel threads rebuilding `.xz` streams during encode (~700 MiB/thread at `xz -9`, at least 1 thread; identical output for any count). Raise (e.g. `4G`) or set `none` on big hosts for faster xz encoding. |
+| Limit | Default & range | Protects & when to change |
+| --- | --- | --- |
+| `corrections-full-max` | `8M` (any, `none`) | Non-zlib deflate streams up to this plain size try the top three predictor settings in full and loose base-following; larger streams code the top one only. Raise for smaller non-zlib deltas; lower for faster archive encoding. |
+| `deflate-analysis-max` | `256M` (any, `none`) | Deflate streams above this plain size skip recipe search, base-following, and corrections, using only zlib's stream settings (only `--big-streams` exceeds the default). Raise or set `none` with `--big-streams` for full analysis on huge streams. |
+| `xz-memory` | `1G` (any, `none`) | RAM budget for parallel threads rebuilding `.xz` streams during encode (~700 MiB/thread at `xz -9`, at least 1 thread; identical output for any count). Raise (e.g. `4G`) or set `none` on big hosts for faster xz encoding. |
 
 ### Encode-time caps
 
-| Limit (`--limit` / Rust method) | Default | Range (`none`?) | Protects | When to raise or lower |
-| --- | --- | --- | --- | --- |
-| `one-stream-max`<br>`one_stream_max(Option<usize>)` | `32M` | any, `none` | Encode time & decode parallelism | Binary `NEW` up to this size may parse as one stream (~1 MB/s at level 3; single-threaded decode) instead of parallel windows. Raise for smaller self-similar binary deltas; lower (or `0`) to keep multi-threaded encode and decode. |
-| `self-stream-max`<br>`self_stream_max(Option<usize>)` | `8M` | any, `none` (up to `one-stream-max`) | Encode time & decode parallelism (level 3) | At level 3, codes self-repeating binary data (such as PNG rows) up to this size as one stream. Raise for larger repetitive images; lower to favor parallel encode/decode. |
-| `random-parse-max`<br>`random_parse_max(Option<usize>)` | `8M` | any, `none` | Encode time (levels 5-6) | Full search over unmatched random-looking (compressed/encrypted) data takes several× longer; larger inputs fall back to a fast scan. Lower to speed up level 5-6 encodes of incompressible blobs. |
-| `zstd-after-max`<br>`zstd_after_max(Option<usize>)` | `8M` | any, `none` (up to zstd's `1G`) | Encode time (~0.2 s/MiB) | Caps `base + new` size for trying a standalone zstd frame (`-2` default, or `--zstd-after` from `-1`). Raise (e.g. `32M`) for large fonts with new outlines; lower or set `0` to skip the extra zstd trial. |
-| `base64-share`<br>`base64_share(Option<usize>)` | `32` | ≥ `1`, `none` | Encode time (second full encode) | Tries the base64 layer where base64 runs are at least `1/N` of `NEW` and ≥ 4 KiB (sampled on ≥ 1 MiB files). Raise `N` (e.g. `128`) or set `none` to catch small base64 blobs; lower `N` (e.g. `4`) to skip unless base64 dominates. |
+| Limit | Default & range | Protects & when to change |
+| --- | --- | --- |
+| `one-stream-max` | `32M` (any, `none`) | Binary `NEW` up to this size may parse as one stream (~1 MB/s at level 3; single-threaded decode) instead of parallel windows. Raise for smaller self-similar binary deltas; lower (or `0`) to keep multi-threaded encode and decode. |
+| `self-stream-max` | `8M` (any, `none`, <= `one-stream-max`) | At level 3, codes self-repeating binary data (such as PNG rows) up to this size as one stream. Raise for larger repetitive images; lower to favor parallel encode/decode. |
+| `random-parse-max` | `8M` (any, `none`) | Caps full search over unmatched random-looking (compressed/encrypted) data at levels 5-6; larger inputs fall back to a fast scan. Lower to speed up level 5-6 encodes of incompressible blobs. |
+| `zstd-after-max` | `8M` (any, `none`, <= `1G`) | Caps `base + new` size for trying a standalone zstd frame (~0.2 s/MiB; `-2` default, or `--zstd-after` from `-1`). Raise (e.g. `32M`) for large fonts with new outlines; lower or set `0` to skip the extra trial. |
+| `base64-share` | `32` (>= `1`, `none`) | Tries the base64 layer where base64 runs are at least `1/N` of `NEW` and >= 4 KiB (sampled on >= 1 MiB files). Raise `N` (e.g. `128`) or set `none` to catch small base64 blobs; lower `N` (e.g. `4`) to skip unless base64 dominates. |
 
 ## Related speed, stream, history, and decode caps
 
 These options control sibling caps outside `Limits` (see [CLI reference](./cli.md) and [Rust API reference](./rust-api.md)):
 
-| Control (CLI / Rust) | Default | What it bounds |
+| Control | Default | What it bounds |
 | --- | --- | --- |
-| `--max-slowdown PCT\|none`<br>`Options::max_slowdown(Option<u16>)` | `-1` to `-3`: `125`, `-4`: `150`, `-5`: `400`, `-6`: `1000` | Refuses slower codings whose modelled decode time exceeds `PCT`% of the fastest candidate (`100`-`65535`, or lowercase `none`). For size first regardless of decode speed, use `-5` or `-6` with `none`. Does not limit archive expansion, the font layer, or level 6 binary context mixing. |
-| `--big-streams`<br>`Options::big_streams(bool)` | off (`false`) | Raises container-layer compressed-stream cap from 256 MiB per stream / 1 GiB total to 4 GiB / 4 GiB total (32-bit stays 256 MiB), using a few× plain size in encode and decode RAM; bypasses `archive-stream-from`. |
-| `Options::search_depth(u8)` *(Rust only)* | `1` (range `1`-`16`) | Multiplies parser search effort (index ways, suffix-array candidates, match depth) for slightly smaller deltas on repetitive data at proportional encode time and index RAM; decode speed is unchanged. |
-| `--history-window`, `--history-bytes`, `--history-refs`<br>`Options::history_window`, `history_bytes`, `history_refs` | `all`, `1G`, `7` | Bounds earlier versions inspected, retained RAM (`Chain` too), and references named in multi-version histories. |
-| `--max-output SIZE`<br>`DecodeOptions::max_output(usize)` | unlimited | Refuses deltas rebuilding more than `SIZE` bytes before decoding. Set together with `--max-memory` / `DecodeOptions::max_memory` for untrusted deltas ([Decode untrusted deltas safely](../how-to/untrusted-deltas.md)). |
-| `--max-memory SIZE`<br>`DecodeOptions::max_memory(Option<usize>)` | unlimited (`None`) | Refuses deltas needing more than `SIZE` bytes of extra decode memory before allocating it (expanded containers, `xz`/`zstd` recompression tables, layer-rewritten base copies, history versions). See [`DecodeOptions::max_memory`](./rust/options.md#peak-heap-accounting) for the exact peak-heap formula. |
-| `DecodeOptions::stream_ahead(Option<usize>)` *(Rust only)* | `64 MiB` | Decoded bytes a stream decoder buffers ahead of writing beyond one segment per thread (`None`: one extra segment per thread). |
-| `DecodeOptions::xz_memory(Option<usize>)` *(Rust only)* | `1 GiB` | Decoder-side RAM budget for parallel threads rebuilding `.xz` streams (at least 1 thread; kept in whole MiB; reaches worker threads). |
+| `--max-slowdown` / `Options::max_slowdown` | by level | Refuses slower codings whose modelled decode time exceeds `PCT`% of the fastest candidate (`-1`..`-3`: `125`, `-4`: `150`, `-5`: `400`, `-6`: `1000`; `100`-`65535` or `none`). Does not limit archive expansion, the font layer, or level 6 binary context mixing. |
+| `--big-streams` / `Options::big_streams` | off | Raises container-layer compressed-stream cap from 256 MiB per stream / 1 GiB total to 4 GiB / 4 GiB total (32-bit stays 256 MiB); bypasses `archive-stream-from`. |
+| `Options::search_depth` *(Rust)* | `1` (`1`-`16`) | Multiplies parser search effort (index ways, suffix-array candidates, match depth) for slightly smaller deltas on repetitive data at proportional encode time and index RAM; decode speed is unchanged. |
+| `--history-window`, `--history-bytes`, `--history-refs` | `all`, `1G`, `7` | Bounds earlier versions inspected, retained RAM (`Chain` too), and references named in multi-version histories (`Options::history_*` in Rust). |
+| `--max-output` / `DecodeOptions::max_output` | unlimited | Refuses deltas rebuilding more than `SIZE` bytes before decoding. Always pair with `--max-memory` / `DecodeOptions::max_memory` for untrusted deltas ([Decode untrusted deltas safely](../how-to/untrusted-deltas.md)). |
+| `--max-memory` / `DecodeOptions::max_memory` | unlimited | Refuses deltas needing more than `SIZE` bytes of extra decode memory before allocating it (expanded containers, `xz`/`zstd` recompression tables, layer-rewritten base copies, history versions). See [`DecodeOptions::max_memory`](./rust/options.md#peak-heap-accounting) for the exact peak-heap formula. |
+| `DecodeOptions::stream_ahead` *(Rust)* | `64 MiB` | Decoded bytes a stream decoder buffers ahead of writing beyond one segment per thread (`None`: one extra segment per thread). |
+| `DecodeOptions::xz_memory` *(Rust)* | `1 GiB` | Decoder-side RAM budget for parallel threads rebuilding `.xz` streams (at least 1 thread; stored in whole MiB; reaches worker threads). |
 
 ## Worked example: cap level-5 encoder RAM
 

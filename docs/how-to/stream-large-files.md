@@ -35,8 +35,8 @@ Streaming mode reads `NEW` in **8 MiB segments** and indexes bases larger than *
 Generate a ~17.9 MiB log pair (above the 16 MiB streaming threshold) and encode it with `--stream`:
 
 ```bash
-seq -f '2026-11-01T12:00:00Z INFO request=%07g status=200 latency_ms=14' 1 280000 \
-  > events-v1.log
+seq -f '2026-11-01T12:00:00Z INFO request=%07g status=200 latency_ms=14' \
+  1 280000 > events-v1.log
 sed '140000s/status=200 latency_ms=14/status=503 latency_ms=912/' \
   events-v1.log > events-v2.log
 
@@ -72,7 +72,13 @@ let new_file = File::open("events-v2.log")?;
 let new_len = new_file.metadata()?.len(); // (1)!
 
 let mut delta = BufWriter::new(File::create("events-stream.nd")?);
-ndelta::encode_stream(&base, BufReader::new(new_file), new_len, &mut delta, Options::level(3))?; // (2)!
+ndelta::encode_stream( // (2)!
+    &base,
+    BufReader::new(new_file),
+    new_len,
+    &mut delta,
+    Options::level(3),
+)?;
 delta.flush()?;
 
 let delta_in = BufReader::new(File::open("events-stream.nd")?);

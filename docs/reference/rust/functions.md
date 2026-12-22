@@ -55,10 +55,32 @@ assert_eq!(rebuilt, new);
 
 `Encoder` and `Decoder` hold reusable model tables and scratch buffers across calls. Both implement `Debug`, `Default`, `Send`, and `Sync`. Because encoding and decoding take `&mut self`, keep one instance per worker thread (or wrap in a `Mutex`).
 
-| Type | Methods | Behavior |
-| --- | --- | --- |
-| `Encoder` | `pub fn new() -> Self`<br>`pub fn encode_into<B: Base + ?Sized>(&mut self, base: &B, new: &[u8], options: Options, out: &mut Vec<u8>) -> Result<(), Error>` | Overwrites `out` with the delta while reusing its allocated capacity. Clears `out` if encoding a history returns an `Error`. |
-| `Decoder` | `pub fn new() -> Self`<br>`pub fn decode_into<B: Base + ?Sized>(&mut self, base: &B, delta: &[u8], options: DecodeOptions, out: &mut Vec<u8>) -> Result<(), Error>` | Overwrites `out` with the rebuilt bytes while reusing its allocated capacity. Clears `out` on any `Error`. |
+```rust
+impl Encoder {
+    pub fn new() -> Self;
+    pub fn encode_into<B: Base + ?Sized>(
+        &mut self,
+        base: &B,
+        new: &[u8],
+        options: Options,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error>;
+}
+
+impl Decoder {
+    pub fn new() -> Self;
+    pub fn decode_into<B: Base + ?Sized>(
+        &mut self,
+        base: &B,
+        delta: &[u8],
+        options: DecodeOptions,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error>;
+}
+```
+
+- `Encoder::encode_into` overwrites `out` with the delta while reusing its allocated capacity, clearing `out` if encoding a history returns an `Error`.
+- `Decoder::decode_into` overwrites `out` with the rebuilt bytes while reusing its allocated capacity, clearing `out` on any `Error`.
 
 ```rust
 use ndelta::{DecodeOptions, Decoder};

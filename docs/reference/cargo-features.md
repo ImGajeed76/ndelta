@@ -32,18 +32,20 @@ Pure Rust (MSRV 1.92, edition 2024); zero third-party/C dependencies. Internal w
 
 ## Feature flags
 
-| Feature | Implies | Default | Encoder disable (`Options` / CLI) | Adds | Size vs defaults |
-| --- | --- | --- | --- | --- | --- |
-| `std` | subcrate `std` | yes | - | Multi-threading, streaming (`encode_stream`/`decode_stream`/`decode_stream_mut`), runtime CPU detection | ~100 KB |
-| `containers` | `ndelta-deflate` | yes | `containers(false)` / `--no-containers` | Zlib-written gzip, zip, PNG, PDF stream expansion | ~386 KB (with `corrections`, `xz`, `zstd`) |
-| `corrections` | `containers` | yes | `corrections(false)` / `--no-corrections` | Non-zlib deflate rebuild via token corrections | ~67 KB |
-| `xz` | `containers`, `ndelta-xz` | yes | `xz(false)` / `--no-xz` | Recognized xz streams (rebuilt as liblzma 5.8 writes them) | ~81 KB |
-| `zstd` | `containers`, `ndelta-zstd` | yes | `zstd(false)` / `--no-zstd` | Pipe-written zstd tool frames (levels 3-4, 16-21; libzstd 1.5.6-1.5.7, e.g. `makepkg` / `tar --zstd`) and standalone `--zstd-after` frames | ~122 KB |
-| `jvm` | - | yes | `jvm(false)` / `--no-jvm` | DEX (Android) and Java class renumbering | ~42 KB |
-| `fonts` | - | yes | `fonts(false)` / `--no-fonts` | TrueType `glyf`/`loca` outline field splitting (WOFF2-style) | ~43 KB |
-| `base64` | - | yes | `base64(false)` / `--no-base64` | Pre-diff decoding of long base64 runs (notebooks, HTML, attachments) | ~8 KB |
-| `cm` | - | yes | `cm(false)` / `--no-cm` | Level 6 context-mixing literal coder (off: level 6 uses level 5's literal coder) | ~17 KB |
-| `words` | - | yes | `words(false)` / `--no-words` | Base-vocabulary text rewriting (default at levels 5-6; levels 1-4 with `--words` / `Options::words(true)`) | ~9 KB |
+All 10 features are enabled by default. Disable any format feature during encoding with `Options::<name>(false)` in Rust or `--no-<name>` on the CLI (see [Layer switches](./cli/encode.md#layer-switches)).
+
+| Feature | Implies | Size | Adds |
+| --- | --- | --- | --- |
+| `std` | subcrate `std` | ~100 KB | Multi-threading, streaming (`encode_stream` / `decode_stream`), runtime CPU detection |
+| `containers` | `ndelta-deflate` | ~386 KB* | Zlib-written gzip, zip, PNG, PDF stream expansion (*with `corrections`, `xz`, `zstd`) |
+| `corrections` | `containers` | ~67 KB | Non-zlib deflate rebuild via token corrections |
+| `xz` | `containers`, `ndelta-xz` | ~81 KB | Recognized `.xz` streams (rebuilt as liblzma 5.8 writes them) |
+| `zstd` | `containers`, `ndelta-zstd` | ~122 KB | Pipe-written zstd tool frames (`3`-`4`, `16`-`21`; libzstd 1.5.6-1.5.7) and `--zstd-after` frames |
+| `jvm` | - | ~42 KB | Android DEX and Java `.class` renumbering |
+| `fonts` | - | ~43 KB | TrueType `glyf`/`loca` outline field splitting (WOFF2-style) |
+| `base64` | - | ~8 KB | Pre-diff decoding of long base64 runs (notebooks, HTML, attachments) |
+| `cm` | - | ~17 KB | Level 6 context-mixing literal coder (off: uses level 5's literal coder) |
+| `words` | - | ~9 KB | Base-vocabulary text rewriting (default at `-5`-`-6`; `-1`-`-4` with `--words`) |
 
 Core (always compiled): levels 0-6 (except `cm` and `words`) and executable filters.
 
@@ -55,10 +57,10 @@ Measured by `research/tools/sizecheck/check.sh` on native `x86_64` Linux (`opt-l
 
 | Configuration | Decoder (MB) |
 | --- | --- |
-| Core (`no_std` + `alloc`, native) | 0.42 |
-| Core + `std` (native) | 0.52 |
-| All format features (`wasm32`, `no_std`) | 0.87 |
-| Defaults (native) | 1.08 |
+| Core (`no_std` + `alloc`, native): 0.42 MB | 0.42 |
+| Core + `std` (native): 0.52 MB | 0.52 |
+| All format features (`wasm32`, `no_std`): 0.87 MB | 0.87 |
+| Defaults (native): 1.08 MB | 1.08 |
 
 { .chart type=bar horizontal legend=false title="Compiled decoder size in MB (lower is better)" }
 

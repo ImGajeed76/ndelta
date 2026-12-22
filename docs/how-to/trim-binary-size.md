@@ -58,14 +58,16 @@ Cargo feature names map 1:1 to encoder flags. Disable every feature you omitted 
 
     ??? note "Create log-v1.gz and log-v2.gz"
         ```bash
-        seq -f 'record-%04g: service=api region=eu-west retries=3 timeout_ms=250' 1 200 \
-          | gzip -n > log-v1.gz
-        seq -f 'record-%04g: service=api region=eu-west retries=3 timeout_ms=250' 1 200 \
-          | sed '5s/timeout_ms=250/timeout_ms=500/' | gzip -n > log-v2.gz
+        FMT='record-%04g: service=api region=eu-west retries=3 timeout_ms=250'
+        seq -f "$FMT" 1 200 | gzip -n > log-v1.gz
+        seq -f "$FMT" 1 200 \
+          | sed '5s/timeout_ms=250/timeout_ms=500/' \
+          | gzip -n > log-v2.gz
         ```
 
     ```bash
-    ndelta encode --no-containers --no-zstd --no-jvm --no-fonts --no-base64 --no-words --no-cm \
+    ndelta encode --no-containers --no-zstd --no-jvm --no-fonts \
+      --no-base64 --no-words --no-cm \
       log-v1.gz log-v2.gz -o log-nocont.nd # (1)!
     ```
 
