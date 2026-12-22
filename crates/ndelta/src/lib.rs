@@ -1277,15 +1277,16 @@ pub(crate) fn zeroed(len: usize) -> Result<Vec<u8>, Error> {
     Ok(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr, len)) }.into_vec())
 }
 
-/// What a delta needs and rebuilds, read from its headers without decoding it ([`inspect`]):
-/// what a store or tool decides on before decoding. Fields may be added.
+/// What a delta needs and rebuilds, read from its headers without decoding it ([`inspect`] or
+/// [`inspect_delta`]): what a store or tool decides on before decoding. Fields may be added.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Info {
-    /// The bytes it rebuilds ([`decoded_len`]). `None` in two cases, which the other fields tell
-    /// apart: the delta reads earlier versions (`versions_needed` above 1: the length of the one
-    /// it is made against is not known here), or else its length is read through a layer this
-    /// build leaves out (one of `features`).
+    /// The bytes it rebuilds ([`decoded_len`]). `None` when the delta reads earlier versions
+    /// (`versions_needed` above 1: the length of the one it is made against is not known here),
+    /// when its length is read through a layer this build leaves out (one of `features`), or when
+    /// called via [`inspect_delta`] on a base-relative delta whose header does not record the
+    /// output length on its own.
     pub output_len: Option<usize>,
     /// The versions it reads: 1, the base alone; `n`, the `n` versions before the new one (a
     /// delta made after a history, [`Version`]).
@@ -1332,7 +1333,36 @@ pub struct Info {
 /// read without the earlier versions (a splice's fields and the lengths need them). A delta that
 /// needs earlier versions, or a layer this build lacks, is described.
 pub fn inspect(base_len: usize, delta: &[u8]) -> Result<Info, Error> {
-    walk(base_len, delta, None)
+    walk(Some(base_len), delta, None).map(|(info, _)| info)
+}
+
+/// Like [`inspect`], without needing `base_len`: inspects `delta`'s headers alone.
+///
+/// For layers whose header records the output length directly (containers, DEX/class container
+/// remaps, fonts, base64, standalone zstd frames, and Mach-O/call-site filters wrapping one of
+/// those), `Info::output_len` is `Some(len)`. For core, raw, splice, word, other filter, and
+/// history deltas, `Info::output_len` is `None`.
+///
+/// Because format version 1 has no magic header, arbitrary non-delta bytes may parse as a splice
+/// when `base_len` is omitted, and splice bounds or negative output lengths cannot be verified
+/// without the base; `Ok` does not prove a file is a valid delta for a given base.
+///
+/// ```
+/// let base = b"version one\n".repeat(100);
+/// let new = [&base[..], b"version two\n"].concat();
+/// let delta = ndelta::encode_with(&base[..], &new, ndelta::Options::default().check(true));
+/// let info = ndelta::inspect_delta(&delta).unwrap();
+/// assert_eq!(info.versions_needed, 1);
+/// assert!(info.checked);
+/// ```
+///
+/// # Errors
+///
+/// Returns an error for a malformed header or a layer the format does not allow where it is, as
+/// far as the headers can be checked without `base_len` (splice fields and base-relative lengths
+/// require the base).
+pub fn inspect_delta(delta: &[u8]) -> Result<Info, Error> {
+    walk(None, delta, None).map(|(info, _)| info)
 }
 
 /// Not part of the public API (hidden): the command-line tool's `info`. What `delta` is made of,
@@ -1348,14 +1378,29 @@ pub fn inspect(base_len: usize, delta: &[u8]) -> Result<Info, Error> {
 #[doc(hidden)]
 pub fn describe(base_len: usize, delta: &[u8]) -> Result<(Vec<String>, Vec<&'static str>, usize), Error> {
     let mut layers = Vec::new();
-    let info = walk(base_len, delta, Some(&mut layers))?;
+    let (info, _) = walk(Some(base_len), delta, Some(&mut layers))?;
     Ok((layers, info.features, info.versions_needed))
 }
 
-/// [`inspect`], and [`describe`] where `names` takes the layers' names: one walk over the
+/// Not part of the public API (hidden): the command-line tool's single-argument `info DELTA`
+/// (without `BASE`). Validates headers with [`inspect_delta`] (including history inner deltas),
+/// then collects layer names. Returns `(Info, layers, missing_feature)`.
+///
+/// # Errors
+///
+/// As [`inspect_delta`], for a malformed header.
+#[doc(hidden)]
+pub fn describe_delta(delta: &[u8]) -> Result<(Info, Vec<String>, bool), Error> {
+    let (info, missing_feature) = walk(None, delta, None)?;
+    let mut layers = Vec::new();
+    let _ = walk(None, delta, Some(&mut layers))?;
+    Ok((info, layers, missing_feature))
+}
+
+/// [`inspect`], [`inspect_delta`], [`describe`], and [`describe_delta`]: one walk over the
 /// headers. A history layer's inner delta has its headers checked for [`inspect`] only:
 /// [`describe`] answers as it always did, which the frozen corpus stores (`headers=`).
-fn walk(base_len: usize, delta: &[u8], mut names: Option<&mut Vec<String>>) -> Result<Info, Error> {
+fn walk(base_len: Option<usize>, delta: &[u8], mut names: Option<&mut Vec<String>>) -> Result<(Info, bool), Error> {
     let (mut d, check) = check::split(delta)?;
     if check.is_some()
         && let Some(names) = names.as_deref_mut()
@@ -1368,6 +1413,7 @@ fn walk(base_len: usize, delta: &[u8], mut names: Option<&mut Vec<String>>) -> R
     // leaves the length unknown.
     layers::check_delta(d, true)?;
     let mut back = 1;
+    let mut missing_feature = false;
     let output_len = if history::is_layer(d) {
         // The outermost layer (the grammar refuses it inside another). Its base is another
         // version, of a length not known here: the inner delta's headers are checked as far as
@@ -1380,7 +1426,8 @@ fn walk(base_len: usize, delta: &[u8], mut names: Option<&mut Vec<String>>) -> R
             names.push(alloc::format!("history (versions {} back)", refs.join(", ")));
         } else if !inner.is_empty() {
             match headers_len(None, inner) {
-                Ok(_) | Err(Error::MissingFeature(_)) => {}
+                Ok(_) => {}
+                Err(Error::MissingFeature(_)) => missing_feature = true,
                 Err(e) => return Err(e),
             }
         } else if d[0] == history::HISTORY_BYTE {
@@ -1390,10 +1437,22 @@ fn walk(base_len: usize, delta: &[u8], mut names: Option<&mut Vec<String>>) -> R
         }
         d = inner;
         None
-    } else {
+    } else if let Some(base_len) = base_len {
         match inner_len(base_len, d) {
             Ok(len) => Some(len),
-            Err(Error::MissingFeature(_)) => None,
+            Err(Error::MissingFeature(_)) => {
+                missing_feature = true;
+                None
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        match headers_len(None, d) {
+            Ok(len) => len,
+            Err(Error::MissingFeature(_)) => {
+                missing_feature = true;
+                None
+            }
             Err(e) => return Err(e),
         }
     };
@@ -1402,7 +1461,7 @@ fn walk(base_len: usize, delta: &[u8], mut names: Option<&mut Vec<String>>) -> R
     if !d.is_empty() || back == 1 {
         layer_chain(base_len, d, names, &mut features, true)?;
     }
-    Ok(Info { output_len, versions_needed: back, checked: check.is_some(), features })
+    Ok((Info { output_len, versions_needed: back, checked: check.is_some(), features }, missing_feature))
 }
 
 /// Adds `feature` to `features` unless it is there.
@@ -1418,7 +1477,7 @@ fn need(features: &mut Vec<&'static str>, feature: &'static str) {
 /// `features` ([`Info::features`]); with `entries`, also those of a segmented core delta's
 /// archive entries (as far as their headers read: the grammar check passed them, and their
 /// decoder names a fault).
-fn layer_chain(base_len: usize, mut d: &[u8], mut names: Option<&mut Vec<String>>, features: &mut Vec<&'static str>, entries: bool) -> Result<(), Error> {
+fn layer_chain(base_len: Option<usize>, mut d: &[u8], mut names: Option<&mut Vec<String>>, features: &mut Vec<&'static str>, entries: bool) -> Result<(), Error> {
     // A layer's name, made only where names are asked for.
     macro_rules! name {
         ($layer:expr) => {
@@ -1504,10 +1563,10 @@ fn layer_chain(base_len: usize, mut d: &[u8], mut names: Option<&mut Vec<String>
         if layout == LAYOUT_SEGMENTED {
             let (log, _) = read_varint(&d[used..])?;
             let segment = 1u64.checked_shl(u32::try_from(log).unwrap_or(64)).ok_or(Error::Corrupt)?;
-            if names.is_some() {
-                let len = core_len(base_len, d).ok().and_then(|n| u64::try_from(n).ok()).unwrap_or(0);
-                name!(alloc::format!("segmented ({} segments of {} KiB)", len.div_ceil(segment), segment >> 10));
-            }
+            name!(match base_len {
+                Some(n) => alloc::format!("segmented ({} segments of {} KiB)", core_len(n, d).ok().and_then(|l| u64::try_from(l).ok()).unwrap_or(0).div_ceil(segment), segment >> 10),
+                None => alloc::format!("segmented ({} KiB segments)", segment >> 10),
+            });
         } else {
             let layout = match layout {
                 LAYOUT_INLINE => "inline",
@@ -1571,7 +1630,7 @@ fn core_needs(delta: &[u8], features: &mut Vec<&'static str>, entries: bool) {
                     && let Ok((_, used)) = read_varint(body)
                 {
                     // An archive entry: its base slice's length, then its delta.
-                    let _ = layer_chain(0, &body[used..], None, features, false);
+                    let _ = layer_chain(None, &body[used..], None, features, false);
                 }
             }
         }
@@ -2284,6 +2343,93 @@ mod tests {
         let (layers, ..) = describe(base.len(), &encode_with(&base[..], &new, Options::level(0))).unwrap();
         assert!(layers[0].starts_with("level 0") || layers[0] == "splice", "{layers:?}");
         assert_eq!(describe(0, &[0xf0, 1]), Err(Error::UnsupportedVersion));
+    }
+
+    /// `inspect_delta` and `describe_delta`: base-free header inspection across core, raw, splice,
+    /// history, self-sized layers, segmented deltas, and malformed history inner headers.
+    #[test]
+    fn inspect_delta_and_describe_delta_cover_layers_and_malformed_histories() {
+        let base = b"one two three four five six seven eight nine ten\n".repeat(40);
+        let mut new = base.clone();
+        new.extend_from_slice(b"eleven twelve\n");
+
+        // Core delta: output_len is None without base_len.
+        let core = encode(&base[..], &new);
+        let info = inspect_delta(&core).unwrap();
+        assert_eq!(info.output_len, None);
+        assert_eq!(info.versions_needed, 1);
+        assert!(!info.checked);
+
+        // Raw level-0 delta: output_len is None without base_len.
+        let raw_delta = encode_with(&base[..], &new, Options::level(0));
+        assert_eq!(inspect_delta(&raw_delta).unwrap().output_len, None);
+
+        // Checked splice delta: output_len is None, checked is true.
+        let mut splice_new = base.clone();
+        splice_new.push(b'!');
+        let splice = encode_with(&base[..], &splice_new, Options::default().check(true));
+        let info = inspect_delta(&splice).unwrap();
+        assert_eq!(info.output_len, None);
+        assert!(info.checked);
+
+        // Truncated/corrupt history inner headers must fail identically in inspect, inspect_delta,
+        // and describe_delta (plain and checked).
+        for bad in [&[0x08u8, 0x02, 0x00, 0x00][..], &[0xb0, 0x08, 0x02, 0x00, 0x00, 0, 0, 0, 0]] {
+            let expected = inspect(base.len(), bad).unwrap_err();
+            assert_eq!(inspect_delta(bad), Err(expected), "inspect_delta on {bad:02x?}");
+            assert_eq!(describe_delta(bad), Err(expected), "describe_delta on {bad:02x?}");
+        }
+        // History wrapping a truncated zstd frame: fails when `zstd` is enabled, or reports
+        // `missing_feature = true` with `features: ["zstd"]` in reduced-feature builds.
+        let hist_zstd: &[u8] = &[0x04, 0x90];
+        #[cfg(feature = "zstd")]
+        {
+            let expected = inspect(base.len(), hist_zstd).unwrap_err();
+            assert_eq!(inspect_delta(hist_zstd), Err(expected));
+            assert_eq!(describe_delta(hist_zstd), Err(expected));
+        }
+        #[cfg(not(feature = "zstd"))]
+        {
+            let expected = inspect(base.len(), hist_zstd).unwrap();
+            assert_eq!(inspect_delta(hist_zstd).unwrap(), expected);
+            let (info, _, missing) = describe_delta(hist_zstd).unwrap();
+            assert_eq!(info, expected);
+            assert!(info.features.contains(&"zstd"));
+            assert!(missing);
+        }
+
+        // Self-sized base64 layer reports Some(output_len) even without base_len.
+        #[cfg(feature = "base64")]
+        {
+            const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut b1 = Vec::new();
+            let mut b2 = Vec::new();
+            for i in 0..8192usize {
+                let c = B64[(i * 7 + 3) % 64];
+                b1.push(c);
+                b2.push(if i == 100 { B64[(i * 7 + 4) % 64] } else { c });
+            }
+            let d = encode_with(&b1, &b2, Options::level(3).base64(true));
+            let info = inspect_delta(&d).unwrap();
+            if info.features.contains(&"base64") {
+                assert_eq!(info.output_len, Some(b2.len()));
+            }
+        }
+
+        // Segmented delta reports KiB segment size cleanly without base_len.
+        #[cfg(feature = "std")]
+        {
+            let big_base = b"0123456789abcdef\n".repeat(12_000);
+            let mut big_new = big_base.clone();
+            big_new[100_000] = b'X';
+            let mut seg = Vec::new();
+            let lim = Limits::new().stream_segment_log(16); // 64 KiB segments
+            encode_stream(&big_base, &big_new[..], big_new.len() as u64, &mut seg, Options::level(3).limits(lim)).unwrap();
+            let (info, layers, missing) = describe_delta(&seg).unwrap();
+            assert_eq!(info.output_len, None);
+            assert!(!missing);
+            assert!(layers.iter().any(|l| l == "segmented (64 KiB segments)"), "{layers:?}");
+        }
     }
 
     /// Public value/state trait bounds, `Options::new()`, `LimitError: core::error::Error`,

@@ -5,7 +5,7 @@ Usage: ndelta <command> [options] ...
 Commands:
   encode BASE NEW -o DELTA   create a delta from BASE to NEW
   decode BASE DELTA -o NEW   rebuild NEW from BASE and DELTA
-  info BASE DELTA            show size, format, and requirements
+  info [BASE] DELTA          show size, format, and requirements
 
 Examples:
   ndelta encode old.txt new.txt -o patch.nd   # default level -3 (-0 to -6)

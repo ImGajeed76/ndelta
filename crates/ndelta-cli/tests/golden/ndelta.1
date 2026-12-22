@@ -21,7 +21,7 @@ ndelta \- encode, decode, and inspect small deltas between file versions
 [\fIoptions\fR] \fB\-\-list\fR \fIFILE\fR
 .br
 .B ndelta info
-[\fIoptions\fR] \fIBASE\fR \fIDELTA\fR
+[\fIoptions\fR] [\fIBASE\fR] \fIDELTA\fR
 .br
 .B ndelta info
 \fB\-\-decode\fR [\fIoptions\fR] \fIEARLIER...\fR \fIDELTA\fR
@@ -36,7 +36,7 @@ create a delta from BASE to NEW
 .B decode BASE DELTA \-o NEW
 rebuild NEW from BASE and DELTA
 .TP
-.B info BASE DELTA
+.B info [BASE] DELTA
 show size, format, and requirements
 .SH OPTIONS OF ENCODE
 .TP

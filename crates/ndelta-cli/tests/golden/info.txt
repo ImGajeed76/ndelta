@@ -1,12 +1,13 @@
-Usage: ndelta info [options] BASE DELTA
+Usage: ndelta info [options] [BASE] DELTA
        ndelta info --decode [options] EARLIER... DELTA
 
 Show the size DELTA rebuilds, its format, and what a decoder needs. Fast and
-header-only by default; pass --decode to decode a history.
+header-only by default (BASE is optional); pass --decode to decode a history.
 
 Examples:
-  ndelta info old.txt patch.nd
-  ndelta info --json old.txt patch.nd          # one JSON object, for scripts
+  ndelta info patch.nd                         # inspect delta headers alone
+  ndelta info old.txt patch.nd                 # also compute rebuilt size
+  ndelta info --json patch.nd                  # one JSON object, for scripts
   ndelta info --decode v1.txt -d v2.nd v3.nd   # decode history for exact size
 
 Options:

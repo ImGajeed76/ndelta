@@ -96,7 +96,7 @@ mod usage {
             (&["encode", "--help"][..], "ndelta encode [options] BASE NEW"),
             (&["encode", "--help-all"], "Advanced limits"),
             (&["decode", "-h"], "ndelta decode [options] BASE DELTA"),
-            (&["info", "--help"], "ndelta info [options] BASE DELTA"),
+            (&["info", "--help"], "ndelta info [options] [BASE] DELTA"),
             (&["help", "decode"], "--list FILE"),
             (&["encode", "a", "b", "--bogus", "--help"], "Levels"),
         ] {
@@ -993,6 +993,130 @@ mod info {
         assert_eq!(o.status.code(), Some(2));
         let v = json::parse(&stdout(&o)).unwrap();
         assert_eq!(v.get("usage"), Some(&json::Value::Bool(true)));
+    }
+
+    #[test]
+    fn info_without_base_inspects_delta_alone() {
+        let dir = scratch("info-delta-only");
+        let (base, new, delta) = pair(&dir);
+        // Single-base delta without BASE: reports format & requirements; rebuilds needs BASE.
+        let o = ndelta(&["info", p(&delta)]);
+        ok(&o);
+        let out = stdout(&o);
+        assert!(out.contains("rebuilds  unknown (pass BASE to compute)\n"), "{out}");
+        assert!(out.contains("requires  base file"), "{out}");
+
+        let o = ndelta(&["info", "--json", p(&delta)]);
+        ok(&o);
+        let v = json::parse(&stdout(&o)).unwrap();
+        assert_eq!(v.get("rebuilds_bytes"), Some(&json::Value::Null));
+        assert_eq!(v.get("versions_needed"), Some(&json::Value::Number(1.0)));
+
+        // Shrinking delta (new < base) must not underflow when BASE is omitted.
+        let shrink = dir.join("shrink.nd");
+        ok(&ndelta(&["encode", "-qf", p(&new), p(&base), "-o", p(&shrink)]));
+        let o = ndelta(&["info", p(&shrink)]);
+        ok(&o);
+        assert!(stdout(&o).contains("rebuilds  unknown (pass BASE to compute)\n"), "{}", stdout(&o));
+
+        // Splice delta without BASE must also inspect cleanly.
+        let s1 = dir.join("s1.txt");
+        let s2 = dir.join("s2.txt");
+        let sd = dir.join("s.nd");
+        fs::write(&s1, "hello world\n".repeat(40)).unwrap();
+        fs::write(&s2, format!("{}!", "hello world\n".repeat(40))).unwrap();
+        ok(&ndelta(&["encode", "-qf", p(&s1), p(&s2), "-o", p(&sd)]));
+        let o = ndelta(&["info", p(&sd)]);
+        ok(&o);
+        assert!(stdout(&o).contains("single splice"), "{}", stdout(&o));
+
+        // History delta without BASE (no /dev/null needed!): reports versions_needed.
+        let v3 = dir.join("v3.txt");
+        let d2 = dir.join("d2.nd");
+        let d3 = dir.join("d3.nd");
+        let mut v3_bytes = fs::read(&base).unwrap();
+        v3_bytes.extend_from_slice(&fs::read(&new).unwrap());
+        fs::write(&v3, &v3_bytes).unwrap();
+        ok(&ndelta(&["encode", "-qf", p(&base), p(&new), "-o", p(&d2)]));
+        ok(&ndelta(&["encode", "-qf", p(&base), "-d", p(&d2), p(&v3), "-o", p(&d3)]));
+        let o = ndelta(&["info", p(&d3)]);
+        ok(&o);
+        let out = stdout(&o);
+        assert!(out.contains("rebuilds  unknown (pass --decode with earlier versions)\n"), "{out}");
+        assert!(out.contains("requires  2 earlier versions"), "{out}");
+
+        // `--decode` with only DELTA (no BASE) is a usage error (exit 2).
+        let o = ndelta(&["info", "--decode", p(&delta)]);
+        assert_eq!(o.status.code(), Some(2), "stderr: {}", stderr(&o));
+
+        // Truncated/corrupt history inner headers must fail (not print exit 0) and not blame a history.
+        for (name, bytes) in [
+            ("trunc-hist.nd", &[0x08u8, 0x02, 0x00, 0x00][..]),
+            ("trunc-zstd-hist.nd", &[0x04, 0x90]),
+            ("trunc-checked-hist.nd", &[0xb0, 0x08, 0x02, 0x00, 0x00, 0, 0, 0, 0]),
+        ] {
+            let bad = dir.join(name);
+            fs::write(&bad, bytes).unwrap();
+            let o = ndelta(&["info", p(&bad)]);
+            assert_eq!(o.status.code(), Some(1), "{name}: stdout={} stderr={}", stdout(&o), stderr(&o));
+            assert!(!stderr(&o).contains("different history"), "{name}: {}", stderr(&o));
+        }
+
+        // Single-argument stdin `-` works for both text and JSON, and empty stdin fails cleanly.
+        let delta_bytes = fs::read(&d3).unwrap();
+        let o = run(&["info", "-"], &delta_bytes);
+        ok(&o);
+        assert!(stdout(&o).contains("requires  2 earlier versions"), "{}", stdout(&o));
+        let o = run(&["info", "--json", "-"], &delta_bytes);
+        ok(&o);
+        let v = json::parse(&stdout(&o)).unwrap();
+        assert_eq!(v.get("versions_needed"), Some(&json::Value::Number(2.0)));
+        let o = run(&["info", "-"], b"");
+        assert_eq!(o.status.code(), Some(1), "stderr: {}", stderr(&o));
+        assert!(!stderr(&o).contains("different history"), "{}", stderr(&o));
+
+        // Self-sized container delta reports exact rebuilt size even without BASE.
+        let gz1 = dir.join("c1.gz");
+        let gz2 = dir.join("c2.gz");
+        let gzd = dir.join("c.nd");
+        let t1 = "container info test line\n".repeat(120);
+        let t2 = format!("{}extra\n", "container info test line\n".repeat(120));
+        let gz = |s: &str| {
+            let mut c = Command::new("gzip").arg("-n").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().ok()?;
+            c.stdin.take()?.write_all(s.as_bytes()).ok()?;
+            let out = c.wait_with_output().ok()?;
+            out.status.success().then_some(out.stdout)
+        };
+        if let (Some(b1), Some(b2)) = (gz(&t1), gz(&t2)) {
+            fs::write(&gz1, &b1).unwrap();
+            fs::write(&gz2, &b2).unwrap();
+            ok(&ndelta(&["encode", "-qf", p(&gz1), p(&gz2), "-o", p(&gzd)]));
+            let o = ndelta(&["info", p(&gzd)]);
+            ok(&o);
+            let out = stdout(&o);
+            if out.contains("containers") {
+                assert!(out.contains(&format!("{} B", b2.len())) || out.contains(&format!("({} bytes)", thousands(b2.len() as u64))), "{out}");
+            }
+        }
+
+        // Segmented delta reports segment size cleanly without BASE.
+        let sb = dir.join("seg-base.txt");
+        let sn = dir.join("seg-new.txt");
+        let sd2 = dir.join("seg.nd");
+        let seg_b = "0123456789abcdef\n".repeat(12_000);
+        let mut seg_n = seg_b.clone().into_bytes();
+        seg_n[100_000] = b'X';
+        fs::write(&sb, &seg_b).unwrap();
+        fs::write(&sn, &seg_n).unwrap();
+        ok(&ndelta(&["encode", "-qf", "--stream", "--limit", "stream-segment-log=16", p(&sb), p(&sn), "-o", p(&sd2)]));
+        let o = ndelta(&["info", p(&sd2)]);
+        ok(&o);
+        assert!(stdout(&o).contains("64 KiB segments"), "{}", stdout(&o));
+
+        // Two-argument `info BASE DELTA` still opens BASE before DELTA (missing BASE reported first).
+        let o = ndelta(&["info", p(&dir.join("missing-base")), p(&dir.join("missing-delta"))]);
+        assert_eq!(o.status.code(), Some(1));
+        assert!(stderr(&o).contains("cannot read BASE"), "{}", stderr(&o));
     }
 
     /// A small JSON reader: enough to check that the output parses and has its fields.

@@ -131,7 +131,7 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, Failure> {
     if a.command == Command::Info && !a.decode {
         if a.paths.len() > 2 || !a.deltas.is_empty() {
             return Err(Failure::Usage(
-                "pass --decode when inspecting a history (or pass a single BASE for header-only info)".to_owned(),
+                "pass --decode when inspecting a history (or pass [BASE] DELTA for header-only info)".to_owned(),
                 Some(Command::Info),
                 false,
             ));
@@ -148,6 +148,16 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, Failure> {
             }
         }
     }
+    if a.command == Command::Info && a.paths.len() == 1 && a.deltas.is_empty() {
+        if a.decode {
+            return Err(Failure::Usage(
+                "info --decode needs BASE and DELTA (or a history: EARLIER... DELTA)".to_owned(),
+                Some(Command::Info),
+                false,
+            ));
+        }
+        return info_delta_only(&a, &a.paths[0]).map(|()| ExitCode::SUCCESS);
+    }
     if a.paths.len() > 2 || !a.deltas.is_empty() {
         return after_history(&a).map(|()| ExitCode::SUCCESS);
     }
@@ -155,7 +165,7 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, Failure> {
         let what = match a.command {
             Command::Encode => "BASE and NEW (or a history: EARLIER... NEW)",
             Command::Decode => "BASE and DELTA (or a history: EARLIER... DELTA)",
-            Command::Info => "BASE and DELTA (or --decode with a history: EARLIER... DELTA)",
+            Command::Info => "[BASE] DELTA (or --decode with a history: EARLIER... DELTA)",
         };
         let got = if a.paths.is_empty() { "none".to_owned() } else { a.paths.iter().map(|p| quoted(p)).collect::<Vec<_>>().join(" ") };
         return Err(Failure::Usage(format!("{} needs {what}; given: {got}", a.command.name()), Some(a.command), false));
@@ -505,6 +515,36 @@ fn info_rebuilds(result: Result<usize, ndelta::Error>) -> Result<(Option<usize>,
     }
 }
 
+/// Rebuilt-size status reported by `ndelta info`.
+#[derive(Clone, Copy)]
+enum Rebuilds {
+    Known(usize),
+    NeedsHistory,
+    NeedsFeature,
+    NeedsBase,
+}
+
+fn info_delta_only(a: &Args, delta_path: &Path) -> Result<(), Failure> {
+    debug(|| settings(a));
+    let delta = if is_stdin(delta_path) { read_stdin("DELTA")? } else { fs::read(delta_path).map_err(|e| cannot_read("DELTA", delta_path, &e))? };
+    let fail = |e: &ndelta::Error| {
+        let msg = match e {
+            ndelta::Error::Truncated => format!("{} is truncated or corrupt", quoted(delta_path)),
+            ndelta::Error::Corrupt => format!("{} is corrupt (or not an ndelta file)", quoted(delta_path)),
+            other => decode_error(other, (None, delta_path, None), None, (usize::MAX, None)),
+        };
+        Failure::Failed(msg)
+    };
+    let (info, layers, missing_feature) = ndelta::describe_delta(&delta).map_err(|e| fail(&e))?;
+    let rebuilds = match info.output_len {
+        Some(n) => Rebuilds::Known(n),
+        None if info.versions_needed > 1 => Rebuilds::NeedsHistory,
+        None if missing_feature => Rebuilds::NeedsFeature,
+        None => Rebuilds::NeedsBase,
+    };
+    print_info(a.json, delta.len(), rebuilds, &layers, &info.features, info.versions_needed)
+}
+
 fn info(a: &Args, base_path: &Path, delta_path: &Path) -> Result<(), Failure> {
     debug(|| settings(a));
     if a.decode {
@@ -516,9 +556,10 @@ fn info(a: &Args, base_path: &Path, delta_path: &Path) -> Result<(), Failure> {
         let fail = |e: &ndelta::Error| Failure::Failed(decode_error(e, (Some(base_path), delta_path, None), None, (usize::MAX, None)));
         let info = ndelta::inspect(base_len, &delta).map_err(|e| fail(&e))?;
         let (layers, ..) = ndelta::describe(base_len, &delta).map_err(|e| fail(&e))?;
-        return print_info(a.json, delta.len(), Some(data.len()), false, &layers, &info.features, info.versions_needed);
+        return print_info(a.json, delta.len(), Rebuilds::Known(data.len()), &layers, &info.features, info.versions_needed);
     }
-    // A regular file's length, else (a pipe) the bytes it gives, counted without buffering.
+    // Open BASE before DELTA so named-pipe producers writing BASE then DELTA never deadlock,
+    // and missing BASE is reported before reading DELTA (or consuming stdin).
     let (mut base_file, base_len) = sys::open_input(base_path).map_err(|e| cannot_read("BASE", base_path, &e))?;
     let base_len = match base_len {
         Some(len) => len,
@@ -528,11 +569,13 @@ fn info(a: &Args, base_path: &Path, delta_path: &Path) -> Result<(), Failure> {
     let delta = if is_stdin(delta_path) { read_stdin("DELTA")? } else { fs::read(delta_path).map_err(|e| cannot_read("DELTA", delta_path, &e))? };
     let fail = |e: &ndelta::Error| Failure::Failed(decode_error(e, (Some(base_path), delta_path, None), None, (usize::MAX, None)));
     let info = ndelta::inspect(base_len, &delta).map_err(|e| fail(&e))?;
-    // The layers' names, in words; the rest is the report's. Its length is unknown where the delta
-    // reads earlier versions, or else where this build leaves out a part it needs.
     let (layers, ..) = ndelta::describe(base_len, &delta).map_err(|e| fail(&e))?;
-    let missing_feature = info.output_len.is_none() && info.versions_needed == 1;
-    print_info(a.json, delta.len(), info.output_len, missing_feature, &layers, &info.features, info.versions_needed)
+    let rebuilds = match info.output_len {
+        Some(n) => Rebuilds::Known(n),
+        None if info.versions_needed > 1 => Rebuilds::NeedsHistory,
+        None => Rebuilds::NeedsFeature,
+    };
+    print_info(a.json, delta.len(), rebuilds, &layers, &info.features, info.versions_needed)
 }
 
 /// A layer as `ndelta::describe` names it, in plain truthful words aligned with `--no-<feature>`.
@@ -559,27 +602,28 @@ fn plain_layer(layer: &str) -> String {
 }
 
 /// `info`'s report, formatted as text or JSON.
-fn format_info(json: bool, delta_len: usize, rebuilds: Option<usize>, missing_feature: bool, layers: &[String], features: &[&str], back: usize) -> String {
+fn format_info(json: bool, delta_len: usize, rebuilds: Rebuilds, layers: &[String], features: &[&str], back: usize) -> String {
     // A checked delta's value is named first.
     let checked = layers.first().is_some_and(|l| l == "check value");
     if json {
+        let rebuilds_json = match rebuilds {
+            Rebuilds::Known(n) => n.to_string(),
+            Rebuilds::NeedsHistory | Rebuilds::NeedsFeature | Rebuilds::NeedsBase => "null".to_owned(),
+        };
         format!(
-            "{{\"delta_bytes\":{delta_len},\"rebuilds_bytes\":{},\"checked\":{checked},\"layers\":{},\"features\":{},\"versions_needed\":{back}}}\n",
-            rebuilds.map_or_else(|| "null".to_owned(), |n| n.to_string()),
+            "{{\"delta_bytes\":{delta_len},\"rebuilds_bytes\":{rebuilds_json},\"checked\":{checked},\"layers\":{},\"features\":{},\"versions_needed\":{back}}}\n",
             out::json_strings(layers.iter().map(String::as_str)),
             out::json_strings(features.iter().copied()),
         )
     } else {
         let st = style::out();
         let label = |l: &str| st.dim(&format!("{l:<10}"));
-        let rebuilds = rebuilds.map_or_else(
-            || match (back > 1, missing_feature) {
-                (true, true) => "unknown (needs optional features and --decode with history)".to_owned(),
-                (false, true) => "unknown (needs optional features)".to_owned(),
-                _ => "unknown (pass --decode with earlier versions)".to_owned(),
-            },
-            |n| out::bytes_with_exact(n as u64),
-        );
+        let rebuilds = match rebuilds {
+            Rebuilds::Known(n) => out::bytes_with_exact(n as u64),
+            Rebuilds::NeedsHistory => "unknown (pass --decode with earlier versions)".to_owned(),
+            Rebuilds::NeedsFeature => "unknown (needs optional features)".to_owned(),
+            Rebuilds::NeedsBase => "unknown (pass BASE to compute)".to_owned(),
+        };
         let raw_layers = &layers[usize::from(checked)..];
         let format_text = if raw_layers.len() == 1 && raw_layers[0].starts_with("history (versions ") {
             "history (exact copy of earlier version)".to_owned()
@@ -608,8 +652,8 @@ fn format_info(json: bool, delta_len: usize, rebuilds: Option<usize>, missing_fe
 }
 
 /// `info`'s report, as text or JSON.
-fn print_info(json: bool, delta_len: usize, rebuilds: Option<usize>, missing_feature: bool, layers: &[String], features: &[&str], back: usize) -> Result<(), Failure> {
-    print_stdout(&format_info(json, delta_len, rebuilds, missing_feature, layers, features, back))
+fn print_info(json: bool, delta_len: usize, rebuilds: Rebuilds, layers: &[String], features: &[&str], back: usize) -> Result<(), Failure> {
+    print_stdout(&format_info(json, delta_len, rebuilds, layers, features, back))
 }
 
 /// The byte length of the version immediately before NEW or DELTA (rebuilt if given as `-d DELTA`).
@@ -714,7 +758,7 @@ fn after_history(a: &Args) -> Result<(), Failure> {
                 let fail = |e: ndelta::Error| Failure::Failed(decode_error(&e, (None, last, None), None, (usize::MAX, None)));
                 let info = ndelta::inspect(previous_len, &last_data).map_err(fail)?;
                 let (layers, ..) = ndelta::describe(previous_len, &last_data).map_err(fail)?;
-                return print_info(a.json, last_data.len(), Some(data.len()), false, &layers, &info.features, info.versions_needed);
+                return print_info(a.json, last_data.len(), Rebuilds::Known(data.len()), &layers, &info.features, info.versions_needed);
             };
             debug(|| format!("decoded in {}: {} bytes", out::elapsed(start.elapsed()), thousands(data.len() as u64)));
             let base_len = if a.json { previous_len(&history, a.decode_options()).ok().map(|n| n as u64) } else { None };
@@ -1082,12 +1126,14 @@ mod tests {
         assert_eq!(info_rebuilds(Err(ndelta::Error::Corrupt)), Err(ndelta::Error::Corrupt));
 
         let layers = vec!["compressed containers".to_owned()];
-        let json = format_info(true, 128, None, true, &layers, &["containers", "zstd"], 1);
+        let json = format_info(true, 128, Rebuilds::NeedsFeature, &layers, &["containers", "zstd"], 1);
         assert!(json.contains("\"rebuilds_bytes\":null"), "{json}");
         assert!(json.contains("\"features\":[\"containers\",\"zstd\"]"), "{json}");
-        let text = format_info(false, 128, None, true, &layers, &["containers", "zstd"], 1);
+        let text = format_info(false, 128, Rebuilds::NeedsFeature, &layers, &["containers", "zstd"], 1);
         assert!(text.contains("unknown (needs optional features)\n"), "{text}");
         assert!(text.contains("base file; features: containers, zstd"), "{text}");
+        let no_base = format_info(false, 16, Rebuilds::NeedsBase, &[String::from("fast layout")], &[], 1);
+        assert!(no_base.contains("unknown (pass BASE to compute)\n"), "{no_base}");
     }
 }
 

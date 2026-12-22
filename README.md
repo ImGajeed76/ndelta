@@ -17,7 +17,7 @@ rewrites. It also handles binaries, data files, executables and compressed archi
 > to AI: people make mistakes too. Having seen how much testing and checking went into this, I
 > think it holds up very well.
 >
-> — Oliver
+> - Oliver
 
 - **Rust, no dependencies.** No third-party crates and no C code. Suffix arrays, substring
   search, SHA-256, deflate, xz and zstd are ndelta's own crates in this workspace.
@@ -63,7 +63,7 @@ The decoder does not need to know the level.
 | 3 | the default: balanced size and speed; expands gzip, zip, PNG/PDF, and pipe-written default zstd wherever smaller |
 | 4 | level 5's deeper parse with level 3's literal coding (~1.5× level 5's encode speed on text) |
 | 5 | small deltas; adds base-vocabulary text rewriting and ARM64 branch rewriting |
-| 6 | smallest deltas, slowest decode: adds context mixing on text (and heavy binary changes), and expands recognized `.xz` streams and pipe-written high-level zstd frames (`16`–`21`). For faster decoding, use level 5 |
+| 6 | smallest deltas, slowest decode: adds context mixing on text (and heavy binary changes), and expands recognized `.xz` streams and pipe-written high-level zstd frames (`16`-`21`). For faster decoding, use level 5 |
 
 ## Usage
 
@@ -122,7 +122,7 @@ Usage: ndelta <command> [options] ...
 Commands:
   encode BASE NEW -o DELTA   create a delta from BASE to NEW
   decode BASE DELTA -o NEW   rebuild NEW from BASE and DELTA
-  info BASE DELTA            show size, format, and requirements
+  info [BASE] DELTA          show size, format, and requirements
 
 Examples:
   ndelta encode old.txt new.txt -o patch.nd   # default level -3 (-0 to -6)
@@ -234,15 +234,16 @@ Exit status: 0 ok, 1 error (input, delta, or output), 2 usage error.
 
 <!-- help info -->
 ```text
-Usage: ndelta info [options] BASE DELTA
+Usage: ndelta info [options] [BASE] DELTA
        ndelta info --decode [options] EARLIER... DELTA
 
 Show the size DELTA rebuilds, its format, and what a decoder needs. Fast and
-header-only by default; pass --decode to decode a history.
+header-only by default (BASE is optional); pass --decode to decode a history.
 
 Examples:
-  ndelta info old.txt patch.nd
-  ndelta info --json old.txt patch.nd          # one JSON object, for scripts
+  ndelta info patch.nd                         # inspect delta headers alone
+  ndelta info old.txt patch.nd                 # also compute rebuilt size
+  ndelta info --json patch.nd                  # one JSON object, for scripts
   ndelta info --decode v1.txt -d v2.nd v3.nd   # decode history for exact size
 
 Options:
@@ -340,7 +341,7 @@ for d in &deltas { let version = reader.read(d, ndelta::DecodeOptions::default()
 ### Reusing a decoder or encoder
 
 A program that decodes many deltas in a row can keep one `Decoder` per thread. What one decode
-sets up stays for the next, such as the models of level 4–6 deltas, whose tables are sized for
+sets up stays for the next, such as the models of level 4-6 deltas, whose tables are sized for
 megabytes. Output goes into a buffer the decoder reuses, and the results are the same as
 `decode`'s. On 562 text pairs decoded in a loop, this took 0.68x the cycles at level 5 (0.07x
 the page faults), 0.73x at level 1 and 0.97x at level 3 (0.84x for pairs under 40 KB).
@@ -355,9 +356,9 @@ for (base, delta) in &pairs {
 
 An `Encoder` does the same for encodes in a repacker, archiver or backup tool. It keeps the
 models and hash tables its encodes set up, and the deltas are the same as `encode_with`'s. How
-much it saves depends on the allocator. On musl, a loop of small text encodes takes 0.58–0.94x
-the page faults at level 3 and 0.71–0.80x at level 5. glibc already reuses freed blocks, so
-there it is about the same at level 3 and 0.89–0.98x at level 5.
+much it saves depends on the allocator. On musl, a loop of small text encodes takes 0.58-0.94x
+the page faults at level 3 and 0.71-0.80x at level 5. glibc already reuses freed blocks, so
+there it is about the same at level 3 and 0.89-0.98x at level 5.
 
 ```rust
 let mut encoder = ndelta::Encoder::new();
@@ -405,7 +406,7 @@ None of the encoder's limits is the format's: each bounds encoding time or memor
 documented default that can be raised, lowered or removed. In the library they are `Limits`,
 given to `Options::limits` (`Limits` builds in `const`); on the command line `--limit NAME=VALUE` (repeatable; sizes with K, M,
 G or T, `none` where a limit can be removed), and `ndelta encode --help-all` lists every name with its
-default. Among them: the suffix array's input (256 MiB at levels 4–6, and at levels 2–3 for text), the index tables (2^26
+default. Among them: the suffix array's input (256 MiB at levels 4-6, and at levels 2-3 for text), the index tables (2^26
 positions each), the stream encoder's window and segments (2 GiB, 8 MiB), binary data parsed as one
 stream (32 MiB), and the memory for rebuilding xz streams on several threads (1 GiB). A value
 outside a limit's range is a usage error (the library's builders clamp to it; 32-bit builds have
@@ -447,7 +448,7 @@ can build only what their files need:
 | `cm` | level 6's context-mixing literal coder (without it level 6 codes literals as level 5 does) | 17 KB |
 | `words` | text rewritten with the base's own vocabulary before the delta (levels 5 and 6) | about 9 KB |
 
-The core is always built: levels 0–6 and the filters for executables. It takes ~0.52 MB of decoder
+The core is always built: levels 0-6 and the filters for executables. It takes ~0.52 MB of decoder
 with `std` and ~0.42 MB without. With every feature, the decoder is ~1.08 MB and encoder plus
 decoder ~2.11 MB (`research/tools/sizecheck/check.sh`). A wasm32 build without `std` and with
 every feature is a 0.87 MB decoder (0.37 MB gzipped).
@@ -547,13 +548,13 @@ sits together near 2.6x their size. The plots come from `research/tools/plots/re
 The other tools are gdelta, xpatch, xdelta3, zstd `--patch-from`, bsdiff, HDiffPatch, brotli -D
 and Zucchini + xz, at both fast and slow settings.
 
-- **Speed.** Level 1 encodes source files faster than `zstd -3 --patch-from`, and levels 1–3
+- **Speed.** Level 1 encodes source files faster than `zstd -3 --patch-from`, and levels 1-3
   decode text faster than every other tool.
 - **Scenarios.** ndelta wins 92 of the 96 cells. The four losses are all against zstd
   `--patch-from` on executables, a full update over 1 and 10 Gbit/s (Linux 1.005 and 1.050,
   Windows 1.019 and 1.073), where encode and decode time decide.
-- **Histories.** Given 16 earlier versions, level 5 stores the 120 version chains in 0.62–0.78x
-  the bytes of the best other tool given the same versions joined, and level 3 in 0.78–0.97x.
+- **Histories.** Given 16 earlier versions, level 5 stores the 120 version chains in 0.62-0.78x
+  the bytes of the best other tool given the same versions joined, and level 3 in 0.78-0.97x.
 - Every decoded file matched.
 
 [research/RESULTS.md](https://github.com/ImGajeed76/ndelta/blob/main/research/RESULTS.md) has every earlier milestone, the tools' exact command
@@ -579,13 +580,13 @@ and copies as a varint or two. Decoding only copies, as gdelta's does, at about 
 time of a plain memcpy of the output, and the delta is about half of gdelta's size (small text:
 18.4 KB against 34.6 KB).
 
-**Two coders, one format.** The *fast layout* (levels 1–3) codes each copy as three symbols
+**Two coders, one format.** The *fast layout* (levels 1-3) codes each copy as three symbols
 (literal run, source, length) plus raw bits, with static tANS tables trained on real file
 histories. Decoding needs no setup and one table lookup per symbol. A delta can carry fitted
 tables of its own when that is smaller, which is how data and binaries stay compact. A segment
 falls back to the adaptive coder when that is clearly smaller.
 
-**Adaptive binary range coding with trained priors** (levels 4–6, and the fallback). Every
+**Adaptive binary range coding with trained priors** (levels 4-6, and the fallback). Every
 decision is coded with probabilities that adapt as the delta is decoded, at a rate of about
 `1/(n+1.5)` for a probability updated `n` times, so they learn quickly from a few samples. They
 start from priors trained on real file histories rather than from even odds, so small patches,
@@ -598,7 +599,7 @@ have continued with steers the first bits (LZMA's matched literal). Literal-heav
 instead put their literals in a separate block stream coded with interleaved rANS, which
 decodes much faster.
 
-**Optimal parsing.** The encoder finds matches with hash buckets and, at levels 4–6 (for text
+**Optimal parsing.** The encoder finds matches with hash buckets and, at levels 4-6 (for text
 also at levels 2 and 3), a suffix array over base and new. It chooses operations by dynamic
 programming over the live model prices. Unchanged stretches are taken as one long copy, so the
 expensive search only happens around edits. Level 1 uses a greedy parser instead. For binaries
@@ -671,11 +672,11 @@ as running `xz -6e`: about a minute and a half on 8 cores. On 40 `.tar.xz` updat
 deltas are a tenth of the size (median per pair 0.09x), decoded in 196 s instead of 0.2 s.
 
 Pipe-written zstd frames (omitting a content size in the frame header, as `makepkg`, `tar --zstd`,
-and `zstd < file` write them—not `zstd file.tar`) at levels 16 to 21 are expanded the same way at
+and `zstd < file` write them, not `zstd file.tar`) at levels 16 to 21 are expanded the same way at
 level 6, or with `--zstd-high` (`Options::zstd_high`). Arch Linux packages are
 `zstd -T0 --ultra -20`. ndelta's own libzstd-exact encoder (`ndelta-zstd`) rebuilds the frames
 byte for byte. On 20 Arch package updates the deltas are half the size (13.7 MB → 7.1 MB), but
-the decoder compresses the frames again at 1–6 MB/s, which pays only on links slower than about
+the decoder compresses the frames again at 1-6 MB/s, which pays only on links slower than about
 10 Mbit/s. Run `ndelta info` and look for `containers` in `format` to confirm a top-level
 container layer was used.
 

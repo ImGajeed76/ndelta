@@ -20,7 +20,7 @@ pub(crate) enum Command {
 pub(crate) const COMMANDS: [(&str, Command, &str, &str); 3] = [
     ("encode", Command::Encode, "encode BASE NEW -o DELTA", "create a delta from BASE to NEW"),
     ("decode", Command::Decode, "decode BASE DELTA -o NEW", "rebuild NEW from BASE and DELTA"),
-    ("info", Command::Info, "info BASE DELTA", "show size, format, and requirements"),
+    ("info", Command::Info, "info [BASE] DELTA", "show size, format, and requirements"),
 ];
 
 impl Command {
@@ -973,7 +973,7 @@ pub(crate) fn command_help(command: Command, all: bool, st: Style) -> String {
             "ndelta decode [options] --list FILE",
         ],
         Command::Info => &[
-            "ndelta info [options] BASE DELTA",
+            "ndelta info [options] [BASE] DELTA",
             "ndelta info --decode [options] EARLIER... DELTA",
         ],
     };
@@ -1016,12 +1016,13 @@ pub(crate) fn command_help(command: Command, all: bool, st: Style) -> String {
             p.para("History:", "Pass EARLIER versions oldest first (each a full file, or -d DELTA). Only versions referenced by DELTA are rebuilt; run 'ndelta info' to check.");
         }
         Command::Info => {
-            p.para("", "Show the size DELTA rebuilds, its format, and what a decoder needs. Fast and header-only by default; pass --decode to decode a history.");
+            p.para("", "Show the size DELTA rebuilds, its format, and what a decoder needs. Fast and header-only by default (BASE is optional); pass --decode to decode a history.");
             p.blank();
             p.heading("Examples:");
             examples(&mut p, &[
-                ("ndelta info old.txt patch.nd", ""),
-                ("ndelta info --json old.txt patch.nd", "# one JSON object, for scripts"),
+                ("ndelta info patch.nd", "# inspect delta headers alone"),
+                ("ndelta info old.txt patch.nd", "# also compute rebuilt size"),
+                ("ndelta info --json patch.nd", "# one JSON object, for scripts"),
                 ("ndelta info --decode v1.txt -d v2.nd v3.nd", "# decode history for exact size"),
             ]);
         }
@@ -1136,9 +1137,10 @@ pub(crate) fn manpage() -> String {
     let _ = writeln!(s, ".TH NDELTA 1 \"\" \"ndelta {}\" \"User Commands\"", env!("CARGO_PKG_VERSION"));
     s.push_str(".SH NAME\nndelta \\- encode, decode, and inspect small deltas between file versions\n.SH SYNOPSIS\n");
     for (name, command, ..) in COMMANDS {
+        let base_arg = if command == Command::Info { "[\\fIBASE\\fR]" } else { "\\fIBASE\\fR" };
         let last = if command == Command::Encode { "NEW" } else { "DELTA" };
         let out = if command == Command::Info { "" } else if command == Command::Encode { " [\\fB\\-o\\fR \\fIDELTA\\fR]" } else { " [\\fB\\-o\\fR \\fINEW\\fR]" };
-        let _ = writeln!(s, ".B ndelta {name}\n[\\fIoptions\\fR] \\fIBASE\\fR \\fI{last}\\fR{out}\n.br");
+        let _ = writeln!(s, ".B ndelta {name}\n[\\fIoptions\\fR] {base_arg} \\fI{last}\\fR{out}\n.br");
         if command == Command::Info {
             let _ = writeln!(s, ".B ndelta info\n\\fB\\-\\-decode\\fR [\\fIoptions\\fR] \\fIEARLIER...\\fR \\fIDELTA\\fR\n.br");
         } else {

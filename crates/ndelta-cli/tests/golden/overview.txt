@@ -2,6 +2,6 @@ ndelta: encode, decode, and inspect small deltas between file versions.
 
   ndelta encode BASE NEW -o DELTA   create a delta from BASE to NEW
   ndelta decode BASE DELTA -o NEW   rebuild NEW from BASE and DELTA
-  ndelta info BASE DELTA            show size, format, and requirements
+  ndelta info [BASE] DELTA          show size, format, and requirements
 
 Run 'ndelta --help' for details, or 'ndelta <command> --help'.
