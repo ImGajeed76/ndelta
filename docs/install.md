@@ -40,18 +40,16 @@ Requires Rust 1.92+ (`rustc --version`). Source install from Git only (not on cr
     ```
 
     !!! output
-        ```text
-        ndelta 0.1.0 (<commit> <date>)
-        ```
+        ![Terminal output of ndelta --version showing ndelta 0.1.0 with commit hash and date](./assets/terminal/install-version.png)
 
-    Builds from a source archive without Git metadata print `ndelta 0.1.0`.
+    The short commit hash and date vary per Git checkout; builds from a source archive without Git metadata print `ndelta 0.1.0`.
 
     For a smaller binary, see [Build a static release binary](./how-to/build-dist-binary.md). For completions and the man page, see [CLI reference](./reference/cli.md#completions-and-man-page).
 
 === "Rust library"
     Add to `Cargo.toml`:
 
-    ```toml
+    ```toml title="Cargo.toml"
     [dependencies]
     ndelta = { git = "https://github.com/ImGajeed76/ndelta" }
     ```

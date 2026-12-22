@@ -86,13 +86,7 @@ ndelta encode -6 log-v1.gz log-v2.gz -o v2-l6.nd
 ```
 
 !!! output
-    ```text
-    wrote v2-l1.nd: 216 B (36.1% of 599 B) in 0.7 ms
-    wrote v2-l2.nd: 185 B (30.9% of 599 B) in 1.5 ms
-    wrote v2-l3.nd: 35 B (5.8% of 599 B) in 1.4 ms
-    wrote v2-l5.nd: 35 B (5.8% of 599 B) in 1.7 ms
-    wrote v2-l6.nd: 34 B (5.7% of 599 B) in 4.2 ms
-    ```
+    ![Terminal output comparing ndelta encode -1 (216 B), -2 (185 B), -3 (35 B), -5 (35 B), and -6 (34 B) on log-v1.gz and log-v2.gz](../assets/terminal/levels-compare.png)
 
 Here `-1` leaves the archive compressed and `-2` skips expansion to protect decode speed, while `-3` and up expand the gzip stream.
 

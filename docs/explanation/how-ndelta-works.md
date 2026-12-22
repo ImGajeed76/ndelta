@@ -26,7 +26,14 @@ docolin:
 
 # How ndelta works
 
-`ndelta` pairs one copy-and-literal core with specialized layers for archives, executables, structured formats, and multi-version histories. Layers wrap in order: **archive expansion → format filters** (including on entries inside `.apk`/`.jar`) **→ copy/literal parsing → entropy coding**.
+`ndelta` pairs one copy-and-literal core with specialized layers for archives, executables, structured formats, and multi-version histories. Layers wrap in order (including format filters on entries inside `.apk`/`.jar`):
+
+```mermaid
+flowchart LR
+    A["Archive expansion\ngzip, zip, PNG, PDF, xz, zstd"] --> B["Format filters\nARM64, PE, DEX/class, fonts, base64"]
+    B --> C["Copy/literal parse\nhash, DP, suffix arrays"]
+    C --> D["Entropy coding\nraw, tANS, range, CM"]
+```
 
 ## Cursor-relative copies
 

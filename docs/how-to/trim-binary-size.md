@@ -33,14 +33,16 @@ Disable unused Cargo features to shrink the native stripped LTO `ndelta` decoder
 
 Set `default-features = false` and enable only the layers you decode. Executable filters are always part of the core, so plain files and executables need no optional format features:
 
-```toml
+```toml title="Cargo.toml"
 [dependencies]
-ndelta = { git = "https://github.com/ImGajeed76/ndelta", default-features = false, features = ["std"] }
+ndelta = { git = "https://github.com/ImGajeed76/ndelta", default-features = false, features = ["std"] } # (1)!
 ```
+
+1. Drops all optional format layers (containers, xz, zstd, jvm, fonts, base64, cm, words) while keeping core levels 0–6, executable filters, threading, and streaming.
 
 For `wasm32-unknown-unknown` or `no_std` (`alloc` is always required; single-threaded, in-memory only):
 
-```toml
+```toml title="Cargo.toml"
 [dependencies]
 ndelta = { git = "https://github.com/ImGajeed76/ndelta", default-features = false }
 ```
@@ -54,31 +56,42 @@ Cargo feature names map 1:1 to encoder flags. Disable every feature you omitted 
 === "CLI"
     Using the `log-v1.gz` / `log-v2.gz` pair from [Choose a compression level](./choose-a-level.md#compare-levels-on-your-files):
 
+    ??? note "Create log-v1.gz and log-v2.gz"
+        ```bash
+        seq -f 'record-%04g: service=api region=eu-west retries=3 timeout_ms=250' 1 200 \
+          | gzip -n > log-v1.gz
+        seq -f 'record-%04g: service=api region=eu-west retries=3 timeout_ms=250' 1 200 \
+          | sed '5s/timeout_ms=250/timeout_ms=500/' | gzip -n > log-v2.gz
+        ```
+
     ```bash
     ndelta encode --no-containers --no-zstd --no-jvm --no-fonts --no-base64 --no-words --no-cm \
-      log-v1.gz log-v2.gz -o log-nocont.nd
+      log-v1.gz log-v2.gz -o log-nocont.nd # (1)!
     ```
 
+    1. `--no-containers` also suppresses `corrections` and `xz`; `--no-zstd` also disables standalone `--zstd-after` frames. Together these seven flags disable every optional layer across all levels.
+
     !!! output
-        ```text
-        wrote log-nocont.nd: 179 B (29.9% of 599 B) in 0.7 ms
-        ```
+        ![Terminal output: wrote log-nocont.nd: 179 B (29.9% of 599 B)](../assets/terminal/trim-nocont.png)
 
 === "Rust"
     ```rust
     use ndelta::Options;
 
     let opts = Options::level(3)
-        .containers(false)
-        .zstd(false)
+        .containers(false) // (1)!
+        .zstd(false)       // (2)!
         .jvm(false)
         .fonts(false)
         .base64(false)
         .words(false)
         .cm(false);
-    // Single-base `encode_with` returns `Vec<u8>` directly.
-    let delta: Vec<u8> = ndelta::encode_with(&base, &new, opts);
+    let delta: Vec<u8> = ndelta::encode_with(&base, &new, opts); // (3)!
     ```
+
+    1. Also disables `corrections` and `xz` container expansion.
+    2. Also disables standalone `zstd_after` frames.
+    3. Single-base `encode_with` returns `Vec<u8>` directly.
 
 Notice the trade-off on `.gz`: without `containers`, compressed streams diff as raw bytes (179 B vs 35 B). If you patch compressed archives, keep `containers` or diff uncompressed payloads.
 
@@ -92,13 +105,7 @@ ndelta info log-v1.gz log-l3.nd
 ```
 
 !!! output
-    ```text
-    delta     35 B
-    rebuilds  599 B
-    check     none
-    format    containers (expanded archives/streams)
-    requires  base file; features: containers
-    ```
+    ![Terminal output encoding log-l3.nd (35 B) and running ndelta info showing format containers and requires base file; features: containers](../assets/terminal/trim-info-with.png)
 
 With `containers` disabled:
 
@@ -107,12 +114,6 @@ ndelta info log-v1.gz log-nocont.nd
 ```
 
 !!! output
-    ```text
-    delta     179 B
-    rebuilds  599 B
-    check     none
-    format    copies and literals
-    requires  base file only
-    ```
+    ![Terminal output of ndelta info log-v1.gz log-nocont.nd showing delta 179 B, format copies and literals, requires base file only](../assets/terminal/trim-info-without.png)
 
 To guarantee a patch decodes cleanly—including nested layers and integrity checks—test it with your actual trimmed decoder build (or run `ndelta info --decode` with the real base when verifying with the full CLI).

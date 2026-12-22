@@ -41,9 +41,7 @@ Stream large files window by window instead of holding `NEW` in RAM (defaults: 8
     ```
 
     !!! output
-        ```text
-        wrote events-stream.nd: 35 B (0.00019% of 17.9 MiB) in 138 ms
-        ```
+        ![Terminal output: wrote events-stream.nd: 35 B (0.00019% of 17.9 MiB)](../assets/terminal/stream-encode.png)
 
     `ndelta decode` streams by default:
 
@@ -53,10 +51,7 @@ Stream large files window by window instead of holding `NEW` in RAM (defaults: 8
     ```
 
     !!! output
-        ```text
-        wrote events-rebuilt.log: 17.9 MiB from 35 B delta in 14 ms
-        identical
-        ```
+        ![Terminal output: wrote events-rebuilt.log: 17.9 MiB from 35 B delta, followed by identical from cmp](../assets/terminal/stream-decode.png)
 
     See [`--stream` in the CLI reference](../reference/cli.md#ndelta-encode) for constraints (file-only `NEW`, single `BASE`, disabled layers) and [Limits](../reference/limits.md) to tune segment and window sizes.
 
@@ -70,17 +65,21 @@ Stream large files window by window instead of holding `NEW` in RAM (defaults: 8
 
     let base = std::fs::read("events-v1.log")?;
     let new_file = File::open("events-v2.log")?;
-    let new_len = new_file.metadata()?.len();
+    let new_len = new_file.metadata()?.len(); // (1)!
 
     let mut delta = BufWriter::new(File::create("events-stream.nd")?);
-    ndelta::encode_stream(&base, BufReader::new(new_file), new_len, &mut delta, Options::level(3))?;
+    ndelta::encode_stream(&base, BufReader::new(new_file), new_len, &mut delta, Options::level(3))?; // (2)!
     delta.flush()?;
 
     let delta_in = BufReader::new(File::open("events-stream.nd")?);
     let mut rebuilt = BufWriter::new(File::create("events-rebuilt.log")?);
-    ndelta::decode_stream(&base, delta_in, &mut rebuilt, DecodeOptions::new())?;
+    ndelta::decode_stream(&base, delta_in, &mut rebuilt, DecodeOptions::new())?; // (3)!
     rebuilt.flush()?;
     ```
+
+    1. `encode_stream` requires the exact byte length of `new` up front (`UnexpectedEof` if the reader ends early).
+    2. Streams `new` in 8 MiB segments (default) without loading it into RAM; files shorter than 16 MiB encode in memory automatically.
+    3. Interoperates with in-memory `encode` and `decode`; use `decode_stream_mut` to avoid copying `base` for filtered deltas.
 
     - Interoperates with in-memory `encode` and `decode`.
     - See [Rust API reference](../reference/rust-api.md#streaming-functions-std-feature) for `decode_stream_mut` and errors, and [Limits](../reference/limits.md) for `stream_segment_log`, `stream_window`, and `DecodeOptions::stream_ahead`.

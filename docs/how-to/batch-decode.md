@@ -46,7 +46,7 @@ Skip per-file startup and table setup: batch files in one CLI run or reuse a `De
 
     Or use JSONL / a JSON array for multi-version histories, earlier `-d` deltas, or mixed batches:
 
-    ```json
+    ```json title="batch/manifest.jsonl"
     {"base": "batch/ch1-v1.md", "new": "batch/ch1-v2.md", "delta": "batch/ch1.nd"}
     {"earlier": ["batch/ch1-v1.md", {"delta": "batch/ch1.nd"}], "new": "batch/ch1-v3.md", "delta": "batch/ch1-v3.nd"}
     ```
@@ -58,9 +58,7 @@ Skip per-file startup and table setup: batch files in one CLI run or reuse a `De
     ```
 
     !!! output
-        ```text
-        encoded 3 items in 1.4 ms
-        ```
+        ![Terminal output: encoded 3 items](../assets/terminal/batch-encode.png)
 
     Decode using the exact same manifest. On a machine that only has the bases and deltas, omit `-f`; if the `NEW` files already exist (as in this local round trip), `-f` overwrites them in place:
 
@@ -69,12 +67,16 @@ Skip per-file startup and table setup: batch files in one CLI run or reuse a `De
     ```
 
     !!! output
-        ```text
-        decoded 3 items in 0.6 ms
-        ```
+        ![Terminal output: decoded 3 items](../assets/terminal/batch-decode.png)
 
     !!! warning
         Running `ndelta decode -f --list` on the same manifest overwrites the `NEW` paths listed in column 2 (or `"new"`). To keep originals untouched when verifying locally, point column 2 to fresh output paths in a separate manifest.
+
+    ```mermaid
+    flowchart LR
+        A["item 1: ch1.nd"] --> B["item 2: ch1-v3.nd\n(waits for ch1.nd)"]
+        C["item 3: ch2.nd\n(runs in parallel)"]
+    ```
 
     - Refuses to overwrite existing outputs unless `-f` / `--force` is passed.
     - Independent items run in parallel; chained items where a later entry reads an earlier entry's output wait automatically.

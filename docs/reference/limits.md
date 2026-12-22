@@ -113,6 +113,45 @@ Save these two handbook revisions as `handbook-v1.md` and `handbook-v2.md` (the 
     Escalation window: 10 minutes.
     ```
 
+??? note "Create handbook-v1.md and handbook-v2.md"
+    ```bash
+    cat <<'EOF' > handbook-v1.md
+    # Operations Handbook
+
+    ## Deploy checklist
+
+    1. Run the test suite on the release branch.
+    2. Tag the release as `v1.4.0`.
+    3. Build the release binary and upload checksums.
+    4. Notify `#ops` before rolling out to eu-west.
+    5. Watch error rates for 15 minutes after rollout.
+
+    ## On-call rotation
+
+    Primary: Maya Chen (maya@example.com)
+    Secondary: Jonas Weber (jonas@example.com)
+    Escalation window: 15 minutes.
+    EOF
+
+    cat <<'EOF' > handbook-v2.md
+    # Operations Handbook
+
+    ## Deploy checklist
+
+    1. Run the test suite on the release branch.
+    2. Tag the release as `v1.5.0`.
+    3. Build the release binary, sign it, and upload checksums.
+    4. Notify `#ops` before rolling out to eu-west.
+    5. Watch error rates for 15 minutes after rollout.
+
+    ## On-call rotation
+
+    Primary: Maya Chen (maya@example.com)
+    Secondary: Jonas Weber (jonas@example.com)
+    Escalation window: 10 minutes.
+    EOF
+    ```
+
 Encode with the lowered limits (`-vv` confirms the active overrides), then decode without any limit flags:
 
 === "CLI"
@@ -120,22 +159,13 @@ Encode with the lowered limits (`-vv` confirms the active overrides), then decod
     ndelta encode -5 -vv \
       --limit suffix-array-max=64M \
       --limit index-bits=22 \
-      handbook-v1.md handbook-v2.md -o v2-ci.nd
+      handbook-v1.md handbook-v2.md -o v2-ci.nd # (1)!
     ```
 
+    1. Caps the suffix array to 64 MiB (~640 MiB peak) and each hashed index table to 2^22 positions (16 MiB/table); `-vv` prints active overrides on stderr.
+
     !!! output
-        ```text
-        debug   0.000 s: encode at level 5, threads: default (8 cores), limits
-                         suffix-array-max=64M, index-bits=22
-        debug   0.000 s: BASE 'handbook-v1.md': 404 bytes, read
-        debug   0.000 s: output: 'v2-ci.nd' via temp
-                         '.ndelta-242463-345d18f84bd09cb8.tmp' (atomic rename on
-                         completion)
-        debug   0.000 s: NEW 'handbook-v2.md': 414 bytes, read
-        debug   0.001 s: encoded in 0.9 ms: 15 bytes; inline layout
-        debug   0.001 s: written and in place after 0.9 ms
-        wrote v2-ci.nd: 15 B (3.6% of 414 B) in 0.9 ms
-        ```
+        ![Terminal output of ndelta encode -5 -vv with lowered suffix-array-max and index-bits limits showing debug trace and wrote v2-ci.nd: 15 B (3.6% of 414 B)](../assets/terminal/limits-encode.png)
 
     Decode normally—the delta is standard format version 1:
 
@@ -144,24 +174,22 @@ Encode with the lowered limits (`-vv` confirms the active overrides), then decod
     ```
 
     !!! output
-        ```text
-        wrote rebuilt-ci.md: 414 B from 15 B delta in 0.3 ms
-        ```
+        ![Terminal output: wrote rebuilt-ci.md: 414 B from 15 B delta](../assets/terminal/limits-decode.png)
 
 === "Rust"
     Build fixed limits with `const` builders, or call `Limits::set` (passing values you parsed from your own CLI or config) and pass the `Limits` value directly to `Options::limits`:
 
-    ```rust
+    ```rust title="src/main.rs"
     use ndelta::{LimitError, Limits, Options};
 
-    const CI_LIMITS: Limits = Limits::new()
+    const CI_LIMITS: Limits = Limits::new() // (1)!
         .suffix_array_max(64 << 20)
         .index_bits(22);
 
     fn parse_runtime_limits(pairs: &[(&str, Option<u64>)]) -> Result<Limits, LimitError> {
         let mut limits = Limits::new();
         for &(name, value) in pairs {
-            limits = limits.set(name, value)?;
+            limits = limits.set(name, value)?; // (2)!
         }
         Ok(limits)
     }
@@ -179,14 +207,15 @@ Encode with the lowered limits (`-vv` confirms the active overrides), then decod
             ("index-bits", Some(22)),
         ])?;
         let delta2 = ndelta::encode_with(&base, &new, Options::level(5).limits(rt));
-        assert_eq!(delta, delta2);
+        assert_eq!(delta, delta2); // (3)!
         println!("runtime limits delta: {} bytes (identical)", delta2.len());
         Ok(())
     }
     ```
 
+    1. `const` builders clamp out-of-range values at compile time.
+    2. `Limits::set` validates ranges at runtime and returns `LimitError` on unknown names, out-of-range values, or `None` on non-removable limits.
+    3. Both approaches produce byte-identical deltas.
+
     !!! output
-        ```text
-        const limits delta: 15 bytes
-        runtime limits delta: 15 bytes (identical)
-        ```
+        ![Terminal output of cargo run --quiet showing const limits delta: 15 bytes and runtime limits delta: 15 bytes (identical)](../assets/terminal/limits-rust.png)

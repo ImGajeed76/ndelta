@@ -53,6 +53,17 @@ The repository's research builds are compiler switches, not Cargo features, and 
 
 Measured by `research/tools/sizecheck/check.sh` on native `x86_64` Linux (`opt-level = 3`, LTO, `strip = true`, `panic = "abort"`, minus an empty binary). Linker dead-code elimination drops unused encoder code automatically (no separate decoder feature flag).
 
+| Configuration | Decoder (MB) |
+| --- | --- |
+| Core (`no_std` + `alloc`, native) | 0.42 |
+| Core + `std` (native) | 0.52 |
+| All format features (`wasm32`, `no_std`) | 0.87 |
+| Defaults (native) | 1.08 |
+
+{ .chart type=bar horizontal legend=false title="Compiled decoder size in MB (lower is better)" }
+
+Full build sizes (`wasm32` gzipped: 0.37 MB; native defaults encoder + decoder: 2.11 MB):
+
 | Configuration | Decoder | Encoder + decoder |
 | --- | --- | --- |
 | Core (`no_std` + `alloc`, native) | 0.42 MB | — |

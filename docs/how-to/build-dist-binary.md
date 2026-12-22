@@ -35,8 +35,10 @@ Requires Rust 1.92+ (whose default linker on `x86_64-unknown-linux-gnu` is `rust
 
 ```bash
 RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-Wl,-z,pack-relative-relocs" \
-  cargo build --profile dist --bin ndelta --target x86_64-unknown-linux-gnu
+  cargo build --profile dist --bin ndelta --target x86_64-unknown-linux-gnu # (1)!
 ```
+
+1. Links glibc statically (`+crt-static`) with packed relative relocations (`RELR`) under the `dist` profile (`lto = "fat"`, `strip = true`, `panic = "abort"`), and `build.rs` automatically applies `order.txt` and `sections.ld` on `x86_64-unknown-linux-gnu`.
 
 Output: `target/x86_64-unknown-linux-gnu/dist/ndelta` (a static-PIE binary). On this target, `crates/ndelta-cli/build.rs` automatically passes `research/tools/textorder/order.txt` (`--symbol-ordering-file`) and `sections.ld` (`-T`) to `lld`.
 

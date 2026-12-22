@@ -28,6 +28,45 @@ docolin:
 
 Examples below use `handbook-v1.md`, `handbook-v2.md`, and `v2.nd` from [Quickstart](../quickstart.md).
 
+??? note "Create handbook-v1.md and handbook-v2.md"
+    ```bash
+    cat <<'EOF' > handbook-v1.md
+    # Operations Handbook
+
+    ## Deploy checklist
+
+    1. Run the test suite on the release branch.
+    2. Tag the release as `v1.4.0`.
+    3. Build the release binary and upload checksums.
+    4. Notify `#ops` before rolling out to eu-west.
+    5. Watch error rates for 15 minutes after rollout.
+
+    ## On-call rotation
+
+    Primary: Maya Chen (maya@example.com)
+    Secondary: Jonas Weber (jonas@example.com)
+    Escalation window: 15 minutes.
+    EOF
+
+    cat <<'EOF' > handbook-v2.md
+    # Operations Handbook
+
+    ## Deploy checklist
+
+    1. Run the test suite on the release branch.
+    2. Tag the release as `v1.5.0`.
+    3. Build the release binary, sign it, and upload checksums.
+    4. Notify `#ops` before rolling out to eu-west.
+    5. Watch error rates for 15 minutes after rollout.
+
+    ## On-call rotation
+
+    Primary: Maya Chen (maya@example.com)
+    Secondary: Jonas Weber (jonas@example.com)
+    Escalation window: 10 minutes.
+    EOF
+    ```
+
 ## Overwrite files non-interactively
 
 Outside a terminal, `encode` and `decode` refuse overwrites (exit `1`); pass `-f` (`--force`):

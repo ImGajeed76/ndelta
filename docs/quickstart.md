@@ -69,7 +69,7 @@ These two handbook revisions differ in three lines:
     Escalation window: 10 minutes.
     ```
 
-???+ note "Create both files"
+??? note "Create both files"
     ```bash
     mkdir handbook-demo && cd handbook-demo
 
@@ -117,11 +117,7 @@ wc -c handbook-v1.md handbook-v2.md
 ```
 
 !!! output
-    ```text
-    404 handbook-v1.md
-    414 handbook-v2.md
-    818 total
-    ```
+    ![Terminal output of wc -c handbook-v1.md handbook-v2.md showing 404, 414, and 818 total bytes](./assets/terminal/quickstart-wc.png)
 
 ## 2. Encode a delta
 
@@ -132,9 +128,7 @@ ndelta encode handbook-v1.md handbook-v2.md -o v2.nd
 ```
 
 !!! output
-    ```text
-    wrote v2.nd: 16 B (3.9% of 414 B) in 0.7 ms
-    ```
+    ![Terminal output: wrote v2.nd: 16 B (3.9% of 414 B)](./assets/terminal/quickstart-encode.png)
 
 ## 3. Inspect the delta
 
@@ -145,34 +139,16 @@ ndelta info handbook-v1.md v2.nd
 ```
 
 !!! output
-    ```text
-    delta     16 B
-    rebuilds  414 B
-    check     none
-    format    fast copies and literals
-    requires  base file only
-    ```
+    ![Terminal output of ndelta info handbook-v1.md v2.nd showing delta 16 B, rebuilds 414 B, check none, format fast copies and literals, requires base file only](./assets/terminal/quickstart-info.png)
 
 ## 4. Rebuild and verify the new file
 
-Apply `v2.nd` to `handbook-v1.md`:
+Apply `v2.nd` to `handbook-v1.md` and confirm `rebuilt.md` matches `handbook-v2.md` byte for byte:
 
 ```bash
 ndelta decode handbook-v1.md v2.nd -o rebuilt.md
-```
-
-!!! output
-    ```text
-    wrote rebuilt.md: 414 B from 16 B delta in 0.1 ms
-    ```
-
-Confirm `rebuilt.md` matches `handbook-v2.md` byte for byte:
-
-```bash
 cmp handbook-v2.md rebuilt.md && echo "identical"
 ```
 
 !!! output
-    ```text
-    identical
-    ```
+    ![Terminal output: wrote rebuilt.md: 414 B from 16 B delta, followed by identical from cmp](./assets/terminal/quickstart-decode.png)

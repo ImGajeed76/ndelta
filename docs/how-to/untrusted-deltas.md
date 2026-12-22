@@ -28,6 +28,47 @@ docolin:
 
 A few bytes of delta can describe gigabytes of output, or of data the decoder expands and compresses again. Cap output size and memory, verify integrity, and bound CPU time. Examples below use `handbook-v1.md`, `handbook-v2.md`, and `v2.nd` from [Quickstart](../quickstart.md).
 
+??? note "Create handbook-v1.md, handbook-v2.md, and v2.nd"
+    ```bash
+    cat <<'EOF' > handbook-v1.md
+    # Operations Handbook
+
+    ## Deploy checklist
+
+    1. Run the test suite on the release branch.
+    2. Tag the release as `v1.4.0`.
+    3. Build the release binary and upload checksums.
+    4. Notify `#ops` before rolling out to eu-west.
+    5. Watch error rates for 15 minutes after rollout.
+
+    ## On-call rotation
+
+    Primary: Maya Chen (maya@example.com)
+    Secondary: Jonas Weber (jonas@example.com)
+    Escalation window: 15 minutes.
+    EOF
+
+    cat <<'EOF' > handbook-v2.md
+    # Operations Handbook
+
+    ## Deploy checklist
+
+    1. Run the test suite on the release branch.
+    2. Tag the release as `v1.5.0`.
+    3. Build the release binary, sign it, and upload checksums.
+    4. Notify `#ops` before rolling out to eu-west.
+    5. Watch error rates for 15 minutes after rollout.
+
+    ## On-call rotation
+
+    Primary: Maya Chen (maya@example.com)
+    Secondary: Jonas Weber (jonas@example.com)
+    Escalation window: 10 minutes.
+    EOF
+
+    ndelta encode handbook-v1.md handbook-v2.md -o v2.nd
+    ```
+
 ## 1. Cap output size and memory
 
 By default, both output size and the decoder's memory are unlimited. For untrusted deltas, set **both**:
@@ -44,10 +85,8 @@ By default, both output size and the decoder's memory are unlimited. For untrust
     ndelta decode --max-output 200 --max-memory 4M handbook-v1.md v2.nd -o rebuilt-small.md
     ```
 
-    !!! output
-        ```text
-        error: 'v2.nd' rebuilds 414 B, exceeding --max-output 200 B
-        ```
+    !!! output "Expected error" { type=warning }
+        ![Terminal error output: 'v2.nd' rebuilds 414 B, exceeding --max-output 200 B](../assets/terminal/untrusted-max-output.png)
 
     Suffixes `K`, `M`, `G`, `T` mean KiB, MiB, GiB, TiB (e.g. `10M`).
 
@@ -56,14 +95,18 @@ By default, both output size and the decoder's memory are unlimited. For untrust
     use ndelta::{DecodeOptions, Error};
 
     let opts = DecodeOptions::new()
-        .max_output(10 << 20)
-        .max_memory(Some(64 << 20));
+        .max_output(10 << 20)        // (1)!
+        .max_memory(Some(64 << 20)); // (2)!
     match ndelta::decode_with(&base, &delta, opts) {
         Ok(new) => { /* use new */ }
-        Err(Error::TooLarge) => { /* reject oversized delta */ }
+        Err(Error::TooLarge) => { /* reject oversized delta */ } // (3)!
         Err(e) => return Err(e),
     }
     ```
+
+    1. Refuses deltas rebuilding more than 10 MiB before allocating output.
+    2. Caps extra decode memory (expanded archives, recompression tables, rewritten base copies, history versions) to 64 MiB.
+    3. Returned when either `max_output` or `max_memory` is exceeded.
 
 ## 2. Verify authenticity and integrity
 
@@ -76,12 +119,8 @@ ndelta encode --check handbook-v1.md handbook-v2.md -o v2-checked.nd
 ndelta decode handbook-v2.md v2-checked.nd -o bad.md
 ```
 
-!!! output
-    ```text
-    wrote v2-checked.nd: 21 B (5.1% of 414 B) in 0.6 ms
-    error: 'v2-checked.nd' failed integrity check (wrong base or corrupt delta); no
-           output file was written
-    ```
+!!! output "Expected error" { type=warning }
+    ![Terminal output encoding v2-checked.nd (21 B) then failing integrity check when decoded against wrong base handbook-v2.md](../assets/terminal/untrusted-check.png)
 
 With `-o`, `ndelta` normally writes a temporary file beside the target and renames it only on success, leaving the target untouched on failure. If the target directory denies creating temporary files and an allowed overwrite (`-f`, or `y` at the prompt) targets an existing writable file that is not an input, the CLI falls back to writing in place—so for untrusted inputs, always decode to a fresh path in a writable staging directory and move it into place only after exit `0`. On stdout, unverified bytes stream before the check finishes; discard them if `ndelta` exits `1`.
 
