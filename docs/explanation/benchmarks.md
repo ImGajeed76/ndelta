@@ -78,4 +78,4 @@ The scenario matrix tests all 8 file groups across link speeds and update modes 
 
 ## Reproducing results
 
-Scripts, exact tool command lines, historical milestone logs, and plotting code live in [`research/RESULTS.md`](https://github.com/ImGajeed76/ndelta/blob/main/research/RESULTS.md) and `research/tools/plots/` in the repository.
+Full per-group tables, exact tool command lines, and plotting code live in [`research/RESULTS.md`](https://github.com/ImGajeed76/ndelta/blob/main/research/RESULTS.md) and `research/tools/plots/` in the repository.

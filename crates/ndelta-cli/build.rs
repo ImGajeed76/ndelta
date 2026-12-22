@@ -1,9 +1,8 @@
-//! `--version`'s commit (below), and the dist profile's link order on x86-64 Linux (research/tools/textorder, see the workspace's Cargo.toml): the code
-//! and tables short runs use placed first, so a process faults in fewer 64 KiB windows of its binary. Linked without
-//! it (RUSTFLAGS without the order, as the final benchmark of 2026-11-16 built every build) a small decode peaked 932
-//! KiB higher and main looked 252 KiB above M16, which only its unordered layout was. Added here, it no longer depends
-//! on each script's RUSTFLAGS; skipped where those already name the files, where the tree has none (a packaged
-//! crate), and with `NDELTA_NO_ORDER` set (textorder/regen.sh profiles the linker's own order).
+//! `--version`'s commit (below), and the dist profile's link order on x86-64 Linux
+//! (`research/tools/textorder`, see the workspace `Cargo.toml`): hot code and decode tables are
+//! placed first so short runs fault in fewer 64 KiB pages. Added here automatically for `dist`
+//! builds on `x86_64-unknown-linux-gnu`; skipped if `RUSTFLAGS` already names the files, when the
+//! tree has none (a packaged crate), or when `NDELTA_NO_ORDER` is set.
 
 fn main() {
     commit();

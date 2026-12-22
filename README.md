@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/brand/ndelta-banner-dark.svg">
-    <img src="docs/assets/brand/ndelta-banner-light.svg" alt="ndelta" width="100%">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ImGajeed76/ndelta/main/docs/assets/brand/ndelta-banner-dark.svg">
+    <img src="https://raw.githubusercontent.com/ImGajeed76/ndelta/main/docs/assets/brand/ndelta-banner-light.svg" alt="ndelta" width="100%">
   </picture>
 </p>
 
@@ -22,7 +22,7 @@ Delta compression built for text, usable for anything. Pure Rust, zero external 
 > would any repository. That is not special to AI: people make mistakes too. Having seen how much
 > testing and checking went into this, I think it holds up very well.
 >
-> - Oliver
+> -- Oliver
 
 ## What it does
 

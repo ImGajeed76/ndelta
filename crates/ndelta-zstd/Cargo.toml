@@ -2,7 +2,8 @@
 name = "ndelta-zstd"
 version = "0.1.0"
 description = "Zstandard decoding and libzstd-exact frame encoding without third-party code (ndelta's own)"
-repository = "https://github.com/ImGajeed76/ndelta"
+repository.workspace = true
+homepage.workspace = true
 keywords = ["zstd", "zstandard", "compression", "decompression"]
 categories = ["compression"]
 include = ["Cargo.toml", "LICENSE", "CREDITS.md", "src/**", "tests/**"]

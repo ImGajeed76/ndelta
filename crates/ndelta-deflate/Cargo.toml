@@ -2,7 +2,8 @@
 name = "ndelta-deflate"
 version = "0.1.0"
 description = "Inflate with its tokens, a deflate that writes zlib's exact bytes, and corrections that rebuild any deflate stream (ndelta's container layer)"
-repository = "https://github.com/ImGajeed76/ndelta"
+repository.workspace = true
+homepage.workspace = true
 keywords = ["deflate", "zlib", "inflate", "compression"]
 categories = ["compression"]
 include = ["Cargo.toml", "LICENSE", "CREDITS.md", "src/**", "tests/**"]

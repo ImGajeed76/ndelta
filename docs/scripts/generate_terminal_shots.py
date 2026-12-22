@@ -23,7 +23,6 @@ from __future__ import annotations
 import argparse
 import errno
 import fcntl
-import gzip
 import hashlib
 import json
 import os
@@ -39,7 +38,6 @@ import termios
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
 
 from PIL import Image
 
@@ -180,6 +178,7 @@ def find_ndelta_bin(explicit: str | None) -> Path:
             sys.exit(f"error: --bin not found: {p}")
         return p
     candidates = [
+        REPO_ROOT / "target" / "dist" / "ndelta",
         REPO_ROOT / "target" / "release" / "ndelta",
         REPO_ROOT / "target" / "gate" / "ndelta",
         REPO_ROOT / "target" / "debug" / "ndelta",

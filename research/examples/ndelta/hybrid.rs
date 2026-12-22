@@ -1,4 +1,4 @@
-//! Research estimate for the core text plan (TASKS): how many bytes a context-mixing model
+//! Research estimate for the core text model: how many bytes a context-mixing model
 //! trained on every byte of base and new (lpaq1-like: orders 1-4 and 6, a word model, a match
 //! model, a mixer and two APMs; floating point, measurement only) needs for the new data,
 //! (a) all of it, (b) all but the bytes of long copies of a parse, which stay copies.

@@ -1,9 +1,8 @@
 # Results
 
-Every published benchmark of ndelta, newest first. The README shows the latest milestone; this file keeps
-the earlier ones as they were written at the time (numbers are of the commit named in each, not of today's
-ndelta). `research/LOG.md` has every experiment behind them, including the ones that failed;
-`research/tools/` has the scripts.
+Every published benchmark of ndelta, newest first. The README shows the latest results; this file keeps
+the earlier milestones as they were written at the time (numbers are of the commit named in each, not of
+today's ndelta).
 
 Rules for every milestone: held-out sets (files never used while tuning, each looked at once), every other
 tool on every pair, same machine, every decoded file compared with the new one. c = ndelta's total size ÷ the
@@ -111,8 +110,8 @@ fewer (level 0: 59, level 1: 73, level 3: 34, level 5: 30). The cells are a chec
 and some are ties:
 packages (1:1 at 1 Mbit/s 0.9997, storage 0.999, 1:many at 1–100 Mbit/s 0.996–0.999), where
 levels 0–5 code about as small as the best other tools (median 1.00 per package), tarballs
-1:many at 100 Mbit/s (0.997) and documents 1:many at 10 Mbit/s (0.991). This run follows the
-overfit audit (research/TASKS.md), which removed or re-judged changes made for single cells.
+1:many at 100 Mbit/s (0.997) and documents 1:many at 10 Mbit/s (0.991). This run follows an
+overfit audit that removed or re-judged changes made for single cells.
 Per file at level 5 against the smallest other tool (median): source 0.93, documents 0.97, data
 0.89, fonts 0.80, images 0.85, Linux executables 0.78, Windows 0.92, packages 1.00, tarballs
 0.06 (the gzip streams are expanded and rebuilt exactly; 56 of 57 smaller). Level 2 is at or
@@ -145,8 +144,8 @@ rebuilds the zstd frames, is clearly smaller). Per file at the best level, docum
 parity with brotli -D (median 0.99), source and data 0.94, fonts 0.83, images 0.76, Linux
 executables 0.75 and Windows executables 0.90 of the smallest other tool. Levels 0–2 are larger
 than the smallest tool on most text and Windows executables (level 2 median 1.03–1.13). Some
-changes behind this result were made to win single cells; they are being re-judged on their
-general merits (research/TASKS.md, overfit audit). Level 6 was skipped on executables over 30
+changes behind this result were made to win single cells and were re-judged on their
+general merits in the overfit audit. Level 6 was skipped on executables over 30
 MiB. Every decoded file matched.
 
 ## Milestone 11 (2026-10-31)
@@ -288,7 +287,7 @@ same deltas on this set.
 
 ## Earlier held-out sets (before milestone 4)
 
-**Fifth held-out set** (`research/tools/bigcorpus/fair.py`, table FAIR5: 190 files from 129
+**Fifth held-out set** (table FAIR5: 190 files from 129
 repositories in none of the earlier sets, 760 pairs; TypeScript, Python, Rust, Go, C, Java, Ruby,
 C#, Zig, Swift and shell; Markdown, MDX, AsciiDoc, R Markdown, Bikeshed and reStructuredText
 documents and gettext catalogs; JSON, YAML, CSV, XML and lockfiles as data; same method; ndelta
@@ -305,7 +304,7 @@ brotli). Per file, level 5 is smaller than every other tool on 68 of 72 source f
 documents and 53 of 55 data files; level 6 on all source files and documents and 54 of 55 data
 files (it decodes about 3× slower than level 5, so it only wins storage).
 
-**Fourth held-out set** (`research/tools/bigcorpus/fair.py`, table FAIR4: 144 files from 80
+**Fourth held-out set** (table FAIR4: 144 files from 80
 projects in none of the earlier sets, 576 pairs; Go, JavaScript, C, C++, PHP, Ruby, Haskell,
 Racket, Scala, C#, Python, Java, Swift, Elixir, Zig, Rust and shell; Markdown, reStructuredText,
 HTML, Bikeshed and LaTeX documents; YAML, CSV, JSON, GeoJSON, SQL, lockfiles, `go.sum` and
@@ -322,8 +321,7 @@ hdiffz decodes small deltas faster than level 2 and level 0's deltas are larger.
 5 is smaller than every other tool on 57 of 58 source files, 32 of 42 documents and all 44 data
 files.
 
-**Third held-out set, command line against command line** (`research/tools/bigcorpus/fair.py`:
-102 files from about 100 projects never used while tuning, 408 pairs; documents in Markdown,
+**Third held-out set, command line against command line** (102 files from about 100 projects never used while tuning, 408 pairs; documents in Markdown,
 reStructuredText, AsciiDoc, LaTeX, HTML and translations; data as datasets, lockfiles, API
 descriptions, registries and test output; source in many languages; every tool run as a
 program, median of 5 runs, all decodes verified; ndelta `7df128b`, static `dist` CLI):
@@ -340,7 +338,7 @@ ndelta wins every scenario cell of this set. Per file, level 5 is smaller than e
 tool on 34 of 39 source files, 21 of 27 documents and 33 of 36 data files (worst: a
 Kubernetes Markdown page, 1.06).
 
-**Everyday files, held-out half** (`research/tools/bigcorpus`: Wikipedia revisions and
+**Everyday files, held-out half** (Wikipedia revisions and
 translations in 14 scripts, arXiv paper versions, office files saved by LibreOffice and pandoc
 from real text and data histories, fonts, images; same method):
 
@@ -375,10 +373,10 @@ tools as programs, Zucchini + xz -9e the smallest other; ndelta `7df128b`):
 ndelta wins 71 of the 72 scenario cells; it loses ELF arm64 1:many at 1 Gbit/s (1.01, level 2
 against zstd). All 2,385 decodes verified.
 
-**Earlier held-out sets.** The first, command line against command line (`research/tools/bigcorpus`, the half
+**Earlier held-out sets.** The first, command line against command line (the held-out half
 never used for tuning: 69 cases, 258 pairs; every tool run as a program on files, each run's
 output deleted before the next, median of 5 runs (1 above 30 MB), all decodes verified;
-ndelta `e3c8067`, static `dist` CLI; details in `research/LOG.md`):
+ndelta `e3c8067`, static `dist` CLI):
 
 | set | pairs | ndelta -5 size vs smallest other | 1:1 update, 100 Mbit/s – 10 Gbit/s | 1:many and chain decode |
 |---|---|---|---|---|
@@ -457,9 +455,9 @@ that size divided by the smallest any other tool achieved; speeds are MB/s of ne
   the best other tool); on the broad corpora above that holds for binaries but not for text,
   where level 3 is level with brotli -D and level 5 is 4–7% smaller.
 - **Level 1** is smaller than zstd's library everywhere (1.2–2.9× smaller) at 0.3–0.7 of its encode
-  speed. Closing that speed gap is the current work.
+  speed.
 - Level 5 is never larger than level 3: it also tries the levels below it.
-- Runs on other Linux x86-64 machines give byte-identical sizes.
+- Runs on other Linux x86-64 machines produce byte-identical delta sizes.
 
 ## Archives and other machine code
 
@@ -484,7 +482,7 @@ Milestones 8 and later ran these tools with these command lines; the fast preset
 re-run (zstd `--patch-from` -3 and -9, brotli -D -q5 and -q9, xdelta3 -1) differ only in the level.
 `{b}` is the base, `{n}` the new file, `{d}` the delta, `{o}` the output and `{w}` the base size
 clamped to 64 MiB–2 GiB. Each runs as `/usr/bin/time -f %M sh -c CMD`, and every decoded file is
-compared with the new one (`research/tools/bigcorpus/bench.py`).
+compared with the new one.
 
 | tool | version | encode | decode |
 |---|---|---|---|

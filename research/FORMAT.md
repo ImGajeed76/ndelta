@@ -77,7 +77,7 @@ rebuilds. Four rules follow from it, numbered so that they can be cited:
 
 The sections give each layer's order.
 
-**Canonical forms** (2026-11-23, decision D15). Syntax is canonical where this document states
+**Canonical forms** (2026-11-23). Syntax is canonical where this document states
 it; the parse, the tables and the layout are the encoder's choice. Where one structure has several
 byte forms and ndelta's encoder writes only one, decoders refuse the others as corrupt, and the
 sections state each rule:
@@ -185,9 +185,9 @@ definition is the bytes those crates write, at the tag of this version:
 
 | crate | version | source tree SHA-256 |
 |---|---|---|
-| `ndelta-deflate` | 0.1.0 | `605dbfef4460929d0633499dbc3e91641ae1e8a5e2724d18be8987f2fdb57fa4` |
-| `ndelta-xz` | 0.1.0 | `813bb500b2f6a56b8d8ea2b79d0438634b6195e1cd7385c9997fbc4e50698470` |
-| `ndelta-zstd` | 0.1.0 | `8984f8c94befe7276a8f10f73ab61bcac638b8a96a038f44c8a07345ef0d4c68` |
+| `ndelta-deflate` | 0.1.0 | `169d3129de86ab1531aaf90751d380c60b3ec23044bf25e575932e347cfb41ab` |
+| `ndelta-xz` | 0.1.0 | `1193e35e5baa44d02bcf0374f199eb42eea80dd322b604888669d777d71085ac` |
+| `ndelta-zstd` | 0.1.0 | `e9f0cf07b217a082f3a231116373a58ba1d0ac29a4ae1a61aa7190941c5353f3` |
 
 A crate's source tree SHA-256 is the SHA-256 of a listing of every file git tracks under
 `crates/<crate>/` at the tag: one line per file, the SHA-256 of its bytes in lower-case hex, two
@@ -2218,8 +2218,8 @@ not write them, and their numbers are not reused. Their rewritings, described be
 numbers, remain parts of filters 7 (filter 2's), 10 (filters 3's and 9's) and 5 (filter 4's
 layout). Filter 15 is free, as are 0 and every number not listed (with the flags below, every
 combination not listed): decoders refuse them as an unsupported version. (A filter of the
-pointers x86-64 PE images list in their base relocations was measured and not kept, LOG
-2026-11-20; were one added, it would be a flag on filters 7 and 13, not number 15.)
+pointers x86-64 PE images list in their base relocations was measured and not kept; were one
+added, it would be a flag on filters 7 and 13, not number 15.)
 Filter 10: DEX files, at every level when both are DEX files and their ID tables do not all
 keep their indices or only their offsets moved (and, below 4096 bytes, only if smaller than
 the delta without it): filter 3's rewriting, then filter 9's (the references of annotations

@@ -1,4 +1,4 @@
-# Static dictionary (helper core, rounds 6-7, 2026-11-05)
+# Static dictionary
 
 The static dictionary of new text (`crates/ndelta/src/dict.bin`, `dict.rs`; format in
 research/FORMAT.md, "Static dictionary") and how it was made. Every step uses files independent
@@ -18,5 +18,3 @@ Python, Perl, C headers, Rust std; at most two files per project (239 documents,
   table set, literal context and form, and of their ranks' codes (`fast_words.rs`), counted
   from level-3 encodes of the training files from an empty base (research build,
   `NDT_WORDDUMP=1`).
-- `dv.py`, `sim3.py`: round 6's variant sizes per pair and offline estimates (research knobs
-  of round 6, no longer in the library).

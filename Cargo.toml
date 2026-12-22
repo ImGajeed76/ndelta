@@ -4,14 +4,14 @@ members = ["crates/ndelta", "research/examples", "crates/ndelta-cli", "crates/nd
 # A plain `cargo build` or `cargo test` here builds the published crates; the research tools
 # (research/examples, and the third-party crates only they use) with `--workspace` or `-p`.
 default-members = ["crates/ndelta", "crates/ndelta-cli", "crates/ndelta-memmem", "crates/ndelta-sais", "crates/ndelta-sha256", "crates/ndelta-xz", "crates/ndelta-deflate", "crates/ndelta-zstd"]
-# bench, the comparison harness, needs gdelta checked out next to the repository (../gdelta): a
-# workspace of its own, so that a clean checkout builds without it.
-exclude = ["bench", "fuzz", "crates/ndelta-memmem/fuzz", "crates/ndelta-sais/fuzz", "crates/ndelta-xz/fuzz", "crates/ndelta-zstd/fuzz"]
+exclude = ["fuzz", "crates/ndelta-memmem/fuzz", "crates/ndelta-sais/fuzz", "crates/ndelta-xz/fuzz", "crates/ndelta-zstd/fuzz"]
 
 [workspace.package]
 edition = "2024"
 license = "MIT"
 authors = ["Oliver Seifert <github.staging362@passmail.net>"]
+repository = "https://github.com/ImGajeed76/ndelta"
+homepage = "https://docolin.com/imgajeed/ndelta"
 rust-version = "1.92"
 
 [workspace.lints.rust]
@@ -33,8 +33,8 @@ print_stdout = "warn"
 unwrap_used = "warn"
 module_name_repetitions = "allow"
 inline_always = "allow"
-# Denied in the library crates' own code (C21: `clippy.toml`, `ndelta::grow`); tests, the CLI,
-# research and benches grow as they like.
+# Denied in the library crates' own code (`clippy.toml`, `ndelta::grow`); tests, the CLI,
+# and research examples grow as they like.
 disallowed_methods = "allow"
 
 [profile.release]
@@ -47,36 +47,28 @@ debug = 1
 inherits = "release"
 
 # The test gate's profile: optimized, with overflow checks and debug assertions, so that an
-# overflow fails the tests instead of wrapping silently (release) or reaching a downstream debug
-# build first (a +inf price in round_u64, 2026-11-04, found by fuzzing and by a library user).
+# overflow fails tests instead of wrapping silently in release builds.
 [profile.gate]
 inherits = "release"
 overflow-checks = true
 debug-assertions = true
 lto = "thin"
 
-# Distributed binaries: no symbols. Linked statically the CLI starts about 0.3 ms sooner, which
-# decides small-file timings; its ~3,800 start-up relocations packed (RELR, binutils 2.38+) make
-# the binary 89 KB smaller and save ~4% of the kernel's work at start (a few page faults); the
-# code short runs execute placed first (research/tools/textorder: lld, Rust's default linker
-# there) spans fewer of the 64 KiB windows a process faults its code in by: 10-20 fewer faults,
-# 1-5% of the cycles of a small encode or decode. The tables a decode reads are ordered the same
-# way, and sections.ld keeps the C library's tables before them and .rodata before .gcc_except_table, which the linker would otherwise
-# order by the first function the compiler emits (an unrelated change moved every table by
-# 50 KB: +56 KB peak memory on every decode, lib round 46):
+# Distributed binaries: no symbols. Linked statically, the CLI starts about 0.3 ms sooner, which
+# matters for small-file timings; packing ~3,800 start-up relocations (RELR, binutils 2.38+)
+# shrinks the binary by 89 KB and saves ~4% of startup kernel work. Placing the hot functions
+# and decode tables first (`research/tools/textorder/`: `order.txt` and `sections.ld`, passed
+# automatically to `lld` by `crates/ndelta-cli/build.rs` on x86_64 Linux) spans fewer 64 KiB
+# pages on startup (10-20 fewer faults, 1-5% of small encode/decode cycles, and ~0.9 MB lower
+# peak RSS on small decodes). Set `NDELTA_NO_ORDER=1` to omit link ordering.
 #   RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-Wl,-z,pack-relative-relocs" \
 #     cargo build --profile dist --bin ndelta --target x86_64-unknown-linux-gnu
-# The order and sections.ld are added by crates/ndelta-cli/build.rs to every dist build for this target (RUSTFLAGS
-# that name them are not repeated; NDELTA_NO_ORDER=1 leaves them out): the final benchmark of 2026-11-16 built
-# with the two flags above only, and its small decodes peaked 0.9-1.1 MB higher (lib round L6).
-# order.txt is a profile of the code as it was when research/tools/textorder/regen.sh ran: merge checks
-# warn when it has gone stale (textorder/check.py) or one-thread peak memory rose (textorder/rss.py).
 [profile.dist]
 inherits = "release"
 debug = 0
 strip = true
-# The command-line tool aborts on a panic (a bug): its hook prints one line and removes the temporary
-# outputs, as the signal handlers do, so nothing needs to unwind. No landing pads or unwind tables in
-# the code: the binary 276 KB smaller, and fewer pages of it touched (lib round CLI-4). Library users
-# choose for themselves (release keeps unwinding).
+# The command-line tool aborts on a panic (a bug): its hook prints one line and removes temporary
+# outputs, as the signal handlers do, so nothing needs to unwind. Omitting landing pads and unwind
+# tables shrinks the binary by 276 KB and touches fewer pages. Library users choose for themselves
+# (`release` keeps unwinding).
 panic = "abort"

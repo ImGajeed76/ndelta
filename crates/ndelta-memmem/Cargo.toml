@@ -2,7 +2,8 @@
 name = "ndelta-memmem"
 version = "0.1.0"
 description = "Substring search (two-way with SSE2, AVX2 and NEON SIMD), no_std (ndelta's own)"
-repository = "https://github.com/ImGajeed76/ndelta"
+repository.workspace = true
+homepage.workspace = true
 keywords = ["memmem", "search", "substring"]
 categories = ["algorithms", "no-std"]
 include = ["Cargo.toml", "LICENSE", "CREDITS.md", "src/**"]

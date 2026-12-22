@@ -33,7 +33,7 @@ This crate's code is written for ndelta. What it does was learned from reading:
   predictor's settings come from trying them on the stream; hash variants as forks use
   (four bytes, as Chromium's zlib). The code is ndelta's own. The test files in
   `tests/preflate-samples` are preflate-rs's, under its licence (Apache License 2.0,
-  `tests/preflate-samples/LICENSE`). preflate-rs is a development dependency only, for the
-  research example comparing the two.
+  `tests/preflate-samples/LICENSE`). `preflate-rs` is not a dependency of this crate; it is used
+  only in the workspace's `research/examples` for comparison.
 
 - **RFC 1951** (DEFLATE Compressed Data Format Specification 1.3, P. Deutsch) for inflate.

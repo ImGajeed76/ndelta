@@ -39,12 +39,10 @@ THEMES = {
         "text": "#24292f",
         "muted": "#57606a",
         "ref_line": "#6e7781",
-        "ref_bg": "#eaeef2",
         "bar_orange": "#e06c1f",
         "bar_blue": "#2b6cb0",
         "bar_teal": "#0f766e",
         "bar_slate": "#64748b",
-        "bar_highlight": "#c2410c",
     },
     "dark": {
         "bg": "#16181d",
@@ -54,12 +52,10 @@ THEMES = {
         "text": "#e6edf3",
         "muted": "#8b949e",
         "ref_line": "#7d8590",
-        "ref_bg": "#21262d",
         "bar_orange": "#f97316",
         "bar_blue": "#60a5fa",
         "bar_teal": "#2dd4bf",
         "bar_slate": "#94a3b8",
-        "bar_highlight": "#fb923c",
     },
 }
 
@@ -290,7 +286,7 @@ def render_benchmarks_chart(theme: str) -> bytes:
     fig.text(
         0.03,
         0.895,
-        "Geometric mean ratio c per group (lower is better; < 1.00 beats every tested competitor)",
+        "Total delta size ratio c per group (lower is better; < 1.00 beats every tested competitor)",
         fontsize=8.2,
         color=t["muted"],
     )

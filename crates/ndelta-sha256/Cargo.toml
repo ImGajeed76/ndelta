@@ -2,7 +2,8 @@
 name = "ndelta-sha256"
 version = "0.1.0"
 description = "SHA-256 with optional x86 SHA-NI and AArch64 SHA2 intrinsics, no_std (ndelta's own)"
-repository = "https://github.com/ImGajeed76/ndelta"
+repository.workspace = true
+homepage.workspace = true
 keywords = ["sha256", "hash", "digest"]
 categories = ["cryptography", "no-std"]
 include = ["Cargo.toml", "LICENSE", "src/**"]

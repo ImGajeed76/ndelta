@@ -2,7 +2,9 @@
 name = "ndelta-cli"
 version = "0.1.0"
 description = "Command-line front end of ndelta: encode, decode and inspect deltas between files"
-repository = "https://github.com/ImGajeed76/ndelta"
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docolin.com/imgajeed/ndelta"
 readme = "../../README.md"
 keywords = ["delta", "diff", "patch", "compression", "cli"]
 categories = ["compression", "command-line-utilities"]

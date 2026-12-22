@@ -2,7 +2,8 @@
 name = "ndelta"
 version = "0.1.0"
 description = "Delta compression built for text, usable for anything: source, documents, binaries, archives"
-repository = "https://github.com/ImGajeed76/ndelta"
+repository.workspace = true
+homepage.workspace = true
 readme = "../../README.md"
 keywords = ["delta", "diff", "patch", "compression", "binary-diff"]
 categories = ["compression", "encoding", "no-std"]

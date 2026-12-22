@@ -2,7 +2,8 @@
 name = "ndelta-sais"
 version = "0.1.0"
 description = "Suffix array construction by induced sorting (SA-IS), ndelta's own"
-repository = "https://github.com/ImGajeed76/ndelta"
+repository.workspace = true
+homepage.workspace = true
 keywords = ["suffix-array", "sais", "string"]
 categories = ["algorithms"]
 include = ["Cargo.toml", "LICENSE", "CREDITS.md", "src/**"]

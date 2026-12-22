@@ -50,11 +50,15 @@ Ideas this work builds on, and who they come from. Details and links are in
 - **Training corpora**: tokio, rust-analyzer, mdn/content, React, pandas, Rails and
   PostgreSQL histories (their respective authors and licences).
 - **preflate**: Dirk Steinke (original C++ preflate); Microsoft's Rust port `preflate-rs`
-  (Kristof Roomp), used by the container layer to recreate deflate streams bit-exactly. The
-  idea of delta-coding inside compressed containers also appears in precomp (Christian
-  Schneider) and in Google's archive-patcher for APKs.
-- **miniz_oxide** (Frommi, oyvindln and contributors): inflating the base's streams.
-- **memchr** (Andrew Gallant): signature search for the container scan.
+  (Kristof Roomp), whose prediction-plus-correction design inspired `ndelta-deflate`'s
+  bit-exact deflate stream reconstruction (`preflate-rs` is used only in `research/examples`
+  for comparison, not as a runtime dependency). The idea of delta-coding inside compressed
+  containers also appears in precomp (Christian Schneider) and in Google's archive-patcher
+  for APKs.
+- **miniz_oxide** (Frommi, oyvindln and contributors): used in differential tests for
+  `ndelta-deflate`'s inflate implementation.
+- **memchr** (Andrew Gallant): used in differential tests for `ndelta-memmem`'s SIMD
+  substring search.
 - **Windows exception tables (.pdata) as deltas of starts and lengths**: the idea of coding
   tables of sorted addresses by differences is old (e.g. delta-coding of relocation tables in
-  Courgette and in executable packers); this is the helper's application to RUNTIME_FUNCTION.
+  Courgette and in executable packers), applied here to `RUNTIME_FUNCTION`.

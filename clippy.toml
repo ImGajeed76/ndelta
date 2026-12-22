@@ -1,10 +1,9 @@
-# Growth whose size the input decides goes through `ndelta::grow` (C21): fallible by type, free on
+# Growth whose size the input decides goes through `ndelta::grow`: fallible by type, free on
 # 64-bit targets, `TooLarge` on 32-bit ones; in the codec crates through each crate's own fallible
 # helpers (`make_room`, `put`: fallible on every target). The plain forms are refused in all the
-# library crates (`#![deny(clippy::disallowed_methods)]` there; C22: no module allows them as a
-# whole); a growth bounded otherwise (a constant, a buffer already held, room made before) stays
-# plain with an `#[allow]` saying why. Tests, the CLI, research and fuzzing code allow them
-# (workspace lints).
+# library crates (`#![deny(clippy::disallowed_methods)]`, with no module-wide allows); growth
+# bounded otherwise (a constant, a buffer already held, room made before) stays plain with an
+# `#[allow]` explaining why. Tests, the CLI, research, and fuzzing code allow them (workspace lints).
 disallowed-methods = [
     { path = "alloc::vec::Vec::push", reason = "input-driven growth goes through crate::grow; bounded growth says why in an #[allow]" },
     { path = "alloc::vec::Vec::extend_from_slice", reason = "input-driven growth goes through crate::grow; bounded growth says why in an #[allow]" },
@@ -17,9 +16,8 @@ disallowed-methods = [
     { path = "alloc::collections::VecDeque::push_back", reason = "input-driven growth goes through crate::grow; bounded growth says why in an #[allow]" },
     { path = "alloc::collections::VecDeque::push_front", reason = "input-driven growth goes through crate::grow; bounded growth says why in an #[allow]" },
     { path = "alloc::vec::from_elem", reason = "vec![x; n] with an input-driven n goes through crate::room or crate::zeroed; a bounded n says why in an #[allow]" },
-    # C22: the other growth forms clippy can name, refused alike (none or a few sites each); `to_vec`
-    # (an exact copy of a slice held: never past what a `Vec` holds) and the generic `collect` and
-    # `extend` are not (C22 report: their sites listed with their bounds).
+    # Other growth forms clippy can name, refused alike; `to_vec` (exact copy of an already-held
+    # slice) and generic `collect`/`extend` remain allowed where bounded.
     { path = "alloc::vec::Vec::append", reason = "input-driven growth goes through crate::grow; bounded growth says why in an #[allow]" },
     { path = "slice::concat", reason = "input-driven growth goes through crate::grow; bounded growth says why in an #[allow]" },
     { path = "slice::repeat", reason = "an input-driven count goes through crate::grow; a bounded one says why in an #[allow]" },
@@ -30,9 +28,8 @@ disallowed-methods = [
     { path = "std::collections::hash::map::HashMap::insert", reason = "input-driven room goes through crate::grow::map_room; bounded growth says why in an #[allow]" },
     { path = "std::collections::hash::map::HashMap::reserve", reason = "input-driven room goes through crate::grow::map_room; bounded room says why in an #[allow]" },
     { path = "std::collections::hash::set::HashSet::insert", reason = "input-driven growth goes through crate::grow; bounded growth says why in an #[allow]" },
-    # C23 (council round 16, Opus O1, Neon §3.3): the other forms that grow by a count or an
-    # iterator, refused alike: `resize_with`, `splice`, `unzip` (two collections), an entry inserted
-    # through a map's `Entry`, and `VecDeque`'s room and resize.
+    # Forms that grow by a count or an iterator: `resize_with`, `splice`, `unzip`, map `Entry`
+    # insertions, and `VecDeque` capacity/resize methods.
     { path = "alloc::vec::Vec::resize_with", reason = "input-driven growth goes through crate::grow; bounded growth says why in an #[allow]" },
     { path = "alloc::vec::Vec::splice", reason = "input-driven growth goes through crate::grow; bounded growth says why in an #[allow]" },
     { path = "core::iter::Iterator::unzip", reason = "collections an input decides grow through crate::grow; bounded ones say why in an #[allow]" },
@@ -45,8 +42,7 @@ disallowed-methods = [
     { path = "alloc::collections::VecDeque::with_capacity", reason = "input-driven room goes through crate::grow; bounded room says why in an #[allow]" },
     { path = "alloc::collections::VecDeque::reserve", reason = "input-driven room goes through crate::grow; bounded room says why in an #[allow]" },
     { path = "alloc::collections::VecDeque::resize", reason = "input-driven growth goes through crate::grow; bounded growth says why in an #[allow]" },
-    # C24 (council round 17, Neon §4.3, Opus2 §3.4): a set's entry, the maps' and sets' room by a
-    # count, strings' room and `VecDeque`'s exact room.
+    # Set insertions and capacity/reserve methods on maps, sets, strings, and `VecDeque`.
     { path = "alloc::collections::BTreeSet::insert", reason = "one entry an input element: bounded growth says why in an #[allow]" },
     { path = "std::collections::hash::map::HashMap::with_capacity", reason = "input-driven room goes through crate::grow::map_room; bounded room says why in an #[allow]" },
     { path = "std::collections::hash::set::HashSet::with_capacity", reason = "input-driven room goes through crate::grow; bounded room says why in an #[allow]" },

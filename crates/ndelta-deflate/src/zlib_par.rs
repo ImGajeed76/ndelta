@@ -138,9 +138,9 @@ where
     deflate_parallel_within(plain, settings, piece, map).expect("deflate stream past what memory or a Vec holds")
 }
 
-/// [`deflate_parallel`], `None` where the stream's tokens cannot be held (past what a `Vec`
-/// holds, or memory): what a decoder rebuilding a stream calls (on 32-bit targets, unlimited and
-/// on two threads, a stream of 343 MiB and more panicked there; C20 sweep N9).
+/// [`deflate_parallel`], returning `None` where the stream's tokens cannot be held (past what a
+/// `Vec` holds, or memory): what a decoder rebuilding a stream calls (including large streams on
+/// 32-bit targets).
 ///
 /// # Panics
 /// If the settings are out of range, or `map` returns other than `n` pieces.

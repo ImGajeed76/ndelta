@@ -812,7 +812,7 @@ impl Options {
     }
 
     /// Whether deflate streams that zlib did not write (other compressors' gzip and zip
-    /// entries, about a quarter of the bytes in the corpora's archives) are rebuilt from
+    /// entries, roughly a quarter of compressed archive bytes in practice) are rebuilt from
     /// corrections to a prediction of their tokens (on by default with the `corrections`
     /// feature); without, only streams zlib wrote are expanded. Off for receivers built
     /// without `corrections`.
