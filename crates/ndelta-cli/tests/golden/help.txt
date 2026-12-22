@@ -1,24 +1,22 @@
-ndelta: delta compression built for text, usable for anything. Given an old
-version of a file (the base) and a new one, it writes a small delta that
-rebuilds the new version from the base.
+ndelta: encode, decode, and inspect small deltas between file versions.
 
 Usage: ndelta <command> [options] ...
 
 Commands:
-  encode BASE NEW -o DELTA   write a delta that turns BASE into NEW
+  encode BASE NEW -o DELTA   create a delta from BASE to NEW
   decode BASE DELTA -o NEW   rebuild NEW from BASE and DELTA
-  info BASE DELTA            show what DELTA rebuilds and what it needs
+  info BASE DELTA            show size, format, and requirements
 
 Examples:
-  ndelta encode old.txt new.txt -o patch   level 3, the default (-0 to -6)
-  ndelta decode old.txt patch -o new.txt
-  ndelta decode --list items.txt           many deltas in one process
+  ndelta encode old.txt new.txt -o patch.nd   # default level -3 (-0 to -6)
+  ndelta decode old.txt patch.nd -o new.txt   # rebuild new.txt
+  ndelta decode --list items.txt              # batch-decode a TSV list
 
-Each command also takes a history (EARLIER... before NEW or DELTA); 'ndelta
-<command> --help' lists its options, 'ndelta --version' prints the version.
+History: All commands accept EARLIER... versions oldest first in place of BASE.
 
-Environment: NDELTA_COLOR, NDELTA_THREADS, NDELTA_LOG=debug (as --color,
---threads, -vv; options win). No config file: nothing depends on hidden
-settings.
+Environment: NO_COLOR, NDELTA_COLOR, NDELTA_THREADS, NDELTA_LOG=debug (flags
+override env).
 
-Exit status: 0 done, 1 failed, 2 usage error.
+Exit status: 0 ok, 1 error, 2 usage error.
+
+Run 'ndelta <command> --help' for command options.

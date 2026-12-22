@@ -89,11 +89,12 @@ mod usage {
             let o = ndelta(args);
             ok(&o);
             let out = stdout(&o);
-            assert!(out.contains("Commands:") && out.contains("Exit status: 0 done, 1 failed"), "{out}");
+            assert!(out.contains("Commands:") && out.contains("Exit status: 0 ok, 1 error"), "{out}");
             assert!(out.lines().count() <= 24, "one screen: {out}");
         }
         for (args, form) in [
             (&["encode", "--help"][..], "ndelta encode [options] BASE NEW"),
+            (&["encode", "--help-all"], "Advanced limits"),
             (&["decode", "-h"], "ndelta decode [options] BASE DELTA"),
             (&["info", "--help"], "ndelta info [options] BASE DELTA"),
             (&["help", "decode"], "--list FILE"),
@@ -104,11 +105,15 @@ mod usage {
             assert!(stdout(&o).contains(form), "{args:?}: {}", stdout(&o));
         }
         let encode = stdout(&ndelta(&["encode", "--help"]));
-        for fact in ["-4  between -3 and -5", "--no-words", "--xz-high", "--zstd-high", "-d DELTA", "--history-window N", "--history-bytes SIZE", "--history-refs N", "--stream", "--threads N", "Exit status"] {
+        for fact in ["-4   smaller than -3", "-d DELTA", "--check", "--stream", "--threads N", "--help-all", "Exit status"] {
             assert!(encode.contains(fact), "{fact}: {encode}");
         }
+        let encode_all = stdout(&ndelta(&["encode", "--help-all"]));
+        for fact in ["--no-words", "--xz-high", "--zstd-high", "--history-window N", "--history-bytes SIZE", "--history-refs N", "--limit NAME=VALUE"] {
+            assert!(encode_all.contains(fact), "{fact}: {encode_all}");
+        }
         let decode = stdout(&ndelta(&["decode", "--help"]));
-        for fact in ["--max-output SIZE", "--max-memory SIZE", "--list FILE", "LINE: PATH: ERROR", "Examples:"] {
+        for fact in ["--max-output SIZE", "--max-memory SIZE", "--list FILE", "BASE<TAB>DELTA<TAB>OUT", "Examples:"] {
             assert!(decode.contains(fact), "{fact}: {decode}");
         }
         let info = stdout(&ndelta(&["info", "--help"]));
@@ -166,12 +171,12 @@ mod usage {
         usage_error(&["completions", "tcsh"], "completions for bash, zsh or fish, not 'tcsh'", "ndelta --help");
         // 32-bit builds take index tables up to 2^26 positions.
         let bits = if cfg!(target_pointer_width = "64") { "16 to 30" } else { "16 to 26" };
-        usage_error(&["encode", "--limit", "index-bits=40", "a", "b"], &format!("--limit index-bits: 40 is outside {bits}"), "ndelta encode --help");
-        usage_error(&["encode", "--limit", "index-bits=none", "a", "b"], &format!("--limit index-bits: cannot be none: {bits}"), "ndelta encode --help");
-        usage_error(&["encode", "--limit", "suffix-array-max=2G", "a", "b"], "--limit suffix-array-max: 2G is outside 1M to 1G", "ndelta encode --help");
-        usage_error(&["encode", "--limit", "idex-bits=20", "a", "b"], "--limit: no limit named 'idex-bits' (did you mean index-bits?)", "ndelta encode --help");
-        usage_error(&["encode", "--limit", "xz-memory=lots", "a", "b"], "--limit xz-memory: not a size: lots (bytes, or with K, M, G or T; or none)", "ndelta encode --help");
-        usage_error(&["encode", "--max-slowdown", "50", "a", "b"], "--max-slowdown: a percentage from 100 to 65535, or none, not 50", "ndelta encode --help");
+        usage_error(&["encode", "--limit", "index-bits=40", "a", "b"], &format!("--limit index-bits: 40 is outside {bits}"), "ndelta encode --help-all");
+        usage_error(&["encode", "--limit", "index-bits=none", "a", "b"], &format!("--limit index-bits: cannot be none: {bits}"), "ndelta encode --help-all");
+        usage_error(&["encode", "--limit", "suffix-array-max=2G", "a", "b"], "--limit suffix-array-max: 2G is outside 1M to 1G", "ndelta encode --help-all");
+        usage_error(&["encode", "--limit", "idex-bits=20", "a", "b"], "--limit: no limit named 'idex-bits' (did you mean index-bits?)", "ndelta encode --help-all");
+        usage_error(&["encode", "--limit", "xz-memory=lots", "a", "b"], "--limit xz-memory: not a size: lots (bytes, or with K, M, G or T; or none)", "ndelta encode --help-all");
+        usage_error(&["encode", "--max-slowdown", "50", "a", "b"], "--max-slowdown: a percentage from 100 to 65535, or none, not 50", "ndelta encode --help-all");
         let o = ndelta(&["encode", "--limit", "index-bits", "a", "b"]);
         assert_eq!(o.status.code(), Some(2));
         assert!(stderr(&o).starts_with("ndelta: --limit takes NAME=VALUE, not 'index-bits' (names: suffix-array-max, "), "{}", stderr(&o));
@@ -226,7 +231,7 @@ mod safety {
         let before = fs::read(&base).unwrap();
         let o = ndelta(&["decode", p(&base), p(&delta), "-o", p(&base)]);
         assert_eq!(o.status.code(), Some(1));
-        assert_eq!(stderr(&o), format!("ndelta: cannot write '{}': it exists (add -f to overwrite it)\n", base.display()));
+        assert_eq!(stderr(&o), format!("ndelta: '{}' already exists (pass -f to overwrite)\n", base.display()));
         assert_eq!(fs::read(&base).unwrap(), before);
         let o = ndelta(&["decode", "-f", p(&base), p(&delta), "-o", p(&base)]);
         ok(&o);
@@ -258,14 +263,14 @@ mod safety {
         for (args, stdin) in [(vec!["decode", p(&other_base), p(&delta), "-o", p(&out)], Vec::new()), (vec!["decode", p(&other_base), "-", "-o", p(&out)], fs::read(&delta).unwrap())] {
             let o = run(&args, &stdin);
             assert_eq!(o.status.code(), Some(1), "{args:?}");
-            assert!(stderr(&o).contains("fails its check"), "{}", stderr(&o));
-            assert!(stderr(&o).contains("nothing was written"), "{}", stderr(&o));
+            assert!(stderr(&o).contains("failed integrity check"), "{}", stderr(&o));
+            assert!(stderr(&o).contains("no output file was written"), "{}", stderr(&o));
             assert!(!out.exists(), "no output file");
         }
         // To stdout the data is written as it comes: the message says so.
         let o = ndelta(&["decode", p(&other_base), p(&delta), "-o", "-"]);
         assert_eq!(o.status.code(), Some(1));
-        assert!(stderr(&o).contains("the data written to stdout is not the new data"), "{}", stderr(&o));
+        assert!(stderr(&o).contains("bytes already written to stdout are invalid"), "{}", stderr(&o));
         ok(&ndelta(&["decode", p(&base), p(&delta), "-o", p(&out)]));
     }
 
@@ -281,7 +286,7 @@ mod safety {
         let o = ndelta(&["decode", p(&base), p(&cut), "-o", p(&out)]);
         assert_eq!(o.status.code(), Some(1));
         assert_eq!(stdout(&o), "");
-        assert!(stderr(&o).contains("decode it against the file it was made from"), "{}", stderr(&o));
+        assert!(stderr(&o).contains("encoded from a different base"), "{}", stderr(&o));
         assert!(!out.exists(), "no output file");
         fs::write(&out, b"kept").unwrap();
         assert_eq!(ndelta(&["decode", "-f", p(&base), p(&cut), "-o", p(&out)]).status.code(), Some(1));
@@ -406,15 +411,19 @@ mod streams {
     fn the_summary_line_is_shown_with_v_and_never_with_q() {
         let dir = scratch("summary");
         let (base, new, delta) = pair(&dir);
-        let size = fs::metadata(&new).unwrap().len();
         let o = ndelta(&["encode", "-v", p(&base), p(&new), "-o", p(&dir.join("d"))]);
         assert_eq!(o.status.code(), Some(0));
         let line = stderr(&o);
-        let new_len = thousands(size);
-        assert!(line.starts_with(&format!("wrote {}: {new_len} -> ", dir.join("d").display())) && line.contains("% of new) in ") && line.lines().count() == 1, "{line}");
+        assert!(line.starts_with(&format!("wrote {}: ", dir.join("d").display())) && line.contains("% of ") && line.contains(") in ") && line.lines().count() == 1, "{line}");
         let o = ndelta(&["decode", "-v", p(&base), p(&delta), "-o", p(&dir.join("o"))]);
         let line = stderr(&o);
-        assert!(line.starts_with(&format!("wrote {}: {new_len} bytes from a ", dir.join("o").display())) && line.contains("-byte delta in "), "{line}");
+        assert!(line.starts_with(&format!("wrote {}: ", dir.join("o").display())) && line.contains(" from ") && line.contains(" delta in "), "{line}");
+        // Checked delta decode summary reports ", check ok".
+        let checked = dir.join("checked.nd");
+        ok(&ndelta(&["encode", "-q", "--check", p(&base), p(&new), "-o", p(&checked)]));
+        let o = ndelta(&["decode", "-vf", p(&base), p(&checked), "-o", p(&dir.join("o"))]);
+        assert_eq!(o.status.code(), Some(0));
+        assert!(stderr(&o).contains(", check ok"), "{}", stderr(&o));
         ok(&ndelta(&["encode", "-v", "-q", "-f", p(&base), p(&new), "-o", p(&dir.join("d"))]));
         ok(&ndelta(&["decode", "-qf", p(&base), p(&delta), "-o", p(&dir.join("o"))]));
     }
@@ -426,7 +435,8 @@ mod streams {
         let o = ndelta(&["decode", "--max-output", "1K", p(&base), p(&delta), "-o", p(&dir.join("o"))]);
         assert_eq!(o.status.code(), Some(1));
         let n = thousands(fs::metadata(&new).unwrap().len());
-        assert_eq!(stderr(&o), format!("ndelta: '{}' rebuilds {n} bytes, more than --max-output 1,024\n", delta.display()));
+        let err = stderr(&o);
+        assert!(err.contains(&format!("({n} bytes)")) && err.contains("--max-output 1.0 KiB (1,024 bytes)"), "{err}");
         assert!(!dir.join("o").exists());
     }
 
@@ -460,7 +470,7 @@ mod streams {
         let o = ndelta(&["decode", "--max-output", &exact, "--max-memory", "1K", p(&base), p(&delta), "-o", p(&out)]);
         assert_eq!(o.status.code(), Some(1));
         let err = stderr(&o);
-        assert!(err.contains("--max-memory 1,024"), "{err}");
+        assert!(err.contains("--max-memory 1.0 KiB (1,024 bytes)"), "{err}");
         assert!(!out.exists());
 
         // Sufficient --max-memory decodes cleanly.
@@ -471,7 +481,7 @@ mod streams {
         // Stdin streaming decode (`decode BASE -`) forwards --max-memory.
         let o = run(&["decode", "--max-output", &exact, "--max-memory", "1K", p(&base), "-", "-o", p(&out)], &delta_bytes);
         assert_eq!(o.status.code(), Some(1), "stderr: {}", stderr(&o));
-        assert!(stderr(&o).contains("--max-memory 1,024"), "{}", stderr(&o));
+        assert!(stderr(&o).contains("--max-memory 1.0 KiB (1,024 bytes)"), "{}", stderr(&o));
         assert!(!out.exists());
         ok(&run(&["decode", "--max-output", &exact, "--max-memory", "256K", p(&base), "-", "-o", p(&out)], &delta_bytes));
         assert_eq!(fs::read(&out).unwrap(), new_bytes);
@@ -483,7 +493,7 @@ mod streams {
         fs::write(&list, format!("{}\t{}\t{}\n", base.display(), delta.display(), list_out.display())).unwrap();
         let o = ndelta(&["decode", "--max-memory", "1K", "--list", p(&list)]);
         assert_eq!(o.status.code(), Some(1));
-        assert!(stderr(&o).contains("output or memory limit"), "{}", stderr(&o));
+        assert!(stderr(&o).contains("--max-memory 1.0 KiB (1,024 bytes)"), "{}", stderr(&o));
         assert!(!list_out.exists());
         ok(&ndelta(&["decode", "--max-memory", "256K", "--list", p(&list)]));
         assert_eq!(fs::read(&list_out).unwrap(), new_bytes);
@@ -495,7 +505,7 @@ mod streams {
         fs::write(&d2, &d2_bytes).unwrap();
         let o = ndelta(&["decode", "--max-memory", "1K", p(&base), "-d", p(&delta), p(&d2), "-o", p(&out)]);
         assert_eq!(o.status.code(), Some(1), "stderr: {}", stderr(&o));
-        assert!(stderr(&o).contains("--max-memory 1,024"), "{}", stderr(&o));
+        assert!(stderr(&o).contains("--max-memory 1.0 KiB (1,024 bytes)"), "{}", stderr(&o));
         assert!(!out.exists());
         // d2's container scans version 1, which -d rebuilt: its streams are taken from the budget.
         ok(&ndelta(&["decode", "--max-memory", "1M", p(&base), "-d", p(&delta), p(&d2), "-o", p(&out)]));
@@ -503,7 +513,7 @@ mod streams {
         fs::remove_file(&out).unwrap();
         let o = ndelta(&["info", "--max-memory", "1K", p(&base), "-d", p(&delta), p(&d2)]);
         assert_eq!(o.status.code(), Some(1), "stderr: {}", stderr(&o));
-        assert!(stderr(&o).contains("--max-memory 1,024"), "{}", stderr(&o));
+        assert!(stderr(&o).contains("--max-memory 1.0 KiB (1,024 bytes)"), "{}", stderr(&o));
         ok(&ndelta(&["info", "--max-memory", "1M", p(&base), "-d", p(&delta), p(&d2)]));
     }
 
@@ -935,12 +945,12 @@ mod info {
             let o = ndelta(&["info", p(&base), p(&delta)]);
             ok(&o);
             let out = stdout(&o);
-            assert!(out.contains(&format!("rebuilds  {} bytes", thousands(size))), "{out}");
-            assert!(out.contains("\ncoded as  "), "{out}");
+            assert!(out.contains(&format!("({} bytes)", thousands(size))), "{out}");
+            assert!(out.contains("\nformat    "), "{out}");
             assert!(out.contains("\ncheck     none\n"), "{out}");
-            assert!(out.contains("needs     the base alone; "), "{out}");
+            assert!(out.contains("requires  base file"), "{out}");
             if extra.is_some() {
-                assert!(!out.contains("words"), "{out}");
+                assert!(!out.contains("word dictionary"), "{out}");
             }
         }
     }
@@ -1128,7 +1138,12 @@ mod history {
         assert_eq!(fs::read(&out).unwrap(), versions[2]);
         let o = ndelta(&["info", p(&v[0]), "-d", p(&d1), p(&d2)]);
         ok(&o);
-        assert!(stdout(&o).starts_with(&format!("delta     {} bytes\nrebuilds  {} bytes\n", thousands(fs::metadata(&d2).unwrap().len()), thousands(versions[2].len() as u64))), "{}", stdout(&o));
+        let info_out = stdout(&o);
+        assert!(
+            info_out.contains(&format!("delta     {} B\n", fs::metadata(&d2).unwrap().len()))
+                && info_out.contains(&format!("({} bytes)\n", thousands(versions[2].len() as u64))),
+            "{info_out}"
+        );
         let o = ndelta(&["decode", p(&v[0]), p(&d1), "-d", p(&d2)]);
         assert_eq!(o.status.code(), Some(2), "the last path cannot be a -d delta");
         // With a history ending in -d DELTA, --json base_bytes is the rebuilt previous version's length, not the delta's.
@@ -1163,10 +1178,14 @@ mod history {
         let (bp, dp) = (dir.join("b"), dir.join("d"));
         fs::write(&bp, &b).unwrap();
         fs::write(&dp, &delta).unwrap();
-        let o = ndelta(&["decode", p(&bp), p(&dp), "-o", p(&dir.join("o"))]);
+        let out = dir.join("o");
+        let o = ndelta(&["decode", p(&bp), p(&dp), "-o", p(&out)]);
         assert_eq!(o.status.code(), Some(1));
         let err = stderr(&o);
-        assert!(err.contains("needs the 2 versions before it") && err.contains(&format!("ndelta decode V1 '{}' '{}' -o NEW", bp.display(), dp.display())), "{err}");
+        assert!(
+            err.contains("requires 2 earlier versions") && err.contains(&format!("ndelta decode V1 '{}' '{}' -o '{}'", bp.display(), dp.display(), out.display())),
+            "{err}"
+        );
         let o = ndelta(&["info", "--json", p(&bp), p(&dp)]);
         ok(&o);
         assert!(stdout(&o).contains("\"rebuilds_bytes\":null") && stdout(&o).contains("\"versions_needed\":2"), "{}", stdout(&o));
@@ -1275,8 +1294,8 @@ mod list {
         let o = ndelta(&["decode", "--list", p(&list_path)]);
         assert_eq!(o.status.code(), Some(1));
         let err = stderr(&o);
-        assert!(err.starts_with(&format!("2: {}: ", items[1][1].display())), "{err}");
-        assert!(err.ends_with("ndelta: 1 of 3 items failed\n"), "{err}");
+        assert!(err.starts_with(&format!("ndelta: {}:2: cannot apply '{}'", list_path.display(), items[1][1].display())), "{err}");
+        assert!(err.ends_with("ndelta: 1 of 3 items failed (2 written; pass -f to overwrite on retry)\n"), "{err}");
         assert!(decoded(&items[0]) && decoded(&items[2]));
         assert!(!items[1][2].exists(), "a failed item's output is not written");
     }
@@ -1291,7 +1310,7 @@ mod list {
         let o = ndelta(&["decode", "--list", p(&list_path)]);
         assert_eq!(o.status.code(), Some(1));
         let err = stderr(&o);
-        assert!(err.starts_with(&format!("1: {}: no such file\n", items[0][0].display())), "{err}");
+        assert!(err.starts_with(&format!("ndelta: {}:1: {}: no such file\n", list_path.display(), items[0][0].display())), "{err}");
         assert!(!items[0][2].exists() && decoded(&items[1]) && decoded(&items[2]));
     }
 
@@ -1307,8 +1326,15 @@ mod list {
     fn an_item_whose_output_is_its_base_is_safe() {
         let dir = scratch("list-output-is-base");
         let (items, _) = items(&dir);
+        let before = fs::read(&items[0][0]).unwrap();
         let list = format!("{}\t{}\t{}\n", items[0][0].display(), items[0][1].display(), items[0][0].display());
-        ok(&run(&["decode", "--list", "-"], list.as_bytes()));
+        // Without -f, --list refuses to overwrite an existing output and keeps it intact.
+        let o = run(&["decode", "--list", "-"], list.as_bytes());
+        assert_eq!(o.status.code(), Some(1), "stderr: {}", stderr(&o));
+        assert!(stderr(&o).contains("already exists (pass -f to overwrite)"), "{}", stderr(&o));
+        assert_eq!(fs::read(&items[0][0]).unwrap(), before);
+        // With -f, overwriting the base itself works safely via temp rename.
+        ok(&run(&["decode", "-f", "--list", "-"], list.as_bytes()));
         assert_eq!(fs::read(&items[0][0]).unwrap(), fs::read(&items[0][3]).unwrap());
     }
 
@@ -1367,6 +1393,7 @@ mod review {
             (&["--no-xz"], "--no-xz has no effect on decode"),
             (&["--stream"], "--stream has no effect on decode"),
             (&["--level", "5"], "--level has no effect on decode"),
+            (&["--check"], "decode verifies checked deltas automatically (--check is an encode option)"),
         ] {
             let mut args = vec!["decode"];
             args.extend(extra);
@@ -1380,7 +1407,7 @@ mod review {
         let o = ndelta(&["info", p(&base), p(&delta), "-o", p(&dir.join("x"))]);
         assert_eq!(o.status.code(), Some(0));
         assert_eq!(stderr(&o), "ndelta: -o has no effect on info\n");
-        assert!(stdout(&o).contains("coded as  ") && !dir.join("x").exists());
+        assert!(stdout(&o).contains("format    ") && !dir.join("x").exists());
         // -q silences the notes too; unknown options stay usage errors.
         ok(&ndelta(&["decode", "-q", "-3", "-f", p(&base), p(&delta), "-o", p(&out)]));
         assert_eq!(ndelta(&["decode", "--frob", p(&base), p(&delta)]).status.code(), Some(2));
@@ -1411,7 +1438,7 @@ mod review {
     fn bad_output_paths_fail_before_any_work_and_leave_nothing() {
         let dir = scratch("bad-paths");
         let (base, new, _) = pair(&dir);
-        for (target, why) in [("", "no file name given"), ("nothere/", "that names a folder, not a file"), ("nothere/x", "its folder does not exist")] {
+        for (target, why) in [("", "empty path"), ("nothere/", "path names a directory, not a file"), ("nothere/x", "parent directory does not exist")] {
             let o = command().current_dir(&dir).args(["encode", p(&base), p(&new), "-o", target]).output().unwrap();
             assert_eq!(o.status.code(), Some(1), "{target:?}");
             assert_eq!(stderr(&o), format!("ndelta: cannot write '{target}': {why}\n"));
@@ -1459,8 +1486,8 @@ mod review {
         let o = ndelta(&["info", p(&v0), "-d", p(&d1), p(&d2)]);
         ok(&o);
         let out = stdout(&o);
-        assert!(out.contains(&format!("rebuilds  {} bytes", thousands(v[2].len() as u64))) && out.contains("\ncoded as  ") && out.contains("\nneeds     "), "{out}");
-        assert!(!out.contains("the 0 versions"), "{out}");
+        assert!(out.contains("delta     ") && out.contains(&format!("({} bytes)", thousands(v[2].len() as u64))) && out.contains("\nformat    ") && out.contains("\nrequires  "), "{out}");
+        assert!(!out.contains("0 earlier versions"), "{out}");
         let o = ndelta(&["info", "--json", p(&v0), "-d", p(&d1), p(&d2)]);
         ok(&o);
         assert!(stdout(&o).contains(&format!("\"rebuilds_bytes\":{}", v[2].len())), "{}", stdout(&o));
@@ -1518,7 +1545,7 @@ mod review {
                 line.clear();
                 let n = reader.read_line(&mut line).unwrap();
                 assert!(n > 0, "ndelta exited before opening its temporary output");
-                if line.contains("output:") && line.contains("through") {
+                if line.contains("output:") && line.contains("via temp") {
                     return (line, reader);
                 }
             }
@@ -1618,7 +1645,7 @@ mod review {
             fs::set_permissions(&out, fs::Permissions::from_mode(0o444)).unwrap();
             let o = ndelta(&["decode", p(&base), p(&delta), "-o", p(&out)]);
             assert_eq!(o.status.code(), Some(1));
-            assert_eq!(stderr(&o), format!("ndelta: cannot write '{}': the file is read-only (make it writable, or write elsewhere)\n", out.display()));
+            assert_eq!(stderr(&o), format!("ndelta: cannot write '{}': file is read-only (make it writable, or choose another path)\n", out.display()));
             assert_eq!(fs::read(&out).unwrap(), b"kept");
         }
 
@@ -1658,7 +1685,7 @@ mod review {
             ok(&o);
             assert_eq!(fs::read(&out).unwrap(), fs::read(&new).unwrap());
             assert_eq!(o2.status.code(), Some(1));
-            assert!(stderr(&o2).contains("it is also an input"), "{}", stderr(&o2));
+            assert!(stderr(&o2).contains("output is also an input"), "{}", stderr(&o2));
             assert_eq!(fs::read(&inner_base).unwrap(), fs::read(&base).unwrap(), "the input is intact");
         }
 
@@ -1890,7 +1917,7 @@ mod review {
                 fs::write(&target, b"kept").unwrap();
                 let (code, out) = run_pty(&["decode", p(&base), p(&delta), "-o", p(&target)], &[("NO_COLOR", "1")], "[y/N] ", reply);
                 assert_eq!(code, want_code, "reply {reply:?}: {out}");
-                assert!(out.contains("exists; overwrite? [y/N]"), "reply {reply:?}: {out}");
+                assert!(out.contains("already exists. Overwrite? [y/N]"), "reply {reply:?}: {out}");
                 if overwrites {
                     assert_eq!(fs::read(&target).unwrap(), expected, "reply {reply:?}");
                 } else {
@@ -1919,8 +1946,17 @@ mod docs {
     use super::info::json;
 
     /// Every help screen: name, arguments.
-    const SCREENS: [(&str, &[&str]); 5] = [
+    const SCREENS: [(&str, &[&str]); 6] = [
         ("overview", &[]),
+        ("help", &["--help"]),
+        ("encode", &["encode", "--help"]),
+        ("encode-all", &["encode", "--help-all"]),
+        ("decode", &["decode", "--help"]),
+        ("info", &["info", "--help"]),
+    ];
+
+    /// Help screens mirrored into `README.md` (`<!-- help NAME -->` blocks).
+    const README_SCREENS: [(&str, &[&str]); 4] = [
         ("help", &["--help"]),
         ("encode", &["encode", "--help"]),
         ("decode", &["decode", "--help"]),
@@ -1987,7 +2023,7 @@ mod docs {
     fn the_readme_reference_is_the_help_the_tool_prints() {
         let path = readme_path();
         let mut readme = fs::read_to_string(&path).unwrap();
-        for (name, args) in SCREENS.iter().skip(1) {
+        for (name, args) in README_SCREENS {
             let open = format!("<!-- help {name} -->\n```text\n");
             let start = readme.find(&open).unwrap_or_else(|| panic!("README has no {open:?} block")) + open.len();
             let end = start + readme[start..].find("```\n<!-- /help -->").unwrap();
@@ -2258,7 +2294,7 @@ fn pipes_are_read_to_their_end() {
     let wrote_delta = pipe.finish();
     assert!(o.status.success(), "{}", stderr(&o));
     assert!(wrote_delta, "decode -vv did not read DELTA FIFO to EOF: {}", stderr(&o));
-    assert!(stderr(&o).contains("from a pipe"), "{}", stderr(&o));
+    assert!(stderr(&o).contains("from pipe"), "{}", stderr(&o));
     assert_eq!(fs::read(dir.join("out")).unwrap(), new);
     // BASE and DELTA from pipes for info: both read to their end.
     let base_pipe = Fifo::new(&dir, "base-pipe", base.clone());

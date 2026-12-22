@@ -1,6 +1,6 @@
 .TH NDELTA 1 "" "ndelta 0.1.0" "User Commands"
 .SH NAME
-ndelta \- delta compression built for text, usable for anything
+ndelta \- encode, decode, and inspect small deltas between file versions
 .SH SYNOPSIS
 .B ndelta encode
 [\fIoptions\fR] \fIBASE\fR \fINEW\fR [\fB\-o\fR \fIDELTA\fR]
@@ -24,248 +24,251 @@ ndelta \- delta compression built for text, usable for anything
 [\fIoptions\fR] \fIEARLIER...\fR \fIDELTA\fR
 .br
 .SH DESCRIPTION
-Given an old version of a file (the base) and a new one, ndelta writes a small delta that rebuilds the new version from the base.
+Given an old version of a file (BASE) and a new one (NEW), ndelta writes a compact delta that rebuilds NEW from BASE.
 .SH COMMANDS
 .TP
 .B encode BASE NEW \-o DELTA
-write a delta that turns BASE into NEW
+create a delta from BASE to NEW
 .TP
 .B decode BASE DELTA \-o NEW
 rebuild NEW from BASE and DELTA
 .TP
 .B info BASE DELTA
-show what DELTA rebuilds and what it needs
+show size, format, and requirements
 .SH OPTIONS OF ENCODE
 .TP
 .B \-0
-fastest decoding (raw)
+fastest decode, largest deltas (uncompressed)
 .TP
 .B \-1
-fastest of the compressed levels
+fastest compressed encode and decode
 .TP
 .B \-2
-as \-3, with text coded for fast decoding
+faster decode than \-3 on text
 .TP
 .B \-3
-the default
+balanced size and speed (default)
 .TP
 .B \-4
-between \-3 and \-5: faster to encode than \-5, faster to decode on fonts and images
+smaller than \-3; faster decode than \-5 on fonts and images
 .TP
 .B \-5
-small
+smaller than \-4, slower to encode
 .TP
 .B \-6
-smallest, slower to decode; also expands xz streams and the zstd tool's high levels (see \-\-xz\-high, \-\-zstd\-high)
+smallest deltas, slowest to decode (expands xz and high\-level zstd)
 .TP
 .BI \-o " PATH"
-write the output to PATH (\- for stdout). Default: stdout, but not to a terminal. The file is written whole, then put in place: a failed or interrupted run leaves no file, or the old one as it was
+write output to PATH atomically (\- for stdout; default when redirected)
 .TP
-.B \-f
-replace an existing output file without asking (also \-\-force). Outside a terminal an existing file is refused without it
+.B \-f, \-\-force
+overwrite existing output without asking (required to overwrite when not in a terminal)
 .TP
 .BI \-d " DELTA"
-an earlier version of a history, given as the delta that rebuilds it
-.TP
-.BI \-\-threads " N"
-use up to N threads (default: every core); the delta is the same for any N
-.TP
-.BI \-\-level " N"
-the same as \-N
-.TP
-.B \-\-stream
-read NEW window by window: bounded memory for huge files, without the archive and executable layers. NEW must be a file
-.TP
-.B \-\-xz\-high
-also expand xz streams (.tar.xz) below \-6, as \-6 does (from \-2: archives are left compressed at \-0 and \-1): deltas about a tenth of the size, decoded as slowly as xz compresses
-.TP
-.B \-\-zstd\-high
-also expand the zstd tool's levels 16\-21 (.pkg.tar.zst) below \-6, as \-6 does: deltas about a third of the size, decoded at a few MB/s
-.TP
-.B \-\-no\-xz\-high
-\-6 without expanding xz streams: decoding at the speed of the other levels
-.TP
-.B \-\-no\-zstd\-high
-\-6 without expanding the zstd tool's high levels (levels 3 and 4 still are)
-.TP
-.B \-\-words
-rewrite text with the base's own vocabulary below \-5 too, where that makes the delta smaller
-.TP
-.B \-\-zstd\-after
-from \-1 up, code mostly new binary data (fonts with new outlines) as one zstd frame after the base where clearly smaller, as \-2 does
-.TP
-.B \-\-big\-streams
-expand compressed streams of up to 4 GiB of plain text, 4 GiB in all (default 256 MiB, 1 GiB in all; 32\-bit builds stay at 256 MiB): smaller deltas of large archives, using a few times their plain size in memory to encode and to decode
-.TP
-.BI \-\-max\-slowdown " PCT"
-take a smaller coding only where it decodes within PCT percent of the fastest one's time (at least 100; none for no cap). Default: 125 at \-1 to \-3, 150 at \-4, 400 at \-5, 1000 at \-6. \-1 to \-3 also price slower codings in size; for size first, use \-5 or \-6 with none
-.TP
-.BI \-\-limit " NAME=VALUE"
-raise, lower or remove one of the encoder's limits (below); repeatable
-.TP
-.BI \-\-history\-window " N"
-after a history, consider only the last N earlier versions besides the one before (all: every version given, the default). Bounds the encode's time and memory on long histories; a delta may name versions at any distance
-.TP
-.BI \-\-history\-bytes " SIZE"
-after a history, consider earlier versions up to SIZE bytes in all, nearest first (K, M, G, T for KiB, MiB, GiB, TiB; all for no limit). Default: 1G, which bounds the encode's memory on huge files
-.TP
-.BI \-\-history\-refs " N"
-after a history, name at most N earlier versions besides the one before (all for no limit). Default: 7; each one named costs a little in the delta
+pass an earlier version as a delta instead of a full file
 .TP
 .B \-\-check
-end the delta with a check of the new data (5 bytes): decoded against the wrong base or damaged, it fails instead of giving wrong data; for deltas stored or sent without a hash of their own
+append a 5\-byte integrity check verified on decode
+.TP
+.BI \-\-threads " N"
+use up to N threads (default: all cores; output is identical for any N)
+.TP
+.B \-\-stream
+encode NEW in bounded\-memory windows for huge files (NEW must be a regular file)
 .TP
 .B \-\-json
-print a summary as one JSON object on stdout, errors too (the output must then be a file: \-o PATH)
+print a JSON summary on stdout, including errors (requires \-o PATH)
 .TP
 .B \-q
-no summary line and no notes
+suppress summary, progress, and notes
 .TP
 .B \-v
-the summary line also when stderr is not a terminal; \-vv also what the tool does and why (as NDELTA_LOG=debug)
+print summary even when stderr is not a terminal (\-vv for debug trace)
 .TP
 .BI \-\-color " WHEN"
-always, never or auto (the default: color on a terminal, unless NO_COLOR is set)
+color output: always, never, or auto (default: auto)
 .TP
-.B \-h
-this help (also \-\-help)
+.B \-h, \-\-help
+show this help
+.TP
+.B \-\-help\-all
+show tuning flags, history limits, feature switches, and \-\-limit
+.TP
+.BI \-\-level " N"
+set compression level 0\-6 (same as \-0..\-6; default: 3)
+.TP
+.B \-\-xz\-high
+expand .xz streams at \-2..\-5 (default at \-6)
+.TP
+.B \-\-zstd\-high
+expand zstd 16\-21 streams at \-2..\-5 (default at \-6)
+.TP
+.B \-\-no\-xz\-high
+at \-6, skip expanding .xz streams (faster decode)
+.TP
+.B \-\-no\-zstd\-high
+at \-6, skip expanding zstd level 16\-21 streams
+.TP
+.B \-\-words
+enable word\-dictionary text rewriting at levels \-1 to \-4 (on at \-5..\-6)
+.TP
+.B \-\-zstd\-after
+at \-1, allow zstd\-compressed trailing binary data (on at \-2..\-6)
+.TP
+.B \-\-big\-streams
+expand compressed streams up to 4 GiB each / 4 GiB total (default: 256 MiB / 1 GiB; 32\-bit stays 256 MiB)
+.TP
+.BI \-\-max\-slowdown " PCT"
+only pick a smaller coding if decode stays within PCT% of fastest (min 100, or none; default: 125 at \-1..\-3, 150 at \-4, 400 at \-5, 1000 at \-6)
+.TP
+.BI \-\-limit " NAME=VALUE"
+override an advanced encoder limit (see below; repeatable)
+.TP
+.BI \-\-history\-window " N"
+consider only the last N earlier versions besides the previous one (default: all)
+.TP
+.BI \-\-history\-bytes " SIZE"
+cap total earlier\-version bytes considered, newest first (K/M/G/T, or all; default: 1G)
+.TP
+.BI \-\-history\-refs " N"
+reference at most N earlier versions besides the previous one (or all; default: 7)
 .TP
 .B \-\-no\-containers
-archives and compressed streams left as they are
+leave archives and compressed streams unexpanded
 .TP
 .B \-\-no\-xz
-xz streams left compressed
+leave xz streams compressed
 .TP
 .B \-\-no\-zstd
-zstd frames left compressed
+leave zstd frames compressed
 .TP
 .B \-\-no\-jvm
-DEX and Java class files not renumbered
+do not normalize DEX and Java class files
 .TP
 .B \-\-no\-corrections
-only deflate streams zlib wrote are expanded
+only expand standard zlib deflate streams
 .TP
 .B \-\-no\-cm
-\-6 without context mixing
+disable context mixing at \-6
 .TP
 .B \-\-no\-fonts
-TrueType outlines left as they are
+leave TrueType font outlines unchanged
 .TP
 .B \-\-no\-base64
-base64 text left encoded
+leave base64 text encoded
 .TP
 .B \-\-no\-words
-\-5 and \-6 without the base's own vocabulary
+disable word\-dictionary text rewriting at \-5 and \-6
 .SH OPTIONS OF DECODE
 .TP
 .BI \-o " PATH"
-write the output to PATH (\- for stdout). Default: stdout, but not to a terminal. The file is written whole, then put in place: a failed or interrupted run leaves no file, or the old one as it was
+write output to PATH atomically (\- for stdout; default when redirected)
 .TP
-.B \-f
-replace an existing output file without asking (also \-\-force). Outside a terminal an existing file is refused without it
+.B \-f, \-\-force
+overwrite existing output without asking (required to overwrite when not in a terminal, and for \-\-list)
 .TP
 .BI \-d " DELTA"
-an earlier version of a history, given as the delta that rebuilds it
+pass an earlier version as a delta instead of a full file
 .TP
 .BI \-\-threads " N"
-use up to N threads (default: one per few milliseconds of decoding work, up to every core)
+use up to N threads (default: auto, up to all cores)
 .TP
 .BI \-\-max\-output " SIZE"
-refuse a delta that rebuilds more than SIZE bytes (K, M, G, T for KiB, MiB, GiB, TiB) before decoding it: set with \-\-max\-memory for untrusted deltas. Default: no limit
+refuse deltas rebuilding more than SIZE (K/M/G/T = KiB..TiB; default: unlimited)
 .TP
 .BI \-\-max\-memory " SIZE"
-refuse a delta that needs more than SIZE bytes of memory (K, M, G, T for KiB, MiB, GiB, TiB) besides the output, BASE, what the archives in BASE expand to and each thread's fixed tables, before allocating it: expanded archives, the xz and zstd tables to compress them again, copies of BASE made by layers, earlier versions. Set with \-\-max\-output for untrusted deltas. Default: no limit
+cap extra decode memory to SIZE (K/M/G/T; default: unlimited; pair with \-\-max\-output for untrusted deltas)
 .TP
 .BI \-\-list " FILE"
-decode each line BASE<TAB>DELTA<TAB>OUT of FILE (\- for stdin) in one process, on \-\-threads workers. Every item is tried; a failure is reported as LINE: PATH: ERROR, its output is not written, and the exit status is 1. Outputs are replaced without asking
+batch\-decode BASE<TAB>DELTA<TAB>OUT lines (FILE or \-); requires \-f to overwrite existing outputs
 .TP
 .B \-\-json
-print a summary as one JSON object on stdout, errors too (the output must then be a file: \-o PATH)
+print a JSON summary on stdout, including errors (requires \-o PATH)
 .TP
 .B \-q
-no summary line and no notes
+suppress summary, progress, and notes
 .TP
 .B \-v
-the summary line also when stderr is not a terminal; \-vv also what the tool does and why (as NDELTA_LOG=debug)
+print summary even when stderr is not a terminal (\-vv for debug trace)
 .TP
 .BI \-\-color " WHEN"
-always, never or auto (the default: color on a terminal, unless NO_COLOR is set)
+color output: always, never, or auto (default: auto)
 .TP
-.B \-h
-this help (also \-\-help)
+.B \-h, \-\-help
+show this help
 .SH OPTIONS OF INFO
 .TP
 .BI \-d " DELTA"
-an earlier version of a history, given as the delta that rebuilds it
+pass an earlier version as a delta instead of a full file
 .TP
 .BI \-\-threads " N"
-use up to N threads to decode after a history (default as for decode)
+use up to N threads when inspecting a history (default: auto, up to all cores)
 .TP
 .BI \-\-max\-output " SIZE"
-refuse a delta that rebuilds more than SIZE bytes (K, M, G, T for KiB, MiB, GiB, TiB) when decoding after a history. Default: no limit
+refuse deltas rebuilding more than SIZE when inspecting a history (K/M/G/T; default: unlimited)
 .TP
 .BI \-\-max\-memory " SIZE"
-refuse a delta that needs more than SIZE bytes of memory (K, M, G, T for KiB, MiB, GiB, TiB) besides the output and fixed tables when decoding after a history. Default: no limit
+cap extra decode memory to SIZE when inspecting a history (K/M/G/T; default: unlimited)
 .TP
 .B \-\-json
-print one JSON object, errors too: delta_bytes, rebuilds_bytes (null where earlier versions or optional parts are needed), checked, layers, features, versions_needed
+print one JSON object on stdout, including errors
 .TP
-.B \-v
-repeated (\-vv): what the tool does and why, on stderr (as NDELTA_LOG=debug)
+.B \-vv
+print debug trace on stderr (same as NDELTA_LOG=debug)
 .TP
 .BI \-\-color " WHEN"
-always, never or auto (the default: color on a terminal, unless NO_COLOR is set)
+color output: always, never, or auto (default: auto)
 .TP
-.B \-h
-this help (also \-\-help)
+.B \-h, \-\-help
+show this help
 .SH LIMITS
-The encoder's limits, for \fB\-\-limit\fR \fINAME\fR=\fIVALUE\fR (sizes with K, M, G or T; \fBnone\fR removes those marked *). Each bounds encoding time or memory, never what a delta can hold.
+Advanced encoder limits, for \fB\-\-limit\fR \fINAME\fR=\fIVALUE\fR (sizes with K, M, G or T; \fBnone\fR removes those marked *). Each bounds encoding time or memory without changing format compatibility.
 .TP
 .B suffix\-array\-max
-levels 4\-6: suffix array over base and new data up to this size (default 256M)
+levels 4\-6: suffix array over base and new data up to this size (default: 256M)
 .TP
 .B suffix\-array\-budget*
-suffix array inside an expanded layer: the input's size and this much more (default 96M)
+suffix array inside an expanded layer: the input's size and this much more (default: 96M)
 .TP
 .B index\-bits
-hashed index tables hold 2^N positions (default 26)
+hashed index tables hold 2^N positions (default: 26)
 .TP
 .B stream\-window*
-stream encoder: base indexed whole up to this size, else a window (default 2G)
+stream encoder: base indexed whole up to this size, else a window (default: 2G)
 .TP
 .B stream\-segment\-log
-stream encoder: segments of 2^N bytes (default 23)
+stream encoder: segments of 2^N bytes (default: 23)
 .TP
 .B archive\-stream\-from*
-archives this large are coded by the stream encoder (default 1G)
+archives this large are coded by the stream encoder (default: 1G)
 .TP
 .B one\-stream\-max*
-binary data up to this size may be parsed as one stream (default 32M)
+binary data up to this size may be parsed as one stream (default: 32M)
 .TP
 .B self\-stream\-max*
-level 3: self\-repeating binary data up to this size as one stream (default 8M)
+level 3: self\-repeating binary data up to this size as one stream (default: 8M)
 .TP
 .B random\-parse\-max*
-levels 5\-6: random\-looking data searched in full up to this size (default 8M)
+levels 5\-6: random\-looking data searched in full up to this size (default: 8M)
 .TP
 .B archive\-max\-plain
-stream encoder: zip entries expanded up to this plain size (default 2G)
+stream encoder: zip entries expanded up to this plain size (default: 2G)
 .TP
 .B corrections\-full\-max*
-non\-zlib deflate streams up to this plain size get the full trials (default 8M)
+non\-zlib deflate streams up to this plain size get the full trials (default: 8M)
 .TP
 .B deflate\-analysis\-max*
-deflate streams past this plain size get zlib's read settings only (default 256M)
+deflate streams past this plain size get zlib's read settings only (default: 256M)
 .TP
 .B xz\-memory*
-memory for more threads rebuilding an xz stream (default 1G)
+memory for more threads rebuilding an xz stream (default: 1G)
 .TP
 .B zstd\-after\-max*
-zstd frame after the base tried up to this base and new size (default 8M)
+zstd frame after the base tried up to this base and new size (default: 8M)
 .TP
 .B base64\-share*
-base64 layer tried where runs are at least 1/N of the new data (default 32)
+base64 layer tried where runs are at least 1/N of the new data (default: 32)
 .SH ENVIRONMENT
-NDELTA_COLOR (as \-\-color), NDELTA_THREADS (as \-\-threads), NDELTA_LOG=debug (as \-vv), NO_COLOR, CLICOLOR_FORCE. Options win over the environment. There is no config file: what a command does never depends on hidden per\-user settings.
+NO_COLOR, CLICOLOR_FORCE, NDELTA_COLOR (as \-\-color), NDELTA_THREADS (as \-\-threads), NDELTA_LOG=debug (as \-vv). Flags override env.
 .SH EXIT STATUS
-0 done, 1 failed (an input, the delta or the output), 2 usage error.
+0 ok, 1 error (input, delta, or output), 2 usage error.

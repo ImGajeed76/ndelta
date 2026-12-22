@@ -2,54 +2,36 @@ Usage: ndelta decode [options] BASE DELTA [-o NEW]
        ndelta decode [options] EARLIER... DELTA [-o NEW]
        ndelta decode [options] --list FILE
 
-Rebuilds NEW from BASE and DELTA, or after a history.
+Rebuild NEW from BASE and DELTA, or after a version history.
 
 Examples:
-  ndelta decode old.txt patch -o new.txt
-  ndelta decode v1.txt -d d2 v3.txt d4 -o v4.txt     after a history
-  ndelta decode --list items.txt                     many deltas in one process
-  curl -s URL | ndelta decode old.bin - -o new.bin   DELTA from stdin
+  ndelta decode old.txt patch.nd -o new.txt
+  ndelta decode v1.txt -d v2.nd v3.nd -o v3.txt   # from version history
+  ndelta decode --list items.txt                  # batch-decode a TSV list
+  ndelta decode old.bin - -o new.bin < patch.nd   # read DELTA from stdin
 
-History: EARLIER are the versions before, oldest first, each a file or -d
-DELTA. The history must end with the versions the encoder had; only those
-needed are rebuilt, and an error says how many are missing ('ndelta info'
-tells). DELTA may be - (stdin).
+History: Pass EARLIER versions oldest first (each a full file, or -d DELTA).
+Only versions referenced by DELTA are rebuilt; run 'ndelta info' to check.
 
 Options:
-  -o PATH           write the output to PATH (- for stdout). Default: stdout,
-                    but not to a terminal. The file is written whole, then put
-                    in place: a failed or interrupted run leaves no file, or
-                    the old one as it was
-  -f                replace an existing output file without asking (also
-                    --force). Outside a terminal an existing file is refused
-                    without it
-  -d DELTA          an earlier version of a history, given as the delta that
-                    rebuilds it
-  --threads N       use up to N threads (default: one per few milliseconds of
-                    decoding work, up to every core)
-  --max-output SIZE refuse a delta that rebuilds more than SIZE bytes (K, M, G,
-                    T for KiB, MiB, GiB, TiB) before decoding it: set with
-                    --max-memory for untrusted deltas. Default: no limit
-  --max-memory SIZE refuse a delta that needs more than SIZE bytes of memory
-                    (K, M, G, T for KiB, MiB, GiB, TiB) besides the output,
-                    BASE, what the archives in BASE expand to and each thread's
-                    fixed tables, before allocating it: expanded archives, the
-                    xz and zstd tables to compress them again, copies of BASE
-                    made by layers, earlier versions. Set with --max-output for
-                    untrusted deltas. Default: no limit
-  --list FILE       decode each line BASE<TAB>DELTA<TAB>OUT of FILE (- for
-                    stdin) in one process, on --threads workers. Every item is
-                    tried; a failure is reported as LINE: PATH: ERROR, its
-                    output is not written, and the exit status is 1. Outputs
-                    are replaced without asking
-  --json            print a summary as one JSON object on stdout, errors too
-                    (the output must then be a file: -o PATH)
-  -q                no summary line and no notes
-  -v                the summary line also when stderr is not a terminal; -vv
-                    also what the tool does and why (as NDELTA_LOG=debug)
-  --color WHEN      always, never or auto (the default: color on a terminal,
-                    unless NO_COLOR is set)
-  -h                this help (also --help)
+  -o PATH             write output to PATH atomically (- for stdout; default
+                      when redirected)
+  -f, --force         overwrite existing output without asking (required to
+                      overwrite when not in a terminal, and for --list)
+  -d DELTA            pass an earlier version as a delta instead of a full file
+  --threads N         use up to N threads (default: auto, up to all cores)
+  --max-output SIZE   refuse deltas rebuilding more than SIZE (K/M/G/T =
+                      KiB..TiB; default: unlimited)
+  --max-memory SIZE   cap extra decode memory to SIZE (K/M/G/T; default:
+                      unlimited; pair with --max-output for untrusted deltas)
+  --list FILE         batch-decode BASE<TAB>DELTA<TAB>OUT lines (FILE or -);
+                      requires -f to overwrite existing outputs
+  --json              print a JSON summary on stdout, including errors
+                      (requires -o PATH)
+  -q                  suppress summary, progress, and notes
+  -v                  print summary even when stderr is not a terminal (-vv for
+                      debug trace)
+  --color WHEN        color output: always, never, or auto (default: auto)
+  -h, --help          show this help
 
-Exit status: 0 done, 1 failed (an input, the delta or the output), 2 usage
-error.
+Exit status: 0 ok, 1 error (input, delta, or output), 2 usage error.

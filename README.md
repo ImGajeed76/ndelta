@@ -110,30 +110,28 @@ The decoder does not need to know the level.
 
 <!-- help help -->
 ```text
-ndelta: delta compression built for text, usable for anything. Given an old
-version of a file (the base) and a new one, it writes a small delta that
-rebuilds the new version from the base.
+ndelta: encode, decode, and inspect small deltas between file versions.
 
 Usage: ndelta <command> [options] ...
 
 Commands:
-  encode BASE NEW -o DELTA   write a delta that turns BASE into NEW
+  encode BASE NEW -o DELTA   create a delta from BASE to NEW
   decode BASE DELTA -o NEW   rebuild NEW from BASE and DELTA
-  info BASE DELTA            show what DELTA rebuilds and what it needs
+  info BASE DELTA            show size, format, and requirements
 
 Examples:
-  ndelta encode old.txt new.txt -o patch   level 3, the default (-0 to -6)
-  ndelta decode old.txt patch -o new.txt
-  ndelta decode --list items.txt           many deltas in one process
+  ndelta encode old.txt new.txt -o patch.nd   # default level -3 (-0 to -6)
+  ndelta decode old.txt patch.nd -o new.txt   # rebuild new.txt
+  ndelta decode --list items.txt              # batch-decode a TSV list
 
-Each command also takes a history (EARLIER... before NEW or DELTA); 'ndelta
-<command> --help' lists its options, 'ndelta --version' prints the version.
+History: All commands accept EARLIER... versions oldest first in place of BASE.
 
-Environment: NDELTA_COLOR, NDELTA_THREADS, NDELTA_LOG=debug (as --color,
---threads, -vv; options win). No config file: nothing depends on hidden
-settings.
+Environment: NO_COLOR, NDELTA_COLOR, NDELTA_THREADS, NDELTA_LOG=debug (flags
+override env).
 
-Exit status: 0 done, 1 failed, 2 usage error.
+Exit status: 0 ok, 1 error, 2 usage error.
+
+Run 'ndelta <command> --help' for command options.
 ```
 <!-- /help -->
 
@@ -142,148 +140,47 @@ Exit status: 0 done, 1 failed, 2 usage error.
 Usage: ndelta encode [options] BASE NEW [-o DELTA]
        ndelta encode [options] EARLIER... NEW [-o DELTA]
 
-Writes a delta that turns BASE into NEW, or that rebuilds NEW after a history.
+Create a delta from BASE to NEW, or after a version history.
 
 Examples:
-  ndelta encode old.txt new.txt -o patch
-  ndelta encode -5 v1.tar v2.tar -o v2.nd          smaller, slower to encode
-  ndelta encode v1.txt -d d2 v3.txt v4.txt -o d4   after a history
-  ndelta encode old.bin - -o patch < new.bin       NEW from stdin
+  ndelta encode old.txt new.txt -o patch.nd       # default level -3
+  ndelta encode -5 v1.tar v2.tar -o v2.nd         # smaller, slower encode
+  ndelta encode v1.txt -d v2.nd v3.txt -o v3.nd   # from version history
+  ndelta encode old.bin - -o patch.nd < new.bin   # read NEW from stdin
 
-Levels (the decoder does not need to know the level):
-  -0  fastest decoding (raw)
-  -1  fastest of the compressed levels
-  -2  as -3, with text coded for fast decoding
-  -3  the default
-  -4  between -3 and -5: faster to encode than -5, faster to decode on fonts
-      and images
-  -5  small
-  -6  smallest, slower to decode; also expands xz streams and the zstd tool's
-      high levels (see --xz-high, --zstd-high)
+Levels (-0 to -6, or --level N):
+  -0   fastest decode, largest deltas (uncompressed)
+  -1   fastest compressed encode and decode
+  -2   faster decode than -3 on text
+  -3   balanced size and speed (default)
+  -4   smaller than -3; faster decode than -5 on fonts and images
+  -5   smaller than -4, slower to encode
+  -6   smallest deltas, slowest to decode (expands xz and high-level zstd)
 
-History: EARLIER are the versions before NEW, oldest first, each a file or -d
-DELTA (the delta that rebuilds it from those before). The encoder considers
-every version given (or the last N, --history-window) and the delta may copy
-from any it names, at any distance (the other parent of a merge: list it before
-the parent merged into). NEW may be - (stdin).
+History: Pass EARLIER versions oldest first (each a full file, or -d DELTA).
 
 Options:
-  -o PATH           write the output to PATH (- for stdout). Default: stdout,
-                    but not to a terminal. The file is written whole, then put
-                    in place: a failed or interrupted run leaves no file, or
-                    the old one as it was
-  -f                replace an existing output file without asking (also
-                    --force). Outside a terminal an existing file is refused
-                    without it
-  -d DELTA          an earlier version of a history, given as the delta that
-                    rebuilds it
-  --threads N       use up to N threads (default: every core); the delta is the
-                    same for any N
-  --level N         the same as -N
-  --stream          read NEW window by window: bounded memory for huge files,
-                    without the archive and executable layers. NEW must be a
-                    file
-  --xz-high         also expand xz streams (.tar.xz) below -6, as -6 does (from
-                    -2: archives are left compressed at -0 and -1): deltas
-                    about a tenth of the size, decoded as slowly as xz
-                    compresses
-  --zstd-high       also expand the zstd tool's levels 16-21 (.pkg.tar.zst)
-                    below -6, as -6 does: deltas about a third of the size,
-                    decoded at a few MB/s
-  --no-xz-high      -6 without expanding xz streams: decoding at the speed of
-                    the other levels
-  --no-zstd-high    -6 without expanding the zstd tool's high levels (levels 3
-                    and 4 still are)
-  --words           rewrite text with the base's own vocabulary below -5 too,
-                    where that makes the delta smaller
-  --zstd-after      from -1 up, code mostly new binary data (fonts with new
-                    outlines) as one zstd frame after the base where clearly
-                    smaller, as -2 does
-  --big-streams     expand compressed streams of up to 4 GiB of plain text, 4
-                    GiB in all (default 256 MiB, 1 GiB in all; 32-bit builds
-                    stay at 256 MiB): smaller deltas of large archives, using a
-                    few times their plain size in memory to encode and to
-                    decode
-  --max-slowdown PCT
-                    take a smaller coding only where it decodes within PCT
-                    percent of the fastest one's time (at least 100; none for
-                    no cap). Default: 125 at -1 to -3, 150 at -4, 400 at -5,
-                    1000 at -6. -1 to -3 also price slower codings in size; for
-                    size first, use -5 or -6 with none
-  --limit NAME=VALUE
-                    raise, lower or remove one of the encoder's limits (below);
-                    repeatable
-  --history-window N
-                    after a history, consider only the last N earlier versions
-                    besides the one before (all: every version given, the
-                    default). Bounds the encode's time and memory on long
-                    histories; a delta may name versions at any distance
-  --history-bytes SIZE
-                    after a history, consider earlier versions up to SIZE bytes
-                    in all, nearest first (K, M, G, T for KiB, MiB, GiB, TiB;
-                    all for no limit). Default: 1G, which bounds the encode's
-                    memory on huge files
-  --history-refs N  after a history, name at most N earlier versions besides
-                    the one before (all for no limit). Default: 7; each one
-                    named costs a little in the delta
-  --check           end the delta with a check of the new data (5 bytes):
-                    decoded against the wrong base or damaged, it fails instead
-                    of giving wrong data; for deltas stored or sent without a
-                    hash of their own
-  --json            print a summary as one JSON object on stdout, errors too
-                    (the output must then be a file: -o PATH)
-  -q                no summary line and no notes
-  -v                the summary line also when stderr is not a terminal; -vv
-                    also what the tool does and why (as NDELTA_LOG=debug)
-  --color WHEN      always, never or auto (the default: color on a terminal,
-                    unless NO_COLOR is set)
-  -h                this help (also --help)
+  -o PATH         write output to PATH atomically (- for stdout; default when
+                  redirected)
+  -f, --force     overwrite existing output without asking (required to
+                  overwrite when not in a terminal)
+  -d DELTA        pass an earlier version as a delta instead of a full file
+  --check         append a 5-byte integrity check verified on decode
+  --threads N     use up to N threads (default: all cores; output is identical
+                  for any N)
+  --stream        encode NEW in bounded-memory windows for huge files (NEW must
+                  be a regular file)
+  --json          print a JSON summary on stdout, including errors (requires -o
+                  PATH)
+  -q              suppress summary, progress, and notes
+  -v              print summary even when stderr is not a terminal (-vv for
+                  debug trace)
+  --color WHEN    color output: always, never, or auto (default: auto)
+  -h, --help      show this help
+  --help-all      show tuning flags, history limits, feature switches, and
+                  --limit
 
-For decoders built without a part (--no-PART; ndelta info names the parts):
-  --no-containers   archives and compressed streams left as they are
-  --no-xz           xz streams left compressed
-  --no-zstd         zstd frames left compressed
-  --no-jvm          DEX and Java class files not renumbered
-  --no-corrections  only deflate streams zlib wrote are expanded
-  --no-cm           -6 without context mixing
-  --no-fonts        TrueType outlines left as they are
-  --no-base64       base64 text left encoded
-  --no-words        -5 and -6 without the base's own vocabulary
-
-Limits (--limit NAME=VALUE; sizes with K, M, G, T; * takes none):
-Each bounds encoding time or memory, never what a delta can hold; the defaults
-are what the levels were tuned with.
-  suffix-array-max       levels 4-6: suffix array over base and new data up to
-                         this size (default 256M)
-  suffix-array-budget*   suffix array inside an expanded layer: the input's
-                         size and this much more (default 96M)
-  index-bits             hashed index tables hold 2^N positions (default 26)
-  stream-window*         stream encoder: base indexed whole up to this size,
-                         else a window (default 2G)
-  stream-segment-log     stream encoder: segments of 2^N bytes (default 23)
-  archive-stream-from*   archives this large are coded by the stream encoder
-                         (default 1G)
-  one-stream-max*        binary data up to this size may be parsed as one
-                         stream (default 32M)
-  self-stream-max*       level 3: self-repeating binary data up to this size as
-                         one stream (default 8M)
-  random-parse-max*      levels 5-6: random-looking data searched in full up to
-                         this size (default 8M)
-  archive-max-plain      stream encoder: zip entries expanded up to this plain
-                         size (default 2G)
-  corrections-full-max*  non-zlib deflate streams up to this plain size get the
-                         full trials (default 8M)
-  deflate-analysis-max*  deflate streams past this plain size get zlib's read
-                         settings only (default 256M)
-  xz-memory*             memory for more threads rebuilding an xz stream
-                         (default 1G)
-  zstd-after-max*        zstd frame after the base tried up to this base and
-                         new size (default 8M)
-  base64-share*          base64 layer tried where runs are at least 1/N of the
-                         new data (default 32)
-
-Exit status: 0 done, 1 failed (an input, the delta or the output), 2 usage
-error.
+Exit status: 0 ok, 1 error (input, delta, or output), 2 usage error.
 ```
 <!-- /help -->
 
@@ -293,57 +190,39 @@ Usage: ndelta decode [options] BASE DELTA [-o NEW]
        ndelta decode [options] EARLIER... DELTA [-o NEW]
        ndelta decode [options] --list FILE
 
-Rebuilds NEW from BASE and DELTA, or after a history.
+Rebuild NEW from BASE and DELTA, or after a version history.
 
 Examples:
-  ndelta decode old.txt patch -o new.txt
-  ndelta decode v1.txt -d d2 v3.txt d4 -o v4.txt     after a history
-  ndelta decode --list items.txt                     many deltas in one process
-  curl -s URL | ndelta decode old.bin - -o new.bin   DELTA from stdin
+  ndelta decode old.txt patch.nd -o new.txt
+  ndelta decode v1.txt -d v2.nd v3.nd -o v3.txt   # from version history
+  ndelta decode --list items.txt                  # batch-decode a TSV list
+  ndelta decode old.bin - -o new.bin < patch.nd   # read DELTA from stdin
 
-History: EARLIER are the versions before, oldest first, each a file or -d
-DELTA. The history must end with the versions the encoder had; only those
-needed are rebuilt, and an error says how many are missing ('ndelta info'
-tells). DELTA may be - (stdin).
+History: Pass EARLIER versions oldest first (each a full file, or -d DELTA).
+Only versions referenced by DELTA are rebuilt; run 'ndelta info' to check.
 
 Options:
-  -o PATH           write the output to PATH (- for stdout). Default: stdout,
-                    but not to a terminal. The file is written whole, then put
-                    in place: a failed or interrupted run leaves no file, or
-                    the old one as it was
-  -f                replace an existing output file without asking (also
-                    --force). Outside a terminal an existing file is refused
-                    without it
-  -d DELTA          an earlier version of a history, given as the delta that
-                    rebuilds it
-  --threads N       use up to N threads (default: one per few milliseconds of
-                    decoding work, up to every core)
-  --max-output SIZE refuse a delta that rebuilds more than SIZE bytes (K, M, G,
-                    T for KiB, MiB, GiB, TiB) before decoding it: set with
-                    --max-memory for untrusted deltas. Default: no limit
-  --max-memory SIZE refuse a delta that needs more than SIZE bytes of memory
-                    (K, M, G, T for KiB, MiB, GiB, TiB) besides the output,
-                    BASE, what the archives in BASE expand to and each thread's
-                    fixed tables, before allocating it: expanded archives, the
-                    xz and zstd tables to compress them again, copies of BASE
-                    made by layers, earlier versions. Set with --max-output for
-                    untrusted deltas. Default: no limit
-  --list FILE       decode each line BASE<TAB>DELTA<TAB>OUT of FILE (- for
-                    stdin) in one process, on --threads workers. Every item is
-                    tried; a failure is reported as LINE: PATH: ERROR, its
-                    output is not written, and the exit status is 1. Outputs
-                    are replaced without asking
-  --json            print a summary as one JSON object on stdout, errors too
-                    (the output must then be a file: -o PATH)
-  -q                no summary line and no notes
-  -v                the summary line also when stderr is not a terminal; -vv
-                    also what the tool does and why (as NDELTA_LOG=debug)
-  --color WHEN      always, never or auto (the default: color on a terminal,
-                    unless NO_COLOR is set)
-  -h                this help (also --help)
+  -o PATH             write output to PATH atomically (- for stdout; default
+                      when redirected)
+  -f, --force         overwrite existing output without asking (required to
+                      overwrite when not in a terminal, and for --list)
+  -d DELTA            pass an earlier version as a delta instead of a full file
+  --threads N         use up to N threads (default: auto, up to all cores)
+  --max-output SIZE   refuse deltas rebuilding more than SIZE (K/M/G/T =
+                      KiB..TiB; default: unlimited)
+  --max-memory SIZE   cap extra decode memory to SIZE (K/M/G/T; default:
+                      unlimited; pair with --max-output for untrusted deltas)
+  --list FILE         batch-decode BASE<TAB>DELTA<TAB>OUT lines (FILE or -);
+                      requires -f to overwrite existing outputs
+  --json              print a JSON summary on stdout, including errors
+                      (requires -o PATH)
+  -q                  suppress summary, progress, and notes
+  -v                  print summary even when stderr is not a terminal (-vv for
+                      debug trace)
+  --color WHEN        color output: always, never, or auto (default: auto)
+  -h, --help          show this help
 
-Exit status: 0 done, 1 failed (an input, the delta or the output), 2 usage
-error.
+Exit status: 0 ok, 1 error (input, delta, or output), 2 usage error.
 ```
 <!-- /help -->
 
@@ -352,38 +231,27 @@ error.
 Usage: ndelta info [options] BASE DELTA
        ndelta info [options] EARLIER... DELTA
 
-Shows the size DELTA rebuilds, how it is coded, and what a decoder needs for
-it: optional parts (cargo features) and earlier versions. After a history it
-decodes the delta to tell its size.
+Show the size DELTA rebuilds, its format, and what a decoder needs.
 
 Examples:
-  ndelta info old.txt patch
-  ndelta info --json old.txt patch   one JSON object, for scripts
+  ndelta info old.txt patch.nd
+  ndelta info --json old.txt patch.nd   # one JSON object, for scripts
+  ndelta info v1.txt -d v2.nd v3.nd     # inspect after a history
 
 Options:
-  -d DELTA          an earlier version of a history, given as the delta that
-                    rebuilds it
-  --threads N       use up to N threads to decode after a history (default as
-                    for decode)
-  --max-output SIZE refuse a delta that rebuilds more than SIZE bytes (K, M, G,
-                    T for KiB, MiB, GiB, TiB) when decoding after a history.
-                    Default: no limit
-  --max-memory SIZE refuse a delta that needs more than SIZE bytes of memory
-                    (K, M, G, T for KiB, MiB, GiB, TiB) besides the output and
-                    fixed tables when decoding after a history. Default: no
-                    limit
-  --json            print one JSON object, errors too: delta_bytes,
-                    rebuilds_bytes (null where earlier versions or optional
-                    parts are needed), checked, layers, features,
-                    versions_needed
-  -v                repeated (-vv): what the tool does and why, on stderr (as
-                    NDELTA_LOG=debug)
-  --color WHEN      always, never or auto (the default: color on a terminal,
-                    unless NO_COLOR is set)
-  -h                this help (also --help)
+  -d DELTA            pass an earlier version as a delta instead of a full file
+  --threads N         use up to N threads when inspecting a history (default:
+                      auto, up to all cores)
+  --max-output SIZE   refuse deltas rebuilding more than SIZE when inspecting a
+                      history (K/M/G/T; default: unlimited)
+  --max-memory SIZE   cap extra decode memory to SIZE when inspecting a history
+                      (K/M/G/T; default: unlimited)
+  --json              print one JSON object on stdout, including errors
+  -vv                 print debug trace on stderr (same as NDELTA_LOG=debug)
+  --color WHEN        color output: always, never, or auto (default: auto)
+  -h, --help          show this help
 
-Exit status: 0 done, 1 failed (an input, the delta or the output), 2 usage
-error.
+Exit status: 0 ok, 1 error (input or delta), 2 usage error.
 ```
 <!-- /help -->
 

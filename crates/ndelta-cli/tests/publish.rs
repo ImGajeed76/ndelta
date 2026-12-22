@@ -96,7 +96,7 @@ fn a_file_made_meanwhile_is_not_replaced() {
     let o = finish(run, &new);
     let err = String::from_utf8_lossy(&o.stderr);
     assert_eq!(o.status.code(), Some(1), "stderr: {err}");
-    assert!(err.contains("cannot write 'out'") && err.contains("left as it was"), "stderr: {err}");
+    assert!(err.contains("cannot write 'out'") && err.contains("left untouched"), "stderr: {err}");
     assert_eq!(fs::read(dir.join("out")).unwrap(), b"someone else's");
     assert_eq!(temps(&dir), Vec::<String>::new());
 }
@@ -115,7 +115,7 @@ fn of_two_runs_to_one_new_name_one_wins() {
     let o = finish(second, &b);
     let err = String::from_utf8_lossy(&o.stderr);
     assert_eq!(o.status.code(), Some(1), "stderr: {err}");
-    assert!(err.contains("cannot write 'out'") && err.contains("left as it was"), "stderr: {err}");
+    assert!(err.contains("cannot write 'out'") && err.contains("left untouched"), "stderr: {err}");
     assert_eq!(fs::read(dir.join("out")).unwrap(), delta_a);
     assert_eq!(temps(&dir), Vec::<String>::new());
 }
@@ -203,7 +203,7 @@ fn an_input_from_stdin_is_not_written_in_place() {
         for o in [&decoded, &encoded] {
             let err = String::from_utf8_lossy(&o.stderr);
             assert_eq!(o.status.code(), Some(1), "stderr: {err}");
-            assert!(err.contains("it is also an input"), "stderr: {err}");
+            assert!(err.contains("output is also an input"), "stderr: {err}");
         }
         assert_eq!(fs::read(dir.join("delta")).unwrap(), expected);
         assert_eq!(fs::read(dir.join("new")).unwrap(), new);
@@ -256,7 +256,7 @@ fn a_file_named_dash_is_stdin_on_the_command_line_only() {
     let _ = fs::remove_file(dir.join("-"));
     fs::copy(dir.join("base"), dir.join("-")).unwrap();
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
-    let listed = run(&["decode", "-q", "--list", "list"], &locked.join("out"));
+    let listed = run(&["decode", "-q", "-f", "--list", "list"], &locked.join("out"));
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
     for (o, how) in [(Some(&listed), "in a list"), (command_line.as_ref(), "on the command line")] {
         if let Some(o) = o {

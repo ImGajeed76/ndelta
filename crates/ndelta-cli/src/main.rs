@@ -18,7 +18,7 @@ use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
 use cli::{Args, Command, Parsed};
-use out::{Failure, Output, cannot_read, debug, decode_error, library_error, quoted, say, thousands};
+use out::{Failure, Output, cannot_read, debug, decode_error, library_error, quoted, thousands};
 use progress::{Progress, Unit};
 use sys::Input;
 
@@ -42,14 +42,22 @@ fn main() -> ExitCode {
     match color.map_err(Failure::from).and_then(|_| run(args)) {
         Ok(code) => code,
         Err(Failure::Closed) => ExitCode::SUCCESS,
-        Err(Failure::Usage(message, command)) => {
+        Err(Failure::Usage(message, command, all)) => {
             if json {
                 let _ = print_stdout(&format!("{{\"error\":{},\"usage\":true}}\n", out::json_string(&message)));
             } else {
                 out::error(&message);
-                out::try_help(command);
+                out::try_help(command, all);
             }
             ExitCode::from(2)
+        }
+        Err(Failure::Declined(message)) => {
+            if json {
+                let _ = print_stdout(&format!("{{\"error\":{}}}\n", out::json_string(&message)));
+            } else {
+                out::declined(&message);
+            }
+            ExitCode::FAILURE
         }
         Err(Failure::Failed(message)) => {
             if json {
@@ -82,9 +90,9 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, Failure> {
             let _ = io::stderr().write_all(cli::overview(style::err()).as_bytes());
             return Ok(ExitCode::from(2));
         }
-        Parsed::Help(command) => {
+        Parsed::Help(command, all) => {
             let st = style::out();
-            print_stdout(&command.map_or_else(|| cli::help(st), |c| cli::command_help(c, st)))?;
+            print_stdout(&command.map_or_else(|| cli::help(st), |c| cli::command_help(c, all, st)))?;
             return Ok(ExitCode::SUCCESS);
         }
         Parsed::Version => {
@@ -96,7 +104,7 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, Failure> {
             return Ok(ExitCode::SUCCESS);
         }
         Parsed::Completions(shell) => {
-            let script = cli::completions(&shell).ok_or_else(|| Failure::Usage(format!("completions for bash, zsh or fish, not '{shell}'"), None))?;
+            let script = cli::completions(&shell).ok_or_else(|| Failure::Usage(format!("completions for bash, zsh or fish, not '{shell}'"), None, false))?;
             print_stdout(&script)?;
             return Ok(ExitCode::SUCCESS);
         }
@@ -114,7 +122,7 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, Failure> {
     }
     // A JSON summary goes to stdout: the output must then be a file.
     if a.json && a.command != Command::Info && a.list.is_none() && !matches!(a.out, cli::Out::File(_)) {
-        return Err(Failure::Usage("--json prints a summary on stdout: write the output to a file with -o PATH".to_owned(), Some(a.command)));
+        return Err(Failure::Usage("--json prints a summary on stdout: write the output to a file with -o PATH".to_owned(), Some(a.command), false));
     }
     if a.list.is_some() && a.command == Command::Decode {
         return decode_list(&a);
@@ -128,10 +136,10 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, Failure> {
             _ => "BASE and DELTA (or a history: EARLIER... DELTA)",
         };
         let got = if a.paths.is_empty() { "none".to_owned() } else { a.paths.iter().map(|p| quoted(p)).collect::<Vec<_>>().join(" ") };
-        return Err(Failure::Usage(format!("{} needs {what}; given: {got}", a.command.name()), Some(a.command)));
+        return Err(Failure::Usage(format!("{} needs {what}; given: {got}", a.command.name()), Some(a.command), false));
     };
     if is_stdin(base) {
-        return Err(Failure::Usage("BASE must be a file, not stdin".to_owned(), Some(a.command)));
+        return Err(Failure::Usage("BASE must be a file, not stdin".to_owned(), Some(a.command), false));
     }
     match a.command {
         Command::Encode => encode(&a, base, last),
@@ -241,14 +249,19 @@ fn encoded(a: &Args, name: &str, sizes: (u64, u64, u64), seconds: f64) -> Result
         ));
     }
     if out::summary_wanted(a.quiet, a.verbose > 0) {
-        let tail = format!(" ({} of new) in {}", out::percent(size, new_len), out::elapsed(std::time::Duration::from_secs_f64(seconds)));
-        out::wrote("wrote", name, &format!("{} -> {} bytes", thousands(new_len), thousands(size)), &tail);
+        let tail = format!(
+            " ({} of {}) in\u{00a0}{}",
+            out::percent(size, new_len),
+            out::human_bytes_atomic(new_len),
+            out::elapsed_atomic(std::time::Duration::from_secs_f64(seconds))
+        );
+        out::wrote("wrote", name, &out::human_bytes_atomic(size), &tail);
     }
     Ok(())
 }
 
 /// The summary of a decode: human (on a terminal or with -v) or JSON.
-fn decoded(a: &Args, name: &str, sizes: (u64, Option<u64>, u64), from_stdin: bool, seconds: f64) -> Result<(), Failure> {
+fn decoded(a: &Args, name: &str, sizes: (u64, Option<u64>, u64), from_stdin: bool, checked: bool, seconds: f64) -> Result<(), Failure> {
     let (base_len, delta_len, written) = sizes;
     if a.json {
         let delta = delta_len.map_or_else(|| "null".to_owned(), |d| d.to_string());
@@ -259,10 +272,12 @@ fn decoded(a: &Args, name: &str, sizes: (u64, Option<u64>, u64), from_stdin: boo
     }
     if out::summary_wanted(a.quiet, a.verbose > 0) {
         let from = delta_len.map_or_else(
-            || if from_stdin { "a delta from stdin" } else { "a delta from a pipe" }.to_owned(),
-            |d| format!("a {}-byte delta", thousands(d)),
+            || if from_stdin { "stdin" } else { "pipe" }.to_owned(),
+            |d| format!("{} delta", out::human_bytes_atomic(d)),
         );
-        out::wrote("wrote", name, &format!("{} bytes from {from}", thousands(written)), &format!(" in {}", out::elapsed(std::time::Duration::from_secs_f64(seconds))));
+        let check = if checked { ", check ok" } else { "" };
+        let tail = format!(" from {from} in\u{00a0}{}{check}", out::elapsed_atomic(std::time::Duration::from_secs_f64(seconds)));
+        out::wrote("wrote", name, &out::human_bytes_atomic(written), &tail);
     }
     Ok(())
 }
@@ -275,7 +290,7 @@ fn encode(a: &Args, base_path: &Path, new_path: &Path) -> Result<(), Failure> {
     let base_len = base.len() as u64;
     let new_input = if is_stdin(new_path) {
         if a.stream {
-            return Err(Failure::Usage("--stream reads NEW from a file (it needs its length first), not from stdin".to_owned(), Some(Command::Encode)));
+            return Err(Failure::Usage("--stream reads NEW from a file (it needs its length first), not from stdin".to_owned(), Some(Command::Encode), false));
         }
         None
     } else {
@@ -284,6 +299,7 @@ fn encode(a: &Args, base_path: &Path, new_path: &Path) -> Result<(), Failure> {
             return Err(Failure::Usage(
                 format!("--stream reads NEW from a regular file (it needs its length first), not from a pipe: {}", quoted(new_path)),
                 Some(Command::Encode),
+                false,
             ));
         }
         Some((file, len))
@@ -300,7 +316,12 @@ fn encode(a: &Args, base_path: &Path, new_path: &Path) -> Result<(), Failure> {
         let _ = out.flush();
         panic!("NDT_CLI_PANIC");
     }
-    let mut progress = Progress::start(!a.quiet, format!("encoding at level {}", a.level.unwrap_or(3)), Arc::new(AtomicU64::new(0)), None, Unit::Bytes);
+    let progress_what = match (&new_input, is_stdin(new_path)) {
+        (Some((_, Some(len))), false) => format!("encoding {} ({}) at level {}", new_path.display(), out::human_bytes(*len), a.level.unwrap_or(3)),
+        (_, false) => format!("encoding {} at level {}", new_path.display(), a.level.unwrap_or(3)),
+        (_, true) => format!("encoding stdin at level {}", a.level.unwrap_or(3)),
+    };
+    let mut progress = Progress::start(!a.quiet, progress_what, Arc::new(AtomicU64::new(0)), None, Unit::Bytes);
     let start = Instant::now();
     let (new_len, size) = match new_input {
         Some((file, Some(new_len))) if a.stream => {
@@ -399,7 +420,11 @@ fn decode(a: &Args, base_path: &Path, delta_path: &Path) -> Result<(), Failure> 
             let rebuilds = (matches!(le, ndelta::Error::TooLarge) && delta_len.is_some())
                 .then(|| delta_again(delta_path).and_then(|mut d| ndelta::decoded_len(base_len, d.bytes()).ok()))
                 .flatten();
-            let mut message = decode_error(le, (Some(base_path), delta_path), rebuilds, (a.max_output, a.max_memory));
+            let out_path = match &a.out {
+                cli::Out::File(p) => Some(p.as_path()),
+                _ => None,
+            };
+            let mut message = decode_error(le, (Some(base_path), delta_path, out_path), rebuilds, (a.max_output, a.max_memory));
             if matches!(le, ndelta::Error::Mismatch) {
                 message = format!("{message}; {}", out.after_mismatch());
             }
@@ -416,10 +441,14 @@ fn decode(a: &Args, base_path: &Path, delta_path: &Path) -> Result<(), Failure> 
     progress.finish();
     #[cfg(ndelta_knobs)]
     if std::env::var_os("NDT_DSTAT").is_some() {
-        say(&format!("NDTWORK {}", ndelta::research_decode_work()));
+        out::say(&format!("NDTWORK {}", ndelta::research_decode_work()));
     }
     debug(|| format!("written and in place after {}", out::elapsed(start.elapsed())));
-    decoded(a, &name, (base_len as u64, delta_len, written), from_stdin, start.elapsed().as_secs_f64())
+    let checked = !a.json
+        && out::summary_wanted(a.quiet, a.verbose > 0)
+        && delta_len.is_some_and(|len| len <= INSPECT_READ_MAX)
+        && delta_again(delta_path).and_then(|mut d| ndelta::inspect(base_len, d.bytes()).ok()).is_some_and(|i| i.checked);
+    decoded(a, &name, (base_len as u64, delta_len, written), from_stdin, checked, start.elapsed().as_secs_f64())
 }
 
 /// NEW as the stream encoder reads it, noting whether a read failed (an interrupted one is tried
@@ -463,7 +492,7 @@ fn info(a: &Args, base_path: &Path, delta_path: &Path) -> Result<(), Failure> {
     };
     let base_len = usize::try_from(base_len).map_err(|_| Failure::Failed(format!("BASE {} is too large for this system", quoted(base_path))))?;
     let delta = if is_stdin(delta_path) { read_stdin("DELTA")? } else { fs::read(delta_path).map_err(|e| cannot_read("DELTA", delta_path, &e))? };
-    let fail = |e: &ndelta::Error| Failure::Failed(decode_error(e, (Some(base_path), delta_path), None, (usize::MAX, None)));
+    let fail = |e: &ndelta::Error| Failure::Failed(decode_error(e, (Some(base_path), delta_path, None), None, (usize::MAX, None)));
     let info = ndelta::inspect(base_len, &delta).map_err(|e| fail(&e))?;
     // The layers' names, in words; the rest is the report's. Its length is unknown where the delta
     // reads earlier versions, or else where this build leaves out a part it needs.
@@ -472,23 +501,22 @@ fn info(a: &Args, base_path: &Path, delta_path: &Path) -> Result<(), Failure> {
     print_info(a.json, delta.len(), info.output_len, missing_feature, &layers, &info.features, info.versions_needed)
 }
 
-/// A layer as `ndelta::describe` names it, in plain words.
+/// A layer as `ndelta::describe` names it, in plain words aligned with `--no-<feature>` names.
 fn plain_layer(layer: &str) -> String {
     if let Some(table) = layer.strip_prefix("filter: ") {
-        return format!("{table} rewritten");
+        return format!("{table} filter");
     }
     if let Some(rest) = layer.strip_prefix("segmented (") {
-        return format!("copies and literals in {}, decoded in parallel", rest.trim_end_matches(')'));
+        return format!("parallel copies and literals ({})", rest.trim_end_matches(')'));
     }
     match layer {
-        "splice" => "one changed region (a splice)".to_owned(),
-        "inline layout" => "copies and literals".to_owned(),
-        "separated layout" => "copies and literals, in separate streams".to_owned(),
-        "fast layout" => "copies and literals, coded for fast decoding".to_owned(),
-        "level 0" => "raw copies and literals (level 0)".to_owned(),
-        "level 0, segmented" => "raw copies and literals in segments (level 0)".to_owned(),
-        "compressed containers" => "archives and compressed streams, expanded".to_owned(),
-        "word layer" => "text in the base's own vocabulary".to_owned(),
+        "splice" => "single splice".to_owned(),
+        "inline layout" | "separated layout" => "copies and literals".to_owned(),
+        "fast layout" => "fast copies and literals".to_owned(),
+        "level 0" => "uncompressed copies and literals".to_owned(),
+        "level 0, segmented" => "uncompressed segmented copies and literals".to_owned(),
+        "compressed containers" => "containers (expanded archives/streams)".to_owned(),
+        "word layer" => "words (dictionary)".to_owned(),
         other => other.to_owned(),
     }
 }
@@ -509,26 +537,30 @@ fn format_info(json: bool, delta_len: usize, rebuilds: Option<usize>, missing_fe
         let label = |l: &str| st.dim(&format!("{l:<10}"));
         let rebuilds = rebuilds.map_or_else(
             || match (back > 1, missing_feature) {
-                (true, true) => "unknown without the earlier versions and optional parts".to_owned(),
-                (false, true) => "unknown without the optional parts".to_owned(),
-                _ => "unknown without the earlier versions".to_owned(),
+                (true, true) => "unknown (needs earlier versions and optional features)".to_owned(),
+                (false, true) => "unknown (needs optional features)".to_owned(),
+                _ => "unknown (needs earlier versions)".to_owned(),
             },
-            |n| format!("{} bytes", thousands(n as u64)),
+            |n| out::bytes_with_exact(n as u64),
         );
-        let coded: Vec<String> = layers[usize::from(checked)..].iter().map(|l| plain_layer(l)).collect();
-        let check = if checked { "yes: decoding verifies the rebuilt data (--check)" } else { "none" };
-        let parts = if features.is_empty() { "no optional parts".to_owned() } else { format!("the optional parts {} (cargo features)", features.join(", ")) };
-        let versions = if back == 1 { "the base alone".to_owned() } else { format!("the {back} versions before it") };
-        let coded = style::wrap(&coded.join(" > "), 10, 10, cli::WIDTH);
-        let needs = style::wrap(&format!("{versions}; {parts}"), 10, 10, cli::WIDTH);
+        let format_layers: Vec<String> = layers[usize::from(checked)..].iter().map(|l| plain_layer(l)).collect();
+        let check = if checked { "yes (verified on decode)" } else { "none" };
+        let requires = match (back > 1, features.is_empty()) {
+            (false, true) => "base file only".to_owned(),
+            (false, false) => format!("base file; features: {}", features.join(", ")),
+            (true, true) => format!("{back} earlier versions"),
+            (true, false) => format!("{back} earlier versions; features: {}", features.join(", ")),
+        };
+        let format_line = style::wrap(&format_layers.join(" > "), 10, 10, cli::WIDTH);
+        let requires_line = style::wrap(&requires, 10, 10, cli::WIDTH);
         format!(
-            "{}{} bytes\n{}{rebuilds}\n{}{check}\n{}{coded}\n{}{needs}\n",
+            "{}{}\n{}{rebuilds}\n{}{check}\n{}{format_line}\n{}{requires_line}\n",
             label("delta"),
-            thousands(delta_len as u64),
+            out::bytes_with_exact(delta_len as u64),
             label("rebuilds"),
             label("check"),
-            label("coded as"),
-            label("needs")
+            label("format"),
+            label("requires")
         )
     }
 }
@@ -552,16 +584,16 @@ fn previous_len(history: &[ndelta::Version<'_>], options: ndelta::DecodeOptions)
 /// `encode`, `decode` or `info` after a history: every path but the last is an earlier version
 /// (a delta where `-d` gave it), oldest first.
 fn after_history(a: &Args) -> Result<(), Failure> {
-    let (last, earlier) = a.paths.split_last().ok_or_else(|| Failure::Usage("no paths".to_owned(), Some(a.command)))?;
+    let (last, earlier) = a.paths.split_last().ok_or_else(|| Failure::Usage("no paths".to_owned(), Some(a.command), false))?;
     let last_role = if a.command == Command::Encode { "NEW" } else { "DELTA" };
     if earlier.is_empty() || a.deltas.contains(&earlier.len()) {
-        return Err(Failure::Usage(format!("the last path is {last_role}: give the earlier versions before it (files, or -d DELTA)"), Some(a.command)));
+        return Err(Failure::Usage(format!("the last path is {last_role}: give the earlier versions before it (files, or -d DELTA)"), Some(a.command), false));
     }
     if a.stream && a.command == Command::Encode {
-        return Err(Failure::Usage("--stream takes one base, not a history".to_owned(), Some(a.command)));
+        return Err(Failure::Usage("--stream takes one base, not a history".to_owned(), Some(a.command), false));
     }
     if earlier.iter().any(|p| is_stdin(p)) {
-        return Err(Failure::Usage(format!("earlier versions must be files; only {last_role} may be - (stdin)"), Some(a.command)));
+        return Err(Failure::Usage(format!("earlier versions must be files; only {last_role} may be - (stdin)"), Some(a.command), false));
     }
     debug(|| settings(a));
     let options = a.options();
@@ -597,11 +629,12 @@ fn after_history(a: &Args) -> Result<(), Failure> {
             if a.deltas.contains(&(k + skipped)) { ndelta::Version::Delta(data) } else { ndelta::Version::Data(data) }
         })
         .collect();
+    let version_noun = if history.len() == 1 { "version" } else { "versions" };
     match a.command {
         Command::Encode => {
             let mut out = Output::open(&a.out, Command::Encode, &inputs, a.force)?;
             debug(|| format!("output: {}", out.how()));
-            let what = format!("encoding at level {} after {} earlier versions", a.level.unwrap_or(3), history.len());
+            let what = format!("encoding at level {} after {} earlier {version_noun}", a.level.unwrap_or(3), history.len());
             let mut progress = Progress::start(!a.quiet, what, Arc::new(AtomicU64::new(0)), None, Unit::Bytes);
             let start = Instant::now();
             let delta = ndelta::encode_with(&history[..], &last_data, options)
@@ -622,29 +655,36 @@ fn after_history(a: &Args) -> Result<(), Failure> {
             if let Some(out) = &out {
                 debug(|| format!("output: {}", out.how()));
             }
-            let what = format!("decoding after {} earlier versions", history.len());
+            let what = format!("decoding after {} earlier {version_noun}", history.len());
             let mut progress = Progress::start(!a.quiet && out.is_some(), what, Arc::new(AtomicU64::new(0)), None, Unit::Bytes);
             let start = Instant::now();
-            let data = ndelta::decode_with(&history[..], &last_data, a.decode_options()).map_err(|e| Failure::Failed(decode_error(&e, (None, last), None, (a.max_output, a.max_memory))))?;
+            let out_path = match &a.out {
+                cli::Out::File(p) => Some(p.as_path()),
+                _ => None,
+            };
+            let data = ndelta::decode_with(&history[..], &last_data, a.decode_options()).map_err(|e| Failure::Failed(decode_error(&e, (None, last, out_path), None, (a.max_output, a.max_memory))))?;
             progress.finish();
             let Some(mut out) = out.take() else {
                 // The version before DELTA: its length describes the delta (a segmented one's
                 // segments); given as a delta, it is rebuilt.
                 let previous_len = previous_len(&history, a.decode_options())?;
-                let fail = |e: ndelta::Error| Failure::Failed(decode_error(&e, (None, last), None, (usize::MAX, None)));
+                let fail = |e: ndelta::Error| Failure::Failed(decode_error(&e, (None, last, None), None, (usize::MAX, None)));
                 let info = ndelta::inspect(previous_len, &last_data).map_err(fail)?;
                 let (layers, ..) = ndelta::describe(previous_len, &last_data).map_err(fail)?;
                 return print_info(a.json, last_data.len(), Some(data.len()), false, &layers, &info.features, info.versions_needed);
             };
             debug(|| format!("decoded in {}: {} bytes", out::elapsed(start.elapsed()), thousands(data.len() as u64)));
             let base_len = if a.json { previous_len(&history, a.decode_options())? as u64 } else { 0 };
+            let checked = !a.json
+                && out::summary_wanted(a.quiet, a.verbose > 0)
+                && matches!(history.last(), Some(ndelta::Version::Data(d)) if ndelta::inspect(d.len(), &last_data).is_ok_and(|i| i.checked));
             drop(history);
             drop(files);
             out.write_all(&data).map_err(|e| out.failure(&e))?;
             let name = out.name.clone();
             out.finish()?;
             progress.finish();
-            decoded(a, &name, (base_len, Some(last_data.len() as u64), data.len() as u64), false, start.elapsed().as_secs_f64())
+            decoded(a, &name, (base_len, Some(last_data.len() as u64), data.len() as u64), false, checked, start.elapsed().as_secs_f64())
         }
     }
 }
@@ -657,7 +697,7 @@ fn decode_list(a: &Args) -> Result<ExitCode, Failure> {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     let list = a.list.as_deref().unwrap_or(Path::new("-"));
     if a.command != Command::Decode || !a.paths.is_empty() || !a.deltas.is_empty() || a.out != cli::Out::Default {
-        return Err(Failure::Usage("--list takes every path from its file: ndelta decode [--threads N] [--max-output SIZE] [--max-memory SIZE] --list FILE".to_owned(), Some(Command::Decode)));
+        return Err(Failure::Usage("--list takes every path from its file: ndelta decode [--threads N] [--max-output SIZE] [--max-memory SIZE] --list FILE".to_owned(), Some(Command::Decode), false));
     }
     let text = if is_stdin(list) {
         read_stdin("the list")?
@@ -678,13 +718,15 @@ fn decode_list(a: &Args) -> Result<ExitCode, Failure> {
     let next = AtomicUsize::new(0);
     let finished = Arc::new(AtomicU64::new(0));
     let count = items.len() as u64;
-    let mut progress = Progress::start(!a.quiet, "decoding the list:".to_owned(), Arc::clone(&finished), Some(Box::new(move || Some(count))), Unit::Items);
+    let mut progress = Progress::start(!a.quiet, "decoding list".to_owned(), Arc::clone(&finished), Some(Box::new(move || Some(count))), Unit::Items);
     let failed = std::sync::Mutex::new(Vec::new());
+    let force = a.force;
+    let limits = (a.max_output, a.max_memory);
     let work = || {
         let mut decoder = ndelta::Decoder::new();
         let mut data = Vec::new();
         while let Some(&(line, item)) = items.get(next.fetch_add(1, Relaxed)) {
-            if let Err(e) = decode_item(list, item, &mut decoder, &mut data, options) {
+            if let Err(e) = decode_item(list, item, &mut decoder, &mut data, options, limits, force) {
                 failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((line, e));
             }
             finished.fetch_add(1, Relaxed);
@@ -707,14 +749,22 @@ fn decode_list(a: &Args) -> Result<ExitCode, Failure> {
         print_stdout(&format!("{{\"items\":{},\"failed\":[{}],\"seconds\":{:.6}}}\n", items.len(), errors.join(","), start.elapsed().as_secs_f64()))?;
         return Ok(if failed.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE });
     }
+    let list_label = if is_stdin(list) { "stdin".to_owned() } else { list.display().to_string() };
     for (line, e) in &failed {
-        say(&format!("{line}: {e}"));
+        out::error(&format!("{list_label}:{line}: {e}"));
     }
     if !failed.is_empty() {
-        return Err(Failure::Failed(format!("{} of {} items failed", failed.len(), items.len())));
+        let written = items.len() - failed.len();
+        let detail = if written > 0 {
+            format!("{written} written; pass -f to overwrite on retry")
+        } else {
+            "0 written".to_owned()
+        };
+        return Err(Failure::Failed(format!("{} of {} items failed ({detail})", failed.len(), items.len())));
     }
     if out::summary_wanted(a.quiet, a.verbose > 0) {
-        out::wrote("decoded", &format!("{} items", thousands(items.len() as u64)), "", &format!("in {}", out::elapsed(start.elapsed())));
+        let label = if items.len() == 1 { "1 item".to_owned() } else { format!("{} items", thousands(items.len() as u64)) };
+        out::wrote("decoded", &label, "", &format!("in\u{00a0}{}", out::elapsed_atomic(start.elapsed())));
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -751,7 +801,15 @@ fn list_items(text: &[u8]) -> Option<Vec<(usize, &[u8])>> {
 
 /// One `BASE<TAB>DELTA<TAB>OUT` item of `list`, decoded with `decoder` into `data` and written:
 /// the output only once decoded whole, and put in place only once written whole.
-fn decode_item(list: &Path, item: &[u8], decoder: &mut ndelta::Decoder, data: &mut Vec<u8>, options: ndelta::DecodeOptions) -> Result<(), String> {
+fn decode_item(
+    list: &Path,
+    item: &[u8],
+    decoder: &mut ndelta::Decoder,
+    data: &mut Vec<u8>,
+    options: ndelta::DecodeOptions,
+    limits: (usize, Option<usize>),
+    force: bool,
+) -> Result<(), String> {
     let parts: Vec<&[u8]> = item.split(|&b| b == b'\t').collect();
     let [base, delta, out] = parts[..] else {
         return Err(format!("{}: not BASE<TAB>DELTA<TAB>OUT", list.display()));
@@ -761,9 +819,11 @@ fn decode_item(list: &Path, item: &[u8], decoder: &mut ndelta::Decoder, data: &m
     };
     let mut base_file = sys::open_input(&base).and_then(|(f, len)| sys::input_from(&f, len)).map_err(|e| format!("{}: {}", base.display(), out::why(&e)))?;
     let delta_bytes = sys::open_input(&delta).and_then(|(f, len)| sys::read_from(&f, len)).map_err(|e| format!("{}: {}", delta.display(), out::why(&e)))?;
-    decoder.decode_into(&base_file.bytes()[..], &delta_bytes, options, data).map_err(|e| format!("{}: {e}", delta.display()))?;
+    decoder
+        .decode_into(&base_file.bytes()[..], &delta_bytes, options, data)
+        .map_err(|e| decode_error(&e, (Some(&base), &delta, Some(&out)), None, limits))?;
     drop(base_file);
-    out::write_whole(&out, data, &[&base, &delta]).map_err(|why| format!("{}: {why}", out.display()))
+    out::write_whole(&out, data, &[&base, &delta], force).map_err(|why| format!("{}: {why}", out.display()))
 }
 
 #[cfg(test)]
@@ -798,8 +858,8 @@ mod tests {
         assert!(json.contains("\"rebuilds_bytes\":null"), "{json}");
         assert!(json.contains("\"features\":[\"containers\",\"zstd\"]"), "{json}");
         let text = format_info(false, 128, None, true, &layers, &["containers", "zstd"], 1);
-        assert!(text.contains("unknown without the optional parts\n"), "{text}");
-        assert!(text.contains("containers, zstd"), "{text}");
+        assert!(text.contains("unknown (needs optional features)\n"), "{text}");
+        assert!(text.contains("base file; features: containers, zstd"), "{text}");
     }
 }
 

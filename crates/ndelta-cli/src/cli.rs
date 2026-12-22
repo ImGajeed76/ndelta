@@ -18,9 +18,9 @@ pub(crate) enum Command {
 
 /// The commands: name, value, the forms help shows, and what each does.
 pub(crate) const COMMANDS: [(&str, Command, &str, &str); 3] = [
-    ("encode", Command::Encode, "encode BASE NEW -o DELTA", "write a delta that turns BASE into NEW"),
+    ("encode", Command::Encode, "encode BASE NEW -o DELTA", "create a delta from BASE to NEW"),
     ("decode", Command::Decode, "decode BASE DELTA -o NEW", "rebuild NEW from BASE and DELTA"),
-    ("info", Command::Info, "info BASE DELTA", "show what DELTA rebuilds and what it needs"),
+    ("info", Command::Info, "info BASE DELTA", "show size, format, and requirements"),
 ];
 
 impl Command {
@@ -78,6 +78,17 @@ enum Key {
     Verbose,
     Color,
     Help,
+    HelpAll,
+}
+
+/// Which section of help an option belongs to (only `Common` is shown in default `--help`;
+/// `--help-all` adds `Tuning`, `History`, and `Feature` on `encode`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OptGroup {
+    Common,
+    Tuning,
+    History,
+    Feature,
 }
 
 /// The encoder's layer switches.
@@ -94,14 +105,17 @@ pub(crate) enum Layer {
     Words,
 }
 
-/// An option: its name, the name of its value (if it takes one), the commands it is for, the
-/// commands whose help lists it, what it sets, and its help (defaults included), with other
-/// wording for some commands (`alt`).
+/// An option: its name, optional displayed long alias (e.g. `--force` for `-f`), the name of its
+/// value (if it takes one), the commands it is for, the commands whose help lists it, its help
+/// group, what it sets, and its help (defaults included), with other wording for some commands
+/// (`alt`).
 struct Opt {
     name: &'static str,
+    alias: Option<&'static str>,
     value: Option<&'static str>,
     on: u8,
     shown: u8,
+    group: OptGroup,
     key: Key,
     help: &'static str,
     alt: &'static [(u8, &'static str)],
@@ -114,66 +128,72 @@ impl Opt {
     }
 }
 
-/// Every option, in the order help lists them (the layer switches under their own heading). The
-/// levels `-0` … `-6` are also options (of encode): help shows them apart.
+/// Every option, in the order help lists them within each group. The levels `-0` … `-6` are also
+/// options of `encode`: help shows them in their own table.
 const OPTS: &[Opt] = &[
-    Opt { name: "-o", value: Some("PATH"), on: E | D, shown: E | D, key: Key::Out, alt: &[], help: "write the output to PATH (- for stdout). Default: stdout, but not to a terminal. The file is written whole, then put in place: a failed or interrupted run leaves no file, or the old one as it was" },
-    Opt { name: "-f", value: None, on: E | D, shown: E | D, key: Key::Force, alt: &[], help: "replace an existing output file without asking (also --force). Outside a terminal an existing file is refused without it" },
-    Opt { name: "--force", value: None, on: E | D, shown: 0, key: Key::Force, alt: &[], help: "the same as -f" },
-    Opt { name: "-d", value: Some("DELTA"), on: ALL, shown: ALL, key: Key::Delta, alt: &[], help: "an earlier version of a history, given as the delta that rebuilds it" },
-    Opt { name: "--threads", value: Some("N"), on: ALL, shown: ALL, key: Key::Threads, help: "use up to N threads", alt: &[
-        (E, "use up to N threads (default: every core); the delta is the same for any N"),
-        (D, "use up to N threads (default: one per few milliseconds of decoding work, up to every core)"),
-        (I, "use up to N threads to decode after a history (default as for decode)"),
+    Opt { name: "-o", alias: None, value: Some("PATH"), on: E | D, shown: E | D, group: OptGroup::Common, key: Key::Out, alt: &[], help: "write output to PATH atomically (- for stdout; default when redirected)" },
+    Opt { name: "-f", alias: Some("--force"), value: None, on: E | D, shown: E | D, group: OptGroup::Common, key: Key::Force, help: "overwrite existing output without asking (required to overwrite when not in a terminal)", alt: &[
+        (D, "overwrite existing output without asking (required to overwrite when not in a terminal, and for --list)"),
     ] },
-    Opt { name: "--max-output", value: Some("SIZE"), on: D | I, shown: D | I, key: Key::MaxOutput, help: "refuse a delta that rebuilds more than SIZE bytes (K, M, G, T for KiB, MiB, GiB, TiB) before decoding it: set with --max-memory for untrusted deltas. Default: no limit", alt: &[
-        (I, "refuse a delta that rebuilds more than SIZE bytes (K, M, G, T for KiB, MiB, GiB, TiB) when decoding after a history. Default: no limit"),
+    Opt { name: "--force", alias: None, value: None, on: E | D, shown: 0, group: OptGroup::Common, key: Key::Force, alt: &[], help: "same as -f" },
+    Opt { name: "-d", alias: None, value: Some("DELTA"), on: ALL, shown: ALL, group: OptGroup::Common, key: Key::Delta, alt: &[], help: "pass an earlier version as a delta instead of a full file" },
+    Opt { name: "--check", alias: None, value: None, on: E, shown: E, group: OptGroup::Common, key: Key::Check, alt: &[], help: "append a 5-byte integrity check verified on decode" },
+    Opt { name: "--threads", alias: None, value: Some("N"), on: ALL, shown: ALL, group: OptGroup::Common, key: Key::Threads, help: "use up to N worker threads", alt: &[
+        (E, "use up to N threads (default: all cores; output is identical for any N)"),
+        (D, "use up to N threads (default: auto, up to all cores)"),
+        (I, "use up to N threads when inspecting a history (default: auto, up to all cores)"),
     ] },
-    Opt { name: "--max-memory", value: Some("SIZE"), on: D | I, shown: D | I, key: Key::MaxMemory, help: "refuse a delta that needs more than SIZE bytes of memory (K, M, G, T for KiB, MiB, GiB, TiB) besides the output, BASE, what the archives in BASE expand to and each thread's fixed tables, before allocating it: expanded archives, the xz and zstd tables to compress them again, copies of BASE made by layers, earlier versions. Set with --max-output for untrusted deltas. Default: no limit", alt: &[
-        (I, "refuse a delta that needs more than SIZE bytes of memory (K, M, G, T for KiB, MiB, GiB, TiB) besides the output and fixed tables when decoding after a history. Default: no limit"),
+    Opt { name: "--max-output", alias: None, value: Some("SIZE"), on: D | I, shown: D | I, group: OptGroup::Common, key: Key::MaxOutput, help: "refuse deltas rebuilding more than SIZE (K/M/G/T = KiB..TiB; default: unlimited)", alt: &[
+        (I, "refuse deltas rebuilding more than SIZE when inspecting a history (K/M/G/T; default: unlimited)"),
     ] },
-    Opt { name: "--list", value: Some("FILE"), on: D, shown: D, key: Key::List, alt: &[], help: "decode each line BASE<TAB>DELTA<TAB>OUT of FILE (- for stdin) in one process, on --threads workers. Every item is tried; a failure is reported as LINE: PATH: ERROR, its output is not written, and the exit status is 1. Outputs are replaced without asking" },
-    Opt { name: "--level", value: Some("N"), on: E, shown: E, key: Key::Level, alt: &[], help: "the same as -N" },
-    Opt { name: "--stream", value: None, on: E, shown: E, key: Key::Stream, alt: &[], help: "read NEW window by window: bounded memory for huge files, without the archive and executable layers. NEW must be a file" },
-    Opt { name: "--xz-high", value: None, on: E, shown: E, key: Key::XzHigh, alt: &[], help: "also expand xz streams (.tar.xz) below -6, as -6 does (from -2: archives are left compressed at -0 and -1): deltas about a tenth of the size, decoded as slowly as xz compresses" },
-    Opt { name: "--zstd-high", value: None, on: E, shown: E, key: Key::ZstdHigh, alt: &[], help: "also expand the zstd tool's levels 16-21 (.pkg.tar.zst) below -6, as -6 does: deltas about a third of the size, decoded at a few MB/s" },
-    Opt { name: "--no-xz-high", value: None, on: E, shown: E, key: Key::NoXzHigh, alt: &[], help: "-6 without expanding xz streams: decoding at the speed of the other levels" },
-    Opt { name: "--no-zstd-high", value: None, on: E, shown: E, key: Key::NoZstdHigh, alt: &[], help: "-6 without expanding the zstd tool's high levels (levels 3 and 4 still are)" },
-    Opt { name: "--words", value: None, on: E, shown: E, key: Key::Words, alt: &[], help: "rewrite text with the base's own vocabulary below -5 too, where that makes the delta smaller" },
-    Opt { name: "--zstd-after", value: None, on: E, shown: E, key: Key::ZstdAfter, alt: &[], help: "from -1 up, code mostly new binary data (fonts with new outlines) as one zstd frame after the base where clearly smaller, as -2 does" },
-    Opt { name: "--big-streams", value: None, on: E, shown: E, key: Key::BigStreams, alt: &[], help: "expand compressed streams of up to 4 GiB of plain text, 4 GiB in all (default 256 MiB, 1 GiB in all; 32-bit builds stay at 256 MiB): smaller deltas of large archives, using a few times their plain size in memory to encode and to decode" },
-    Opt { name: "--max-slowdown", value: Some("PCT"), on: E, shown: E, key: Key::MaxSlowdown, alt: &[], help: "take a smaller coding only where it decodes within PCT percent of the fastest one's time (at least 100; none for no cap). Default: 125 at -1 to -3, 150 at -4, 400 at -5, 1000 at -6. -1 to -3 also price slower codings in size; for size first, use -5 or -6 with none" },
-    Opt { name: "--limit", value: Some("NAME=VALUE"), on: E, shown: E, key: Key::Limit, alt: &[], help: "raise, lower or remove one of the encoder's limits (below); repeatable" },
-    Opt { name: "--history-window", value: Some("N"), on: E, shown: E, key: Key::HistoryWindow, alt: &[], help: "after a history, consider only the last N earlier versions besides the one before (all: every version given, the default). Bounds the encode's time and memory on long histories; a delta may name versions at any distance" },
-    Opt { name: "--history-bytes", value: Some("SIZE"), on: E, shown: E, key: Key::HistoryBytes, alt: &[], help: "after a history, consider earlier versions up to SIZE bytes in all, nearest first (K, M, G, T for KiB, MiB, GiB, TiB; all for no limit). Default: 1G, which bounds the encode's memory on huge files" },
-    Opt { name: "--history-refs", value: Some("N"), on: E, shown: E, key: Key::HistoryRefs, alt: &[], help: "after a history, name at most N earlier versions besides the one before (all for no limit). Default: 7; each one named costs a little in the delta" },
-    Opt { name: "--check", value: None, on: E, shown: E, key: Key::Check, alt: &[], help: "end the delta with a check of the new data (5 bytes): decoded against the wrong base or damaged, it fails instead of giving wrong data; for deltas stored or sent without a hash of their own" },
-    Opt { name: "--json", value: None, on: ALL, shown: ALL, key: Key::Json, help: "print one JSON object on stdout, errors too", alt: &[
-        (E | D, "print a summary as one JSON object on stdout, errors too (the output must then be a file: -o PATH)"),
-        (I, "print one JSON object, errors too: delta_bytes, rebuilds_bytes (null where earlier versions or optional parts are needed), checked, layers, features, versions_needed"),
+    Opt { name: "--max-memory", alias: None, value: Some("SIZE"), on: D | I, shown: D | I, group: OptGroup::Common, key: Key::MaxMemory, help: "cap extra decode memory to SIZE (K/M/G/T; default: unlimited; pair with --max-output for untrusted deltas)", alt: &[
+        (I, "cap extra decode memory to SIZE when inspecting a history (K/M/G/T; default: unlimited)"),
     ] },
-    Opt { name: "-q", value: None, on: ALL, shown: E | D, key: Key::Quiet, alt: &[], help: "no summary line and no notes" },
-    Opt { name: "-v", value: None, on: ALL, shown: ALL, key: Key::Verbose, help: "repeated (-vv): what the tool does and why, on stderr (as NDELTA_LOG=debug)", alt: &[
-        (E | D, "the summary line also when stderr is not a terminal; -vv also what the tool does and why (as NDELTA_LOG=debug)"),
+    Opt { name: "--list", alias: None, value: Some("FILE"), on: D, shown: D, group: OptGroup::Common, key: Key::List, alt: &[], help: "batch-decode BASE<TAB>DELTA<TAB>OUT lines (FILE or -); requires -f to overwrite existing outputs" },
+    Opt { name: "--stream", alias: None, value: None, on: E, shown: E, group: OptGroup::Common, key: Key::Stream, alt: &[], help: "encode NEW in bounded-memory windows for huge files (NEW must be a regular file)" },
+    Opt { name: "--json", alias: None, value: None, on: ALL, shown: ALL, group: OptGroup::Common, key: Key::Json, help: "print one JSON object on stdout, including errors", alt: &[
+        (E | D, "print a JSON summary on stdout, including errors (requires -o PATH)"),
+        (I, "print one JSON object on stdout, including errors"),
     ] },
-    Opt { name: "--color", value: Some("WHEN"), on: ALL, shown: ALL, key: Key::Color, alt: &[], help: "always, never or auto (the default: color on a terminal, unless NO_COLOR is set)" },
-    Opt { name: "-h", value: None, on: ALL, shown: ALL, key: Key::Help, alt: &[], help: "this help (also --help)" },
-    Opt { name: "--no-containers", value: None, on: E, shown: E, key: Key::Layer(Layer::Containers), alt: &[], help: "archives and compressed streams left as they are" },
-    Opt { name: "--no-xz", value: None, on: E, shown: E, key: Key::Layer(Layer::Xz), alt: &[], help: "xz streams left compressed" },
-    Opt { name: "--no-zstd", value: None, on: E, shown: E, key: Key::Layer(Layer::Zstd), alt: &[], help: "zstd frames left compressed" },
-    Opt { name: "--no-jvm", value: None, on: E, shown: E, key: Key::Layer(Layer::Jvm), alt: &[], help: "DEX and Java class files not renumbered" },
-    Opt { name: "--no-corrections", value: None, on: E, shown: E, key: Key::Layer(Layer::Corrections), alt: &[], help: "only deflate streams zlib wrote are expanded" },
-    Opt { name: "--no-cm", value: None, on: E, shown: E, key: Key::Layer(Layer::Cm), alt: &[], help: "-6 without context mixing" },
-    Opt { name: "--no-fonts", value: None, on: E, shown: E, key: Key::Layer(Layer::Fonts), alt: &[], help: "TrueType outlines left as they are" },
-    Opt { name: "--no-base64", value: None, on: E, shown: E, key: Key::Layer(Layer::Base64), alt: &[], help: "base64 text left encoded" },
-    Opt { name: "--no-words", value: None, on: E, shown: E, key: Key::Layer(Layer::Words), alt: &[], help: "-5 and -6 without the base's own vocabulary" },
+    Opt { name: "-q", alias: None, value: None, on: ALL, shown: E | D, group: OptGroup::Common, key: Key::Quiet, alt: &[], help: "suppress summary, progress, and notes" },
+    Opt { name: "-v", alias: None, value: None, on: ALL, shown: ALL, group: OptGroup::Common, key: Key::Verbose, help: "print debug trace on stderr (same as NDELTA_LOG=debug)", alt: &[
+        (E | D, "print summary even when stderr is not a terminal (-vv for debug trace)"),
+    ] },
+    Opt { name: "--color", alias: None, value: Some("WHEN"), on: ALL, shown: ALL, group: OptGroup::Common, key: Key::Color, alt: &[], help: "color output: always, never, or auto (default: auto)" },
+    Opt { name: "-h", alias: Some("--help"), value: None, on: ALL, shown: ALL, group: OptGroup::Common, key: Key::Help, alt: &[], help: "show this help" },
+    Opt { name: "--help-all", alias: None, value: None, on: E, shown: E, group: OptGroup::Common, key: Key::HelpAll, alt: &[], help: "show tuning flags, history limits, feature switches, and --limit" },
+    // Advanced encoder tuning (shown with `encode --help-all`).
+    Opt { name: "--level", alias: None, value: Some("N"), on: E, shown: E, group: OptGroup::Tuning, key: Key::Level, alt: &[], help: "set compression level 0-6 (same as -0..-6; default: 3)" },
+    Opt { name: "--xz-high", alias: None, value: None, on: E, shown: E, group: OptGroup::Tuning, key: Key::XzHigh, alt: &[], help: "expand .xz streams at -2..-5 (default at -6)" },
+    Opt { name: "--zstd-high", alias: None, value: None, on: E, shown: E, group: OptGroup::Tuning, key: Key::ZstdHigh, alt: &[], help: "expand zstd 16-21 streams at -2..-5 (default at -6)" },
+    Opt { name: "--no-xz-high", alias: None, value: None, on: E, shown: E, group: OptGroup::Tuning, key: Key::NoXzHigh, alt: &[], help: "at -6, skip expanding .xz streams (faster decode)" },
+    Opt { name: "--no-zstd-high", alias: None, value: None, on: E, shown: E, group: OptGroup::Tuning, key: Key::NoZstdHigh, alt: &[], help: "at -6, skip expanding zstd level 16-21 streams" },
+    Opt { name: "--words", alias: None, value: None, on: E, shown: E, group: OptGroup::Tuning, key: Key::Words, alt: &[], help: "enable word-dictionary text rewriting at levels -1 to -4 (on at -5..-6)" },
+    Opt { name: "--zstd-after", alias: None, value: None, on: E, shown: E, group: OptGroup::Tuning, key: Key::ZstdAfter, alt: &[], help: "at -1, allow zstd-compressed trailing binary data (on at -2..-6)" },
+    Opt { name: "--big-streams", alias: None, value: None, on: E, shown: E, group: OptGroup::Tuning, key: Key::BigStreams, alt: &[], help: "expand compressed streams up to 4 GiB each / 4 GiB total (default: 256 MiB / 1 GiB; 32-bit stays 256 MiB)" },
+    Opt { name: "--max-slowdown", alias: None, value: Some("PCT"), on: E, shown: E, group: OptGroup::Tuning, key: Key::MaxSlowdown, alt: &[], help: "only pick a smaller coding if decode stays within PCT% of fastest (min 100, or none; default: 125 at -1..-3, 150 at -4, 400 at -5, 1000 at -6)" },
+    Opt { name: "--limit", alias: None, value: Some("NAME=VALUE"), on: E, shown: E, group: OptGroup::Tuning, key: Key::Limit, alt: &[], help: "override an advanced encoder limit (see below; repeatable)" },
+    // History limits (shown with `encode --help-all`).
+    Opt { name: "--history-window", alias: None, value: Some("N"), on: E, shown: E, group: OptGroup::History, key: Key::HistoryWindow, alt: &[], help: "consider only the last N earlier versions besides the previous one (default: all)" },
+    Opt { name: "--history-bytes", alias: None, value: Some("SIZE"), on: E, shown: E, group: OptGroup::History, key: Key::HistoryBytes, alt: &[], help: "cap total earlier-version bytes considered, newest first (K/M/G/T, or all; default: 1G)" },
+    Opt { name: "--history-refs", alias: None, value: Some("N"), on: E, shown: E, group: OptGroup::History, key: Key::HistoryRefs, alt: &[], help: "reference at most N earlier versions besides the previous one (or all; default: 7)" },
+    // Feature switches (shown with `encode --help-all`).
+    Opt { name: "--no-containers", alias: None, value: None, on: E, shown: E, group: OptGroup::Feature, key: Key::Layer(Layer::Containers), alt: &[], help: "leave archives and compressed streams unexpanded" },
+    Opt { name: "--no-xz", alias: None, value: None, on: E, shown: E, group: OptGroup::Feature, key: Key::Layer(Layer::Xz), alt: &[], help: "leave xz streams compressed" },
+    Opt { name: "--no-zstd", alias: None, value: None, on: E, shown: E, group: OptGroup::Feature, key: Key::Layer(Layer::Zstd), alt: &[], help: "leave zstd frames compressed" },
+    Opt { name: "--no-jvm", alias: None, value: None, on: E, shown: E, group: OptGroup::Feature, key: Key::Layer(Layer::Jvm), alt: &[], help: "do not normalize DEX and Java class files" },
+    Opt { name: "--no-corrections", alias: None, value: None, on: E, shown: E, group: OptGroup::Feature, key: Key::Layer(Layer::Corrections), alt: &[], help: "only expand standard zlib deflate streams" },
+    Opt { name: "--no-cm", alias: None, value: None, on: E, shown: E, group: OptGroup::Feature, key: Key::Layer(Layer::Cm), alt: &[], help: "disable context mixing at -6" },
+    Opt { name: "--no-fonts", alias: None, value: None, on: E, shown: E, group: OptGroup::Feature, key: Key::Layer(Layer::Fonts), alt: &[], help: "leave TrueType font outlines unchanged" },
+    Opt { name: "--no-base64", alias: None, value: None, on: E, shown: E, group: OptGroup::Feature, key: Key::Layer(Layer::Base64), alt: &[], help: "leave base64 text encoded" },
+    Opt { name: "--no-words", alias: None, value: None, on: E, shown: E, group: OptGroup::Feature, key: Key::Layer(Layer::Words), alt: &[], help: "disable word-dictionary text rewriting at -5 and -6" },
 ];
 
 /// Short flags that take no value, which may be combined (`-vq`, `-qf`).
 const COMBINABLE: &str = "qvf";
 
 /// Names that are not options but are matched to unknown ones: global options and level flags.
-const GLOBAL: [&str; 3] = ["--help", "--version", "--level"];
+const GLOBAL: [&str; 4] = ["--help", "--help-all", "--version", "--level"];
 
 /// Where the output goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -316,8 +336,8 @@ impl Limit {
 /// What the command line asks for.
 pub(crate) enum Parsed {
     Run(Box<Args>),
-    /// A command's help (or the general help), on stdout.
-    Help(Option<Command>),
+    /// A command's help (or the general help), on stdout (`all` = `--help-all`).
+    Help(Option<Command>, bool),
     Version,
     /// No arguments at all: a short overview, exit status 2.
     Overview,
@@ -327,17 +347,25 @@ pub(crate) enum Parsed {
     Manpage,
 }
 
-/// A usage error: its message, and the command whose help to point to.
+/// A usage error: its message, the command whose help to point to, and whether `--help-all`
+/// documents the option involved.
 pub(crate) struct Usage {
     pub(crate) message: String,
     pub(crate) command: Option<Command>,
+    pub(crate) help_all: bool,
 }
 
 impl Usage {
     #[cold]
     #[inline(never)]
     pub(crate) fn new(message: impl Into<String>, command: Option<Command>) -> Self {
-        Self { message: message.into(), command }
+        Self { message: message.into(), command, help_all: false }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn all(message: impl Into<String>, command: Option<Command>) -> Self {
+        Self { message: message.into(), command, help_all: true }
     }
 }
 
@@ -461,18 +489,21 @@ pub(crate) fn parse(args: Vec<OsString>) -> Result<Parsed, Usage> {
     let first = first.to_str().unwrap_or("");
     let command = COMMANDS.iter().find(|c| c.0 == first).map(|c| c.1);
     // Help in any option's place wins, whatever else is there.
+    if option_places(&args).any(|a| a == "--help-all") {
+        return Ok(Parsed::Help(command, true));
+    }
     if option_places(&args).any(|a| a == "-h" || a == "--help") {
-        return Ok(Parsed::Help(command));
+        return Ok(Parsed::Help(command, false));
     }
     let Some(command) = command else {
         return match first {
             "-V" | "--version" => Ok(Parsed::Version),
             "help" => match args.get(1).and_then(|a| a.to_str()) {
-                None => Ok(Parsed::Help(None)),
+                None => Ok(Parsed::Help(None, false)),
                 Some(name) => COMMANDS
                     .iter()
                     .find(|c| c.0 == name)
-                    .map(|c| Parsed::Help(Some(c.1)))
+                    .map(|c| Parsed::Help(Some(c.1), false))
                     .ok_or_else(|| unknown_command(name)),
             },
             "completions" => Ok(Parsed::Completions(args.get(1).and_then(|a| a.to_str()).unwrap_or("").to_owned())),
@@ -519,11 +550,13 @@ pub(crate) fn parse(args: Vec<OsString>) -> Result<Parsed, Usage> {
         let Some(opt) = OPTS.iter().find(|o| o.name == name) else {
             return Err(unknown_option(&name, Some(command)));
         };
+        let help_all = opt.group != OptGroup::Common;
+        let mk = |msg: String| if help_all { Usage::all(msg, Some(command)) } else { Usage::new(msg, Some(command)) };
         let value = match (opt.value, inline) {
-            (None, Some(_)) => return Err(Usage::new(format!("{name} takes no value"), Some(command))),
+            (None, Some(_)) => return Err(mk(format!("{name} takes no value"))),
             (None, None) => None,
             (Some(_), Some(v)) => Some(v),
-            (Some(what), None) => Some(it.next().ok_or_else(|| Usage::new(format!("{name} needs {}", article(what)), Some(command)))?),
+            (Some(what), None) => Some(it.next().ok_or_else(|| mk(format!("{name} needs {}", article(what))))?),
         };
         // Another command's option: accepted and ignored, as before, with a note.
         if opt.on & command.bit() == 0 {
@@ -591,7 +624,7 @@ fn set(a: &mut Args, threads_arg: &mut Option<usize>, key: Key, name: &str, valu
                 a.max_slowdown = Some(if v == "none" {
                     Limit::All
                 } else {
-                    Limit::At(v.parse::<u16>().ok().filter(|&p| p >= 100).ok_or_else(|| Usage::new(format!("--max-slowdown: a percentage from 100 to 65535, or none, not {v}"), Some(command)))?.into())
+                    Limit::At(v.parse::<u16>().ok().filter(|&p| p >= 100).ok_or_else(|| Usage::all(format!("--max-slowdown: a percentage from 100 to 65535, or none, not {v}"), Some(command)))?.into())
                 });
             }
             Key::Limit => {
@@ -601,12 +634,12 @@ fn set(a: &mut Args, threads_arg: &mut Option<usize>, key: Key, name: &str, valu
             Key::HistoryWindow | Key::HistoryRefs => {
                 let v = utf8(&value.unwrap_or_default())?;
                 let name = if key == Key::HistoryWindow { "--history-window" } else { "--history-refs" };
-                let n = if v == "all" { Limit::All } else { Limit::At(v.parse().map_err(|_| Usage::new(format!("{name}: not a number: {v} (or all)"), Some(command)))?) };
+                let n = if v == "all" { Limit::All } else { Limit::At(v.parse().map_err(|_| Usage::all(format!("{name}: not a number: {v} (or all)"), Some(command)))?) };
                 if key == Key::HistoryWindow { a.history_window = Some(n) } else { a.history_refs = Some(n) }
             }
             Key::HistoryBytes => {
                 let v = utf8(&value.unwrap_or_default())?;
-                let n = if v == "all" { Limit::All } else { Limit::At(size(&v).ok_or_else(|| Usage::new(format!("--history-bytes: not a size: {v} (bytes, or with K, M, G or T; or all)"), Some(command)))?) };
+                let n = if v == "all" { Limit::All } else { Limit::At(size(&v).ok_or_else(|| Usage::all(format!("--history-bytes: not a size: {v} (bytes, or with K, M, G or T; or all)"), Some(command)))?) };
                 a.history_bytes = Some(n);
             }
             Key::Check => a.check = true,
@@ -616,7 +649,7 @@ fn set(a: &mut Args, threads_arg: &mut Option<usize>, key: Key, name: &str, valu
             Key::Force => a.force = true,
             // Taken out before parsing ([`take_color`]).
             Key::Color => {}
-            Key::Help => unreachable!("help is taken first"),
+            Key::Help | Key::HelpAll => unreachable!("help is taken first"),
         }
     }
     Ok(())
@@ -628,19 +661,19 @@ fn set_limit(a: &mut Args, text: &str) -> Result<(), Usage> {
     let command = Some(a.command);
     let names = || ndelta::Limits::ALL.iter().map(|l| l.name).collect::<Vec<_>>().join(", ");
     let Some((name, value)) = text.split_once('=') else {
-        return Err(Usage::new(format!("--limit takes NAME=VALUE, not '{text}' (names: {})", names()), command));
+        return Err(Usage::all(format!("--limit takes NAME=VALUE, not '{text}' (names: {})", names()), command));
     };
     let Some(limit) = ndelta::Limits::ALL.iter().find(|l| l.name == name) else {
         let hint = nearest(name, ndelta::Limits::ALL.iter().map(|l| l.name)).map_or_else(String::new, |n| format!(" (did you mean {n}?)"));
-        return Err(Usage::new(format!("--limit: no limit named '{name}'{hint}"), command));
+        return Err(Usage::all(format!("--limit: no limit named '{name}'{hint}"), command));
     };
     let parsed = if value == "none" {
         None
     } else if limit.bytes {
         // Past the address space (32-bit targets): as large as it goes.
-        Some(size_u64(value).ok_or_else(|| Usage::new(format!("--limit {name}: not a size: {value} (bytes, or with K, M, G or T; or none)"), command))?.min(u64::try_from(usize::MAX).unwrap_or(u64::MAX)))
+        Some(size_u64(value).ok_or_else(|| Usage::all(format!("--limit {name}: not a size: {value} (bytes, or with K, M, G or T; or none)"), command))?.min(u64::try_from(usize::MAX).unwrap_or(u64::MAX)))
     } else {
-        Some(value.parse::<u64>().map_err(|_| Usage::new(format!("--limit {name}: not a number: {value}"), command))?)
+        Some(value.parse::<u64>().map_err(|_| Usage::all(format!("--limit {name}: not a number: {value}"), command))?)
     };
     let range = |(lo, hi): (u64, u64)| {
         let show = |n: u64| if limit.bytes { human(n) } else { n.to_string() };
@@ -651,7 +684,7 @@ fn set_limit(a: &mut Args, text: &str) -> Result<(), Usage> {
             ndelta::LimitError::NotRemovable => format!("cannot be none: {}", range(limit.range)),
             _ => format!("{value} is outside {}", range(limit.range)),
         };
-        Usage::new(format!("--limit {name}: {why}"), command)
+        Usage::all(format!("--limit {name}: {why}"), command)
     })?;
     a.limits_given.push(text.to_owned());
     Ok(())
@@ -670,6 +703,9 @@ fn human(n: u64) -> String {
 #[cold]
 #[inline(never)]
 fn no_effect(name: &str, command: Command) -> String {
+    if name == "--check" && command == Command::Decode {
+        return "decode verifies checked deltas automatically (--check is an encode option)".to_owned();
+    }
     format!("{name} has no effect on {}", command.name())
 }
 
@@ -764,12 +800,13 @@ fn distance(a: &str, b: &str) -> usize {
 pub(crate) const WIDTH: usize = 79;
 
 /// The exit statuses, as help states them.
-const EXIT: (&str, &str) = ("Exit status:", "0 done, 1 failed (an input, the delta or the output), 2 usage error.");
+const EXIT: (&str, &str) = ("Exit status:", "0 ok, 1 error (input, delta, or output), 2 usage error.");
+const EXIT_INFO: &str = "0 ok, 1 error (input or delta), 2 usage error.";
 
 /// The environment, as help states it.
 const ENV: (&str, &str) = (
     "Environment:",
-    "NDELTA_COLOR (as --color), NDELTA_THREADS (as --threads), NDELTA_LOG=debug (as -vv), NO_COLOR, CLICOLOR_FORCE. Options win over the environment. There is no config file: what a command does never depends on hidden per-user settings.",
+    "NO_COLOR, CLICOLOR_FORCE, NDELTA_COLOR (as --color), NDELTA_THREADS (as --threads), NDELTA_LOG=debug (as -vv). Flags override env.",
 );
 
 /// A help screen being written: plain text wrapped at [`WIDTH`], styled where `st` is on.
@@ -835,17 +872,15 @@ impl Page {
     }
 }
 
-/// Command-line text styled: `ndelta`, command names and options as such, placeholders (`BASE`,
-/// `EARLIER...`, `<command>`) underlined.
+/// Command-line text styled: `ndelta`, command names, and flags in cyan; placeholders (`BASE`,
+/// `EARLIER...`, `<command>`) left plain so there is one clear visual accent.
 fn code(st: Style, text: &str) -> String {
     let token = |t: &str| -> String {
-        let core = t.trim_start_matches('[').trim_end_matches(']');
-        let (pre, post) = (&t[..t.len() - t.trim_start_matches('[').len()], &t[t.trim_end_matches(']').len()..]);
-        let name = core.trim_end_matches("...");
+        let core = t.trim_start_matches('[').trim_end_matches(&[']', ','][..]);
+        let pre = &t[..t.len() - t.trim_start_matches('[').len()];
+        let post = &t[pre.len() + core.len()..];
         let styled = if core == "ndelta" || COMMANDS.iter().any(|c| c.0 == core) || (core.starts_with('-') && core.len() > 1) {
             st.flag(core)
-        } else if (!name.is_empty() && name.chars().all(|c| c.is_ascii_uppercase())) || (core.starts_with('<') && core.ends_with('>')) {
-            st.underline(core)
         } else {
             core.to_owned()
         };
@@ -859,14 +894,14 @@ fn code(st: Style, text: &str) -> String {
 #[inline(never)]
 pub(crate) fn overview(st: Style) -> String {
     let mut p = Page::new(st);
-    p.para("", "ndelta: small patches that rebuild a new version of a file from an old one.");
+    p.para("", "ndelta: encode, decode, and inspect small deltas between file versions.");
     p.blank();
     let width = COMMANDS.iter().map(|c| c.2.len()).max().unwrap_or(0) + 7;
     for (_, _, form, what) in COMMANDS {
         p.row(&code(st, &format!("ndelta {form}")), form.len() + 7, width + 5, what, false);
     }
     p.blank();
-    p.para("", "Try 'ndelta --help' for more, or 'ndelta <command> --help'.");
+    p.para("", "Run 'ndelta --help' for details, or 'ndelta <command> --help'.");
     p.s
 }
 
@@ -875,7 +910,7 @@ pub(crate) fn overview(st: Style) -> String {
 #[inline(never)]
 pub(crate) fn help(st: Style) -> String {
     let mut p = Page::new(st);
-    p.para("", "ndelta: delta compression built for text, usable for anything. Given an old version of a file (the base) and a new one, it writes a small delta that rebuilds the new version from the base.");
+    p.para("", "ndelta: encode, decode, and inspect small deltas between file versions.");
     p.blank();
     let usage = format!("{} {}", st.bold("Usage:"), code(st, "ndelta <command> [options] ..."));
     p.line(&usage);
@@ -888,20 +923,22 @@ pub(crate) fn help(st: Style) -> String {
     p.blank();
     p.heading("Examples:");
     examples(&mut p, &[
-        ("ndelta encode old.txt new.txt -o patch", "level 3, the default (-0 to -6)"),
-        ("ndelta decode old.txt patch -o new.txt", ""),
-        ("ndelta decode --list items.txt", "many deltas in one process"),
+        ("ndelta encode old.txt new.txt -o patch.nd", "# default level -3 (-0 to -6)"),
+        ("ndelta decode old.txt patch.nd -o new.txt", "# rebuild new.txt"),
+        ("ndelta decode --list items.txt", "# batch-decode a TSV list"),
     ]);
     p.blank();
-    p.para("", "Each command also takes a history (EARLIER... before NEW or DELTA); 'ndelta <command> --help' lists its options, 'ndelta --version' prints the version.");
+    p.para("History:", "All commands accept EARLIER... versions oldest first in place of BASE.");
     p.blank();
-    p.para(ENV.0, "NDELTA_COLOR, NDELTA_THREADS, NDELTA_LOG=debug (as --color, --threads, -vv; options win). No config file: nothing depends on hidden settings.");
+    p.para(ENV.0, "NO_COLOR, NDELTA_COLOR, NDELTA_THREADS, NDELTA_LOG=debug (flags override env).");
     p.blank();
-    p.para(EXIT.0, "0 done, 1 failed, 2 usage error.");
+    p.para(EXIT.0, "0 ok, 1 error, 2 usage error.");
+    p.blank();
+    p.para("", "Run 'ndelta <command> --help' for command options.");
     p.s
 }
 
-/// Example command lines, their notes dim and aligned.
+/// Example command lines, their `# ` comments dim and aligned.
 fn examples(p: &mut Page, rows: &[(&str, &str)]) {
     let width = rows.iter().map(|r| r.0.len()).max().unwrap_or(0);
     for &(command, note) in rows {
@@ -910,9 +947,11 @@ fn examples(p: &mut Page, rows: &[(&str, &str)]) {
 }
 
 /// A command's help: forms, examples, then its options with their defaults.
+/// When `all` is true on `encode`, also lists advanced tuning, history limits, feature switches,
+/// and advanced `--limit` knobs.
 #[cold]
 #[inline(never)]
-pub(crate) fn command_help(command: Command, st: Style) -> String {
+pub(crate) fn command_help(command: Command, all: bool, st: Style) -> String {
     let mut p = Page::new(st);
     let forms: &[&str] = match command {
         Command::Encode => &["ndelta encode [options] BASE NEW [-o DELTA]", "ndelta encode [options] EARLIER... NEW [-o DELTA]"],
@@ -930,92 +969,125 @@ pub(crate) fn command_help(command: Command, st: Style) -> String {
     p.blank();
     match command {
         Command::Encode => {
-            p.para("", "Writes a delta that turns BASE into NEW, or that rebuilds NEW after a history.");
+            p.para("", "Create a delta from BASE to NEW, or after a version history.");
             p.blank();
             p.heading("Examples:");
             examples(&mut p, &[
-                ("ndelta encode old.txt new.txt -o patch", ""),
-                ("ndelta encode -5 v1.tar v2.tar -o v2.nd", "smaller, slower to encode"),
-                ("ndelta encode v1.txt -d d2 v3.txt v4.txt -o d4", "after a history"),
-                ("ndelta encode old.bin - -o patch < new.bin", "NEW from stdin"),
+                ("ndelta encode old.txt new.txt -o patch.nd", "# default level -3"),
+                ("ndelta encode -5 v1.tar v2.tar -o v2.nd", "# smaller, slower encode"),
+                ("ndelta encode v1.txt -d v2.nd v3.txt -o v3.nd", "# from version history"),
+                ("ndelta encode old.bin - -o patch.nd < new.bin", "# read NEW from stdin"),
             ]);
             p.blank();
-            p.heading("Levels (the decoder does not need to know the level):");
+            p.heading("Levels (-0 to -6, or --level N):");
             for (level, what) in LEVELS {
-                p.row(&st.bold(level), 2, 6, what, false);
+                p.row(&st.flag(level), 2, 7, what, false);
             }
             p.blank();
-            p.para("History:", "EARLIER are the versions before NEW, oldest first, each a file or -d DELTA (the delta that rebuilds it from those before). The encoder considers every version given (or the last N, --history-window) and the delta may copy from any it names, at any distance (the other parent of a merge: list it before the parent merged into). NEW may be - (stdin).");
+            p.para("History:", "Pass EARLIER versions oldest first (each a full file, or -d DELTA).");
         }
         Command::Decode => {
-            p.para("", "Rebuilds NEW from BASE and DELTA, or after a history.");
+            p.para("", "Rebuild NEW from BASE and DELTA, or after a version history.");
             p.blank();
             p.heading("Examples:");
             examples(&mut p, &[
-                ("ndelta decode old.txt patch -o new.txt", ""),
-                ("ndelta decode v1.txt -d d2 v3.txt d4 -o v4.txt", "after a history"),
-                ("ndelta decode --list items.txt", "many deltas in one process"),
-                ("curl -s URL | ndelta decode old.bin - -o new.bin", "DELTA from stdin"),
+                ("ndelta decode old.txt patch.nd -o new.txt", ""),
+                ("ndelta decode v1.txt -d v2.nd v3.nd -o v3.txt", "# from version history"),
+                ("ndelta decode --list items.txt", "# batch-decode a TSV list"),
+                ("ndelta decode old.bin - -o new.bin < patch.nd", "# read DELTA from stdin"),
             ]);
             p.blank();
-            p.para("History:", "EARLIER are the versions before, oldest first, each a file or -d DELTA. The history must end with the versions the encoder had; only those needed are rebuilt, and an error says how many are missing ('ndelta info' tells). DELTA may be - (stdin).");
+            p.para("History:", "Pass EARLIER versions oldest first (each a full file, or -d DELTA). Only versions referenced by DELTA are rebuilt; run 'ndelta info' to check.");
         }
         Command::Info => {
-            p.para("", "Shows the size DELTA rebuilds, how it is coded, and what a decoder needs for it: optional parts (cargo features) and earlier versions. After a history it decodes the delta to tell its size.");
+            p.para("", "Show the size DELTA rebuilds, its format, and what a decoder needs.");
             p.blank();
             p.heading("Examples:");
-            examples(&mut p, &[("ndelta info old.txt patch", ""), ("ndelta info --json old.txt patch", "one JSON object, for scripts")]);
+            examples(&mut p, &[
+                ("ndelta info old.txt patch.nd", ""),
+                ("ndelta info --json old.txt patch.nd", "# one JSON object, for scripts"),
+                ("ndelta info v1.txt -d v2.nd v3.nd", "# inspect after a history"),
+            ]);
         }
     }
     p.blank();
-    p.heading("Options:");
     let shown = |o: &&Opt| o.shown & command.bit() != 0;
-    for opt in OPTS.iter().filter(shown).filter(|o| !matches!(o.key, Key::Layer(_))) {
-        option_row(&mut p, opt, command);
+    let include = |o: &&Opt| shown(o) && (all || o.group == OptGroup::Common);
+    let col = option_column(OPTS.iter().filter(include), command);
+    p.heading("Options:");
+    for opt in OPTS.iter().filter(shown).filter(|o| o.group == OptGroup::Common) {
+        option_row(&mut p, opt, command, col);
     }
-    if command == Command::Encode {
+    if command == Command::Encode && all {
         p.blank();
-        p.heading("For decoders built without a part (--no-PART; ndelta info names the parts):");
-        for opt in OPTS.iter().filter(shown).filter(|o| matches!(o.key, Key::Layer(_))) {
-            option_row(&mut p, opt, command);
+        p.heading("Tuning:");
+        for opt in OPTS.iter().filter(shown).filter(|o| o.group == OptGroup::Tuning) {
+            option_row(&mut p, opt, command, col);
         }
         p.blank();
-        p.heading("Limits (--limit NAME=VALUE; sizes with K, M, G, T; * takes none):");
-        p.para("", "Each bounds encoding time or memory, never what a delta can hold; the defaults are what the levels were tuned with.");
+        p.heading("History limits:");
+        for opt in OPTS.iter().filter(shown).filter(|o| o.group == OptGroup::History) {
+            option_row(&mut p, opt, command, col);
+        }
+        p.blank();
+        p.heading("Disable features (--no-<feature>; see 'ndelta info'):");
+        for opt in OPTS.iter().filter(shown).filter(|o| o.group == OptGroup::Feature) {
+            option_row(&mut p, opt, command, col);
+        }
+        p.blank();
+        p.heading("Advanced limits (--limit NAME=VALUE):");
+        p.para("", "Bound encoding time or memory without changing format compatibility. Sizes accept K/M/G/T; names marked * accept 'none'.");
         for limit in ndelta::Limits::ALL {
             let mark = if limit.none { "*" } else { "" };
-            p.row(&format!("{}{mark}", limit.name), limit.name.len() + mark.len(), LIMIT_COLUMN, &format!("{} (default {})", limit.about, limit.default), false);
+            let head = format!("{}{mark}", limit.name);
+            let styled = format!("{}{mark}", st.flag(limit.name));
+            p.row(&styled, head.len(), LIMIT_COLUMN, &format!("{} (default: {})", limit.about, limit.default), false);
         }
     }
     p.blank();
-    p.para(EXIT.0, EXIT.1);
+    p.para(EXIT.0, if command == Command::Info { EXIT_INFO } else { EXIT.1 });
     p.s
 }
 
 /// The levels, as encode's help lists them.
 const LEVELS: [(&str, &str); 7] = [
-    ("-0", "fastest decoding (raw)"),
-    ("-1", "fastest of the compressed levels"),
-    ("-2", "as -3, with text coded for fast decoding"),
-    ("-3", "the default"),
-    ("-4", "between -3 and -5: faster to encode than -5, faster to decode on fonts and images"),
-    ("-5", "small"),
-    ("-6", "smallest, slower to decode; also expands xz streams and the zstd tool's high levels (see --xz-high, --zstd-high)"),
+    ("-0", "fastest decode, largest deltas (uncompressed)"),
+    ("-1", "fastest compressed encode and decode"),
+    ("-2", "faster decode than -3 on text"),
+    ("-3", "balanced size and speed (default)"),
+    ("-4", "smaller than -3; faster decode than -5 on fonts and images"),
+    ("-5", "smaller than -4, slower to encode"),
+    ("-6", "smallest deltas, slowest to decode (expands xz and high-level zstd)"),
 ];
 
-/// Where option descriptions start.
-const OPTION_COLUMN: usize = 20;
+/// Where limit descriptions start (2-space indent + longest 21-char name + 3-space gutter).
+const LIMIT_COLUMN: usize = 26;
 
-/// Where limit descriptions start (after the longest name).
-const LIMIT_COLUMN: usize = 25;
-
-fn option_row(p: &mut Page, opt: &Opt, command: Command) {
-    let head = match opt.value {
-        Some(v) => format!("{} {v}", opt.name),
+fn option_head(opt: &Opt, command: Command) -> String {
+    if command == Command::Info && opt.key == Key::Verbose {
+        return "-vv".to_owned();
+    }
+    let names = match opt.alias {
+        Some(alias) => format!("{}, {alias}", opt.name),
         None => opt.name.to_owned(),
     };
+    match opt.value {
+        Some(v) => format!("{names} {v}"),
+        None => names,
+    }
+}
+
+/// Column where option descriptions start: 2-space indent + longest flag + 3-space gutter
+/// (at least 18, capped at 24).
+fn option_column<'a>(opts: impl Iterator<Item = &'a Opt>, command: Command) -> usize {
+    let max_head = opts.map(|o| option_head(o, command).len()).max().unwrap_or(0);
+    (2 + max_head + 3).clamp(18, 24)
+}
+
+fn option_row(p: &mut Page, opt: &Opt, command: Command, col: usize) {
+    let head = option_head(opt, command);
     let styled = code(p.st, &head);
-    p.row(&styled, head.len(), OPTION_COLUMN, opt.help_for(command), false);
+    p.row(&styled, head.len(), col, opt.help_for(command), false);
 }
 
 /// `text` wrapped at word boundaries to `width` columns, continuation lines indented by
@@ -1034,7 +1106,7 @@ pub(crate) fn manpage() -> String {
     };
     let mut s = String::new();
     let _ = writeln!(s, ".TH NDELTA 1 \"\" \"ndelta {}\" \"User Commands\"", env!("CARGO_PKG_VERSION"));
-    s.push_str(".SH NAME\nndelta \\- delta compression built for text, usable for anything\n.SH SYNOPSIS\n");
+    s.push_str(".SH NAME\nndelta \\- encode, decode, and inspect small deltas between file versions\n.SH SYNOPSIS\n");
     for (name, command, ..) in COMMANDS {
         let last = if command == Command::Encode { "NEW" } else { "DELTA" };
         let out = if command == Command::Info { "" } else if command == Command::Encode { " [\\fB\\-o\\fR \\fIDELTA\\fR]" } else { " [\\fB\\-o\\fR \\fINEW\\fR]" };
@@ -1044,7 +1116,7 @@ pub(crate) fn manpage() -> String {
             s.push_str(".B ndelta decode\n[\\fIoptions\\fR] \\fB\\-\\-list\\fR \\fIFILE\\fR\n.br\n");
         }
     }
-    s.push_str(".SH DESCRIPTION\nGiven an old version of a file (the base) and a new one, ndelta writes a small delta that rebuilds the new version from the base.\n.SH COMMANDS\n");
+    s.push_str(".SH DESCRIPTION\nGiven an old version of a file (BASE) and a new one (NEW), ndelta writes a compact delta that rebuilds NEW from BASE.\n.SH COMMANDS\n");
     for (_, _, form, what) in COMMANDS {
         let _ = writeln!(s, ".TP\n.B {}\n{}", esc(form), esc(what));
     }
@@ -1056,14 +1128,19 @@ pub(crate) fn manpage() -> String {
             }
         }
         for opt in OPTS.iter().filter(|o| o.shown & command.bit() != 0) {
-            let head = opt.value.map_or_else(|| format!(".B {}", esc(opt.name)), |v| format!(".BI {} \" {}\"", esc(opt.name), v));
+            let names = match opt.alias {
+                Some(alias) => format!("{}, {alias}", opt.name),
+                None if command == Command::Info && opt.key == Key::Verbose => "-vv".to_owned(),
+                None => opt.name.to_owned(),
+            };
+            let head = opt.value.map_or_else(|| format!(".B {}", esc(&names)), |v| format!(".BI {} \" {}\"", esc(&names), v));
             let _ = writeln!(s, ".TP\n{head}\n{}", esc(opt.help_for(command)));
         }
     }
-    s.push_str(".SH LIMITS\nThe encoder's limits, for \\fB\\-\\-limit\\fR \\fINAME\\fR=\\fIVALUE\\fR (sizes with K, M, G or T; \\fBnone\\fR removes those marked *). Each bounds encoding time or memory, never what a delta can hold.\n");
+    s.push_str(".SH LIMITS\nAdvanced encoder limits, for \\fB\\-\\-limit\\fR \\fINAME\\fR=\\fIVALUE\\fR (sizes with K, M, G or T; \\fBnone\\fR removes those marked *). Each bounds encoding time or memory without changing format compatibility.\n");
     for limit in ndelta::Limits::ALL {
         let mark = if limit.none { "*" } else { "" };
-        let _ = writeln!(s, ".TP\n.B {}{mark}\n{} (default {})", esc(limit.name), esc(limit.about), limit.default);
+        let _ = writeln!(s, ".TP\n.B {}{mark}\n{} (default: {})", esc(limit.name), esc(limit.about), limit.default);
     }
     let _ = writeln!(s, ".SH ENVIRONMENT\n{}\n.SH EXIT STATUS\n{}", esc(ENV.1), esc(EXIT.1));
     s

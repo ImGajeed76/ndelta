@@ -67,9 +67,6 @@ impl Style {
     pub(crate) fn dim(self, text: &str) -> String {
         self.paint("2", text)
     }
-    pub(crate) fn underline(self, text: &str) -> String {
-        self.paint("4", text)
-    }
     /// Errors: bold red.
     pub(crate) fn error(self, text: &str) -> String {
         self.paint("1;31", text)
@@ -114,6 +111,8 @@ pub(crate) fn columns() -> usize {
 
 /// `text` wrapped at word boundaries to `width` columns, continuation lines indented by
 /// `indent` (the first line starts at column `start`). Words longer than a line stay whole.
+/// U+00A0 (non-breaking space) keeps adjacent tokens (such as a number and its unit) on the same
+/// line and is rendered as a plain ASCII space.
 pub(crate) fn wrap(text: &str, start: usize, indent: usize, width: usize) -> String {
     let mut out = String::new();
     let mut col = start;
@@ -128,7 +127,11 @@ pub(crate) fn wrap(text: &str, start: usize, indent: usize, width: usize) -> Str
             out.push(' ');
             col += 1;
         }
-        out.push_str(word);
+        if word.contains('\u{00a0}') {
+            out.push_str(&word.replace('\u{00a0}', " "));
+        } else {
+            out.push_str(word);
+        }
         col += w;
         first = false;
     }
@@ -142,6 +145,7 @@ mod tests {
     #[test]
     fn wrap_at_words() {
         assert_eq!(wrap("aa bb cc dd", 0, 2, 5), "aa bb\n  cc\n  dd");
+        assert_eq!(wrap("in 1.6\u{00a0}ms, ok", 0, 2, 8), "in\n  1.6 ms,\n  ok");
         assert_eq!(width_of("\x1b[1mab\x1b[0m"), 2);
         assert_eq!(Style(false).bold("x"), "x");
         assert_eq!(Style(true).bold("x"), "\x1b[1mx\x1b[0m");

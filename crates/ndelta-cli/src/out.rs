@@ -11,17 +11,19 @@ use crate::cli::{Command, Out};
 
 /// Why a run failed.
 pub(crate) enum Failure {
-    /// A usage error (exit status 2): one line, then where help is.
-    Usage(String, Option<Command>),
+    /// A usage error (exit status 2): one line, then where help is (`bool` = `--help-all`).
+    Usage(String, Option<Command>, bool),
     /// Something failed (exit status 1).
     Failed(String),
+    /// User declined an interactive prompt (exit status 1, neutral message on terminal).
+    Declined(String),
     /// Stdout was closed by its reader (`ndelta decode a d | head`): a quiet success.
     Closed,
 }
 
 impl From<crate::cli::Usage> for Failure {
     fn from(u: crate::cli::Usage) -> Self {
-        Self::Usage(u.message, u.command)
+        Self::Usage(u.message, u.command, u.help_all)
     }
 }
 
@@ -38,10 +40,10 @@ pub(crate) fn why(e: &io::Error) -> String {
         io::ErrorKind::NotFound => "no such file".to_owned(),
         io::ErrorKind::PermissionDenied => "permission denied".to_owned(),
         io::ErrorKind::IsADirectory => "is a directory".to_owned(),
-        io::ErrorKind::NotADirectory => "a part of the path is not a directory".to_owned(),
-        io::ErrorKind::StorageFull => "no space left on the device".to_owned(),
-        io::ErrorKind::ReadOnlyFilesystem => "the file system is read-only".to_owned(),
-        io::ErrorKind::UnexpectedEof => "it ended early".to_owned(),
+        io::ErrorKind::NotADirectory => "a path component is not a directory".to_owned(),
+        io::ErrorKind::StorageFull => "no space left on device".to_owned(),
+        io::ErrorKind::ReadOnlyFilesystem => "read-only file system".to_owned(),
+        io::ErrorKind::UnexpectedEof => "unexpected end of file".to_owned(),
         _ => {
             let s = e.to_string();
             let s = s.split(" (os error").next().unwrap_or(&s);
@@ -103,7 +105,7 @@ fn switch_for(feature: &str) -> &'static str {
 #[inline(never)]
 pub(crate) fn decode_error(
     e: &ndelta::Error,
-    (base, delta): (Option<&Path>, &Path),
+    (base, delta, out): (Option<&Path>, &Path, Option<&Path>),
     rebuilds: Option<usize>,
     (max_output, max_memory): (usize, Option<usize>),
 ) -> String {
@@ -115,44 +117,51 @@ pub(crate) fn decode_error(
                 _ => format!("V1 ... V{n}", n = n - 1),
             };
             let base = base.map_or_else(|| "BASE".to_owned(), quoted);
-            format!("{d} needs the {n} versions before it, oldest first: ndelta decode {earlier} {base} {d} -o NEW (a version may be -d DELTA)")
+            let out = out.map_or_else(|| "NEW".to_owned(), quoted);
+            format!("{d} requires {n} earlier versions (oldest first): ndelta decode {earlier} {base} {d} -o {out} (use -d DELTA for delta versions)")
         }
-        ndelta::Error::Truncated => format!("{d} is cut short, or was made from another base: decode it against the file it was made from"),
-        ndelta::Error::Corrupt => format!("{d} is damaged, or was made from another base: decode it against the file it was made from"),
+        ndelta::Error::Truncated => match base {
+            Some(b) => format!("cannot apply {d} to {}: delta is truncated or was encoded from a different base (use the exact BASE file given to encode)", quoted(b)),
+            None => format!("{d} is truncated, or was encoded from a different history"),
+        },
+        ndelta::Error::Corrupt => match base {
+            Some(b) => format!("cannot apply {d} to {}: delta is corrupt or was encoded from a different base (use the exact BASE file given to encode)", quoted(b)),
+            None => format!("{d} is corrupt, or was encoded from a different history"),
+        },
         ndelta::Error::TooLarge => match rebuilds {
-            Some(n) if n > max_output => format!("{d} rebuilds {} bytes, more than --max-output {}", thousands(n as u64), thousands(max_output as u64)),
+            Some(n) if n > max_output => format!("{d} rebuilds {}, exceeding --max-output {}", bytes_with_exact(n as u64), bytes_with_exact(max_output as u64)),
             Some(n) => {
                 if let Some(mem) = max_memory {
                     format!(
-                        "{d} rebuilds {} bytes, but needs more than --max-memory {} bytes of memory (or exceeds a format limit)",
-                        thousands(n as u64),
-                        thousands(mem as u64)
+                        "{d} rebuilds {}, exceeding --max-memory {} (or a format limit)",
+                        bytes_with_exact(n as u64),
+                        bytes_with_exact(mem as u64)
                     )
                 } else {
                     // Within the caller's limit: a layer inside declares more than the format lets it
                     // hold (FORMAT.md, Limits), which no limit raises.
                     format!(
-                        "{d} rebuilds {} bytes, but a layer inside it declares more data than the format allows it: it is damaged or was not made by ndelta",
-                        thousands(n as u64)
+                        "{d} rebuilds {}, exceeding format size limits (corrupt or not an ndelta file)",
+                        bytes_with_exact(n as u64)
                     )
                 }
             }
             None => match (max_output != usize::MAX, max_memory) {
-                (false, None) => format!("{d} declares more data than the format allows: it is damaged or was not made by ndelta"),
-                (true, None) => format!("{d} rebuilds more than --max-output {} bytes", thousands(max_output as u64)),
-                (false, Some(mem)) => format!("{d} needs more than --max-memory {} bytes of memory", thousands(mem as u64)),
+                (false, None) => format!("{d} exceeds format size limits (corrupt or not an ndelta file)"),
+                (true, None) => format!("{d} exceeds --max-output {}", bytes_with_exact(max_output as u64)),
+                (false, Some(mem)) => format!("{d} exceeds --max-memory {}", bytes_with_exact(mem as u64)),
                 (true, Some(mem)) => format!(
-                    "{d} exceeds --max-output {} or --max-memory {} bytes",
-                    thousands(max_output as u64),
-                    thousands(mem as u64)
+                    "{d} exceeds --max-output {} or --max-memory {}",
+                    bytes_with_exact(max_output as u64),
+                    bytes_with_exact(mem as u64)
                 ),
             },
         },
-        ndelta::Error::UnsupportedVersion => format!("{d} is not an ndelta delta, or was made by a newer ndelta"),
-        ndelta::Error::Mismatch => format!("{d} rebuilt data that fails its check: it was made from another base, or is damaged"),
+        ndelta::Error::UnsupportedVersion => format!("{d} is not a valid ndelta file, or requires a newer version of ndelta"),
+        ndelta::Error::Mismatch => format!("{d} failed integrity check (wrong base or corrupt delta)"),
         ndelta::Error::MissingFeature(f) => {
             let switch = switch_for(f);
-            format!("{d} needs the '{f}' feature, which this build of ndelta leaves out: build it with that feature, or encode with {switch}")
+            format!("{d} requires the '{f}' feature, which is not enabled in this build (rebuild with '{f}', or re-encode with {switch})")
         }
         other => format!("{d}: {other}"),
     }
@@ -163,8 +172,8 @@ pub(crate) fn decode_error(
 #[inline(never)]
 pub(crate) fn history_error(e: &ndelta::Error) -> String {
     match e {
-        ndelta::Error::NeedsEarlier(n) => format!("an earlier delta needs the {n} versions before it"),
-        e => format!("{e}: check that the earlier versions are given oldest first, each delta after the versions it was made from"),
+        ndelta::Error::NeedsEarlier(n) => format!("an earlier delta requires {n} versions before it"),
+        e => format!("{e} (pass earlier versions oldest first, each delta after the versions it was built from)"),
     }
 }
 
@@ -224,7 +233,7 @@ impl Temp {
         } else {
             crate::sys::rename_new(&self.path, &self.target).map_err(|e| {
                 if e.kind() == io::ErrorKind::AlreadyExists {
-                    io::Error::new(e.kind(), "it was made while this ran, and was left as it was (add -f to overwrite it)")
+                    io::Error::new(e.kind(), "file was created while running; left untouched (pass -f to overwrite)")
                 } else {
                     e
                 }
@@ -241,7 +250,7 @@ impl Temp {
             // is dropped or by a signal, and is told (council round 6: Sol L4: it was left
             // silently).
             Ok(Some(e)) => {
-                note(&format!("{} is written, but its temporary name {} is left: {}", quoted(&self.target), quoted(&self.path), why(&e)));
+                note(&format!("wrote {}, but could not remove temp file {}: {}", quoted(&self.target), quoted(&self.path), why(&e)));
                 Ok(())
             }
             done => {
@@ -277,6 +286,24 @@ pub(crate) enum Prepared {
     Direct(fs::File),
 }
 
+/// Why [`prepare`] refused an output path.
+pub(crate) enum PrepareError {
+    /// User declined the interactive overwrite prompt.
+    Declined(String),
+    /// Existing target refused non-interactively without `-f`.
+    Exists(String),
+    /// Real I/O or path error.
+    CannotWrite(String),
+}
+
+impl PrepareError {
+    fn into_reason(self) -> String {
+        match self {
+            Self::Declined(s) | Self::Exists(s) | Self::CannotWrite(s) => s,
+        }
+    }
+}
+
 /// Whether an existing output file is replaced.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Replace {
@@ -308,7 +335,7 @@ impl Replace {
 fn confirm(path: &Path) -> bool {
     let st = crate::style::err();
     let mut stderr = io::stderr();
-    let _ = write!(stderr, "{} exists; overwrite? [y/N] ", st.bold(&quoted(path)));
+    let _ = write!(stderr, "{} already exists. Overwrite? [y/N] ", st.bold(&quoted(path)));
     let _ = stderr.flush();
     let mut answer = String::new();
     if io::stdin().read_line(&mut answer).is_err() {
@@ -325,14 +352,15 @@ fn confirm(path: &Path) -> bool {
 /// file named `-` was taken for stdin, and the command line's `-` for a file of that name). The
 /// error is why it cannot be written.
 #[inline(never)]
-pub(crate) fn prepare(path: &Path, inputs: &[&Path], dash_is_stdin: bool, force: bool) -> Result<Prepared, String> {
-    let fail = |why: &str| why.to_owned();
+pub(crate) fn prepare(path: &Path, inputs: &[&Path], dash_is_stdin: bool, replace: Replace) -> Result<Prepared, PrepareError> {
+    let force = replace == Replace::Yes;
+    let fail = |why: &str| PrepareError::CannotWrite(why.to_owned());
     let text = path.as_os_str();
     if text.is_empty() {
-        return Err(fail("no file name given"));
+        return Err(fail("empty path"));
     }
     if path.file_name().is_none() || text.to_string_lossy().ends_with(std::path::is_separator) {
-        return Err(fail("that names a folder, not a file"));
+        return Err(fail("path names a directory, not a file"));
     }
     let target = follow_links(path);
     let mut existing = fs::metadata(&target).ok();
@@ -351,18 +379,17 @@ pub(crate) fn prepare(path: &Path, inputs: &[&Path], dash_is_stdin: bool, force:
         // Writable? (A read-only file was refused by the open that truncated it.)
         if let Err(e) = fs::OpenOptions::new().write(true).open(&target) {
             return Err(if m.permissions().readonly() {
-                fail("the file is read-only (make it writable, or write elsewhere)")
+                fail("file is read-only (make it writable, or choose another path)")
             } else {
                 fail(&why(&e))
             });
         }
         // An existing file is replaced only where asked to (-f) or allowed at the terminal.
-        // (Whether a person can be asked only where it matters: not on every run.)
-        match Replace::of(force, inputs) {
+        match replace {
             Replace::Yes => {}
             Replace::Ask if confirm(path) => {}
-            Replace::Ask => return Err(fail("it exists, and was left as it was")),
-            Replace::No => return Err(fail("it exists (add -f to overwrite it)")),
+            Replace::Ask => return Err(PrepareError::Declined(format!("kept existing {}; nothing written", quoted(path)))),
+            Replace::No => return Err(PrepareError::Exists("already exists (pass -f to overwrite)".to_owned())),
         }
     }
     // The target's folder ("" for the current one: the temporary file's name has no "./").
@@ -379,11 +406,11 @@ pub(crate) fn prepare(path: &Path, inputs: &[&Path], dash_is_stdin: bool, force:
         // unless it is one of the inputs (it would be destroyed while it is read).
         Err(e) if existing.is_some() && e.kind() == io::ErrorKind::PermissionDenied => {
             if inputs.iter().any(|input| if dash_is_stdin && input.as_os_str() == "-" { stdin_is(&target) } else { same_file(input, &target) }) {
-                return Err(fail("it is also an input, and its folder takes no temporary file to write it safely: write to another path"));
+                return Err(fail("output is also an input, and its directory does not allow a temporary file (choose another path)"));
             }
             fs::OpenOptions::new().write(true).truncate(true).open(&target).map(Prepared::Direct).map_err(|e| fail(&why(&e)))
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(fail("its folder does not exist")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(fail("parent directory does not exist")),
         Err(e) => Err(fail(&why(&e))),
     }
 }
@@ -557,7 +584,11 @@ impl Output {
             }
             Out::File(path) => path,
         };
-        let sink = match prepare(path, inputs, true, force).map_err(|why| Failure::Failed(format!("cannot write {}: {why}", quoted(path))))? {
+        let sink = match prepare(path, inputs, true, Replace::of(force, inputs)).map_err(|e| match e {
+            PrepareError::Declined(msg) => Failure::Declined(msg),
+            PrepareError::Exists(why) => Failure::Failed(format!("{} {why}", quoted(path))),
+            PrepareError::CannotWrite(why) => Failure::Failed(format!("cannot write {}: {why}", quoted(path))),
+        })? {
             Prepared::Temp(file, temp) => Sink::Temp { file: Some(io::BufWriter::new(file)), temp },
             Prepared::Direct(file) => Sink::Direct(io::BufWriter::new(file)),
         };
@@ -574,16 +605,16 @@ impl Output {
         match &self.sink {
             Sink::Stdout(_) => "stdout".to_owned(),
             Sink::Direct(_) => format!("{} in place", quoted(Path::new(&self.name))),
-            Sink::Temp { temp, .. } => format!("{} through {}, renamed into place when complete", quoted(Path::new(&self.name)), quoted(&temp.path)),
+            Sink::Temp { temp, .. } => format!("{} via temp {} (atomic rename on completion)", quoted(Path::new(&self.name)), quoted(&temp.path)),
         }
     }
 
     /// What a decode that failed its check at the end (after writing everything) left here.
     pub(crate) fn after_mismatch(&self) -> String {
         match &self.sink {
-            Sink::Temp { .. } => "nothing was written".to_owned(),
-            Sink::Stdout(_) => "the data written to stdout is not the new data: discard it".to_owned(),
-            Sink::Direct(_) => format!("the data written to {} is not the new data: discard it", quoted(Path::new(&self.name))),
+            Sink::Temp { .. } => "no output file was written".to_owned(),
+            Sink::Stdout(_) => "bytes already written to stdout are invalid; discard them".to_owned(),
+            Sink::Direct(_) => format!("bytes already written to {} are invalid; discard them", quoted(Path::new(&self.name))),
         }
     }
 
@@ -634,8 +665,8 @@ impl Output {
 #[cold]
 #[inline(never)]
 fn terminal(command: Command) -> Failure {
-    let what = if command == Command::Encode { "a delta" } else { "binary data" };
-    Failure::Usage(format!("refusing to write {what} to a terminal: give -o FILE or redirect stdout (-o - writes it anyway)"), Some(command))
+    let what = if command == Command::Encode { "a delta" } else { "binary output" };
+    Failure::Usage(format!("refusing to write {what} to a terminal; pass -o PATH or redirect stdout (use -o - to force)"), Some(command), false)
 }
 
 impl Write for Output {
@@ -690,10 +721,12 @@ impl Output {
 }
 
 /// Writes `data` to the file `path` whole, then puts it in place (the `--list` items; `inputs`
-/// as for [`prepare`]). The error is why it could not.
-pub(crate) fn write_whole(path: &Path, data: &[u8], inputs: &[&Path]) -> Result<(), String> {
+/// as for [`prepare`]). Refuses existing outputs unless `force` is true (never prompts in batch
+/// mode). The error is why it could not.
+pub(crate) fn write_whole(path: &Path, data: &[u8], inputs: &[&Path], force: bool) -> Result<(), String> {
     let fail = |e: &io::Error| why(e);
-    match prepare(path, inputs, false, true)? {
+    let replace = if force { Replace::Yes } else { Replace::No };
+    match prepare(path, inputs, false, replace).map_err(PrepareError::into_reason)? {
         Prepared::Direct(mut file) => file.write_all(data).map_err(|e| fail(&e)),
         Prepared::Temp(mut file, mut temp) => {
             file.write_all(data).map_err(|e| fail(&e))?;
@@ -720,8 +753,22 @@ fn message(label: &str, paint: fn(crate::style::Style, &str) -> String, text: &s
     if io::stderr().is_terminal() {
         let st = crate::style::err();
         let width = label.len() + 1;
-        let text = bold_suggestion(st, &crate::style::wrap(text, width, width, crate::style::columns().saturating_sub(1)));
+        let styled = bold_suggestion(st, text);
+        let text = crate::style::wrap(&styled, width, width, crate::style::columns().saturating_sub(1));
         say(&format!("{} {text}", paint(st, label)));
+    } else {
+        say(&format!("ndelta: {text}"));
+    }
+}
+
+/// A neutral status message on stderr (e.g. declined overwrite prompt): plain on a terminal,
+/// `ndelta: message` elsewhere.
+#[cold]
+#[inline(never)]
+pub(crate) fn declined(text: &str) {
+    if io::stderr().is_terminal() {
+        let wrapped = crate::style::wrap(text, 0, 0, crate::style::columns().saturating_sub(1));
+        say(&wrapped);
     } else {
         say(&format!("ndelta: {text}"));
     }
@@ -752,8 +799,9 @@ pub(crate) fn note(text: &str) {
 /// Where help is, after a usage error (dim on a terminal).
 #[cold]
 #[inline(never)]
-pub(crate) fn try_help(command: Option<Command>) {
+pub(crate) fn try_help(command: Option<Command>, all: bool) {
     let text = match command {
+        Some(Command::Encode) if all => "Try 'ndelta encode --help-all'.".to_owned(),
         Some(c) => format!("Try 'ndelta {} --help'.", c.name()),
         None => "Try 'ndelta --help'.".to_owned(),
     };
@@ -789,16 +837,57 @@ pub(crate) fn debug(text: impl FnOnce() -> String) {
 }
 
 /// The summary line: "wrote NAME: MIDDLE TAIL" (wrote green, the name bold, the tail dim),
-/// wrapped at words on a terminal.
+/// wrapped at words on a terminal while keeping `<number> <unit>` pairs intact.
 pub(crate) fn wrote(verb: &str, name: &str, middle: &str, tail: &str) {
     let st = crate::style::err();
     let sep = if middle.is_empty() { " " } else { ": " };
-    let plain = format!("{verb} {name}{sep}{middle}{tail}");
-    if io::stderr().is_terminal() && plain.chars().count() >= crate::style::columns() {
-        say(&crate::style::wrap(&plain, 0, 2, crate::style::columns().saturating_sub(1)));
+    let line = format!("{} {}{sep}{middle}{}", st.done(verb), st.bold(name), st.dim(tail));
+    if io::stderr().is_terminal() && crate::style::width_of(&line) >= crate::style::columns() {
+        say(&crate::style::wrap(&line, 0, 2, crate::style::columns().saturating_sub(1)));
         return;
     }
-    say(&format!("{} {}{sep}{middle}{}", st.done(verb), st.bold(name), st.dim(tail)));
+    say(&line.replace('\u{00a0}', " "));
+}
+
+/// `n` as an IEC byte size with a non-breaking space between number and unit (rendered as a
+/// normal ASCII space, never split across wrapped lines).
+pub(crate) fn human_bytes_atomic(n: u64) -> String {
+    human_bytes(n).replace(' ', "\u{00a0}")
+}
+
+/// [`elapsed`] with a non-breaking space between number and unit.
+pub(crate) fn elapsed_atomic(d: Duration) -> String {
+    elapsed(d).replace(' ', "\u{00a0}")
+}
+
+/// A size for reports (`info`, errors): IEC size with exact byte count when >= 1 KiB.
+pub(crate) fn bytes_with_exact(n: u64) -> String {
+    if n < 1024 {
+        format!("{n} B")
+    } else {
+        format!("{} ({} bytes)", human_bytes(n), thousands(n))
+    }
+}
+
+/// `n` as an IEC byte size (`512 B`, `13.3 KiB`, `2.0 MiB`, `1.25 GiB`, `1.50 TiB`), matching the
+/// CLI's binary K/M/G/T size suffixes.
+#[allow(clippy::cast_precision_loss)]
+pub(crate) fn human_bytes(n: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    const TIB: f64 = GIB * 1024.0;
+    if n < 1024 {
+        format!("{n} B")
+    } else if n < 1 << 20 {
+        format!("{:.1} KiB", n as f64 / KIB)
+    } else if n < 1 << 30 {
+        format!("{:.1} MiB", n as f64 / MIB)
+    } else if n < 1 << 40 {
+        format!("{:.2} GiB", n as f64 / GIB)
+    } else {
+        format!("{:.2} TiB", n as f64 / TIB)
+    }
 }
 
 /// `n` with thousands separators.
@@ -876,6 +965,15 @@ mod tests {
     fn numbers_as_people_read_them() {
         assert_eq!(thousands(1_288_897), "1,288,897");
         assert_eq!(thousands(999), "999");
+        assert_eq!(human_bytes(0), "0 B");
+        assert_eq!(human_bytes(999), "999 B");
+        assert_eq!(human_bytes(1024), "1.0 KiB");
+        assert_eq!(human_bytes(13_572), "13.3 KiB");
+        assert_eq!(human_bytes(2 << 20), "2.0 MiB");
+        assert_eq!(human_bytes(3 << 30), "3.00 GiB");
+        assert_eq!(human_bytes(2 << 40), "2.00 TiB");
+        assert_eq!(bytes_with_exact(512), "512 B");
+        assert_eq!(bytes_with_exact(13_572), "13.3 KiB (13,572 bytes)");
         assert_eq!(percent(3, 1_288_897), "0.00023%");
         assert_eq!(percent(1, 4), "25.0%");
         assert_eq!(percent(1, 30), "3.3%");
@@ -926,7 +1024,7 @@ mod special_file_tests {
         let (mut reader, writer) = io::pipe().unwrap();
         let fd = writer.as_raw_fd();
         for path in [format!("/proc/self/fd/{fd}"), format!("/dev/fd/{fd}")] {
-            let Ok(Prepared::Direct(mut file)) = prepare(Path::new(&path), &[], true, false) else {
+            let Ok(Prepared::Direct(mut file)) = prepare(Path::new(&path), &[], true, Replace::No) else {
                 panic!("{path}: not written directly");
             };
             file.write_all(b"piped").unwrap();
