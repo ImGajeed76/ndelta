@@ -35,7 +35,7 @@ Authoritative wire specification: [`research/FORMAT.md`](https://github.com/ImGa
 There is no separate magic header: the first byte identifies the delta kind (low-bit tags for core deltas and short history references; exact tag bytes for other layers):
 
 - **Core and raw deltas:** bit-packed splices (`xxxxxxx1`), varint-header coded deltas (`xxxxxx10`, tANS or range-coded), and raw level-0 operations (`0x50`, `0x60`).
-- **Wrapper layers:** history (`xxxxx100`, `0x08`), executable/table filters (`0x20`), compressed containers including deflate and `xz` (`0x40`), base64 (`0x70`), TrueType fonts (`0x80`), standalone zstd frames (`0x90`), base-vocabulary words (`0xA0`), and trailing integrity checks (`0xB0`).
+- **Wrapper layers:** history (`xxxxx100`, `0x08`), executable/table filters (`0x20`), compressed containers including deflate, `xz`, and `zstd` (`0x40`), base64 (`0x70`), TrueType fonts (`0x80`), standalone zstd frames (`0x90`), base-vocabulary words (`0xA0`), and trailing integrity checks (`0xB0`).
 
 Unknown or retired tags are refused; the Rust crate reports them as `Error::UnsupportedVersion`.
 

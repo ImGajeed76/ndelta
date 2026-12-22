@@ -69,13 +69,14 @@ The decoder does not need to know the level.
 
 ### Command line
 
-- **Outputs are written whole, then put in place.** `-o FILE` writes a temporary file beside it
-  and renames it over FILE only once complete. A failed or interrupted run (Ctrl+C, SIGTERM)
-  leaves no file, or the old one as it was. This is interrupt-safe, not crash-safe: nothing is
-  synced to disk (a power loss right after a run may lose the new file). A read-only FILE is
-  refused; in a folder that takes no new files, FILE is written in place unless it is one of the
-  inputs. Without `-o` the output goes to stdout, which is refused when stdout is a terminal;
-  `-o -` writes to stdout anyway.
+- **Outputs are written whole, then put in place.** `-o FILE` normally writes a temporary file
+  beside it and renames it over FILE only once complete, so a failed or interrupted run (Ctrl+C,
+  SIGTERM) leaves no partial file and keeps any existing FILE intact. This is interrupt-safe, not
+  crash-safe: nothing is synced to disk (a power loss right after a run may lose the new file). A
+  read-only FILE is refused; in a folder that denies creating temporary files, an allowed
+  overwrite writes FILE in place (unless it is one of the inputs), where a mid-write failure can
+  leave a partial target. Without `-o` the output goes to stdout, which is refused when stdout is
+  a terminal; `-o -` writes to stdout anyway.
 - **An existing file is not replaced silently.** At a terminal the tool asks
   (`'x' already exists. Overwrite? [y/N]`); elsewhere (and for `--list` items) it refuses with
   exit status 1 and the hint to add `-f`. `-f`/`--force` replaces without asking, also an input:

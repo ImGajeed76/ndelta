@@ -93,16 +93,16 @@ Here `-1` leaves the archive compressed and `-2` skips expansion to protect deco
 
 ## Slow archive expansion
 
-Both `--xz-high` and `--zstd-high` work from `-2` (`-2` to `-5`, since `-0` and `-1` leave archives compressed) without `-6`'s text context-mixing cost; pass `--no-xz-high` or `--no-zstd-high` at `-6` for the reverse (substitute your own archive paths):
+Both `--xz-high` and `--zstd-high` are accepted from `-2` through `-5` (since `-0` and `-1` leave archives compressed) without `-6`'s text context-mixing cost; pass `--no-xz-high` or `--no-zstd-high` at `-6` for the reverse. Note that `-2` still weighs decode time against size, so use `-3` or higher to keep expanded high-level `zstd` frames reliably (substitute your own archive paths):
 
 ```bash
 ndelta encode -5 --xz-high release-v1.tar.xz release-v2.tar.xz -o v2-xz.nd
 ndelta encode -5 --zstd-high pkg-v1.tar.zst pkg-v2.tar.zst -o v2-zstd.nd
 ```
 
-`zstd` expansion targets frames written from a pipe (such as `makepkg`, `tar --zstd`, or `zstd < file`, which omit a content size in the frame header) rather than `zstd file.tar`; `xz` expansion targets streams whose preset, check, and block size `ndelta` can identify. Run `ndelta info` and look for `containers` in `format` to confirm a top-level container layer was used (its absence does not rule out expansion inside a nested layer).
+`zstd` expansion targets frames written from a pipe (such as `makepkg`, `tar --zstd`, or `zstd < file`, which omit a content size in the frame header) rather than `zstd file.tar`. `xz` expansion targets streams whose preset, check, and block size `ndelta` can identify (small single-block streams from multithreaded `xz` defaults may not match; `xz -T1` or multi-megabyte tarballs do). Run `ndelta info` and look for `containers` in `format` to confirm a top-level container layer was used (its absence does not rule out expansion inside a nested layer).
 
 !!! warning
     Decoders recompress expanded xz and high-level zstd byte for byte (often a few MB/s), and `--max-slowdown` does not limit archive expansion. Use `--xz-high`, `--zstd-high`, or `-6` only when bandwidth savings outweigh decode CPU.
 
-In Rust: `Options::level(5).xz_high(true)` / `.zstd_high(true)` (or `false` at level 6). For decode-time caps (`--max-slowdown`) and limits, see [Limits](../reference/limits.md); for minimal decoders, see [CLI reference](../reference/cli.md#layer-switches).
+In Rust: `Options::level(5).xz_high(true)` / `.zstd_high(true)` (or `false` at level 6). For decode-time caps (`--max-slowdown`) and limits, see [Limits](../reference/limits.md); for minimal decoders, see [Layer switches](../reference/cli/encode.md#layer-switches).

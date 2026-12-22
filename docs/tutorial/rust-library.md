@@ -155,67 +155,26 @@ Run `cargo run --quiet`:
 
 ## 4. Handle decode errors
 
-Import `Error` and check `Error::Mismatch` (wrong base) and `Error::TooLarge` (output cap exceeded):
+Update the `use` line to import `Error`, and add these two checks (`Error::Mismatch` on a wrong base and `Error::TooLarge` on a tight output cap) right before `Ok(())`:
 
-!!! diff "src/main.rs"
-    ```rust
-    use ndelta::{DecodeOptions, Options};
+```rust
+use ndelta::{DecodeOptions, Error, Options};
+```
 
-    fn main() -> Result<(), Box<dyn std::error::Error>> {
-        let base = std::fs::read("handbook-v1.md")?;
-        let new = std::fs::read("handbook-v2.md")?;
-
-        let enc_opts = Options::level(3).check(true);
-        let checked = ndelta::encode_with(&base, &new, enc_opts);
-
-        let info = ndelta::inspect(base.len(), &checked)?;
-        let expected_len = info.output_len.expect("single-base delta has known length");
-        let dec_opts = DecodeOptions::new()
-            .max_output(1 << 20)
-            .max_memory(Some(64 << 20));
-        let rebuilt = ndelta::decode_with(&base, &checked, dec_opts)?;
-        assert_eq!(rebuilt.len(), expected_len);
-
-        println!("checked delta: {} bytes, rebuilds {} bytes", checked.len(), expected_len);
-        Ok(())
+```rust
+    let mut wrong_base = base.clone();
+    wrong_base[0] ^= b' ';
+    match ndelta::decode_with(&wrong_base, &checked, dec_opts) {
+        Err(Error::Mismatch) => println!("wrong base: Mismatch"),
+        other => panic!("unexpected: {other:?}"),
     }
-    ```
 
-    ```rust
-    use ndelta::{DecodeOptions, Error, Options};
-
-    fn main() -> Result<(), Box<dyn std::error::Error>> {
-        let base = std::fs::read("handbook-v1.md")?;
-        let new = std::fs::read("handbook-v2.md")?;
-
-        let enc_opts = Options::level(3).check(true);
-        let checked = ndelta::encode_with(&base, &new, enc_opts);
-
-        let info = ndelta::inspect(base.len(), &checked)?;
-        let expected_len = info.output_len.expect("single-base delta has known length");
-        let dec_opts = DecodeOptions::new()
-            .max_output(1 << 20)
-            .max_memory(Some(64 << 20));
-        let rebuilt = ndelta::decode_with(&base, &checked, dec_opts)?;
-        assert_eq!(rebuilt.len(), expected_len);
-
-        println!("checked delta: {} bytes, rebuilds {} bytes", checked.len(), expected_len);
-
-        let mut wrong_base = base.clone();
-        wrong_base[0] ^= b' ';
-        match ndelta::decode_with(&wrong_base, &checked, dec_opts) {
-            Err(Error::Mismatch) => println!("wrong base: Mismatch"),
-            other => panic!("unexpected: {other:?}"),
-        }
-
-        let tiny_cap = DecodeOptions::new().max_output(200);
-        match ndelta::decode_with(&base, &checked, tiny_cap) {
-            Err(Error::TooLarge) => println!("tiny cap: TooLarge"),
-            other => panic!("unexpected: {other:?}"),
-        }
-        Ok(())
+    let tiny_cap = DecodeOptions::new().max_output(200);
+    match ndelta::decode_with(&base, &checked, tiny_cap) {
+        Err(Error::TooLarge) => println!("tiny cap: TooLarge"),
+        other => panic!("unexpected: {other:?}"),
     }
-    ```
+```
 
 Run `cargo run --quiet`:
 
@@ -227,46 +186,27 @@ Run `cargo run --quiet`:
 
 ## 5. Reuse a `Decoder` across calls
 
-Import `Decoder` and reuse one instance plus output buffer across multiple deltas:
+Add `Decoder` to the `use` line, and insert this loop before `Ok(())` to reuse one `Decoder` and output `Vec<u8>` across multiple deltas:
 
-!!! diff "src/main.rs"
-    ```rust
-    use ndelta::{DecodeOptions, Error, Options};
+```rust
+use ndelta::{DecodeOptions, Decoder, Error, Options};
+```
 
-    fn main() -> Result<(), Box<dyn std::error::Error>> {
-        let base = std::fs::read("handbook-v1.md")?;
-        let new = std::fs::read("handbook-v2.md")?;
+```rust
+    let delta = ndelta::encode(&base, &new);
+    let mut decoder = Decoder::new();
+    let mut out = Vec::new();
+    let pairs = [(&base[..], &delta[..]), (&base[..], &checked[..])];
 
-        let enc_opts = Options::level(3).check(true);
-        let checked = ndelta::encode_with(&base, &new, enc_opts);
-
-        let info = ndelta::inspect(base.len(), &checked)?;
-        let expected_len = info.output_len.expect("single-base delta has known length");
-        let dec_opts = DecodeOptions::new()
-            .max_output(1 << 20)
-            .max_memory(Some(64 << 20));
-        let rebuilt = ndelta::decode_with(&base, &checked, dec_opts)?;
-        assert_eq!(rebuilt.len(), expected_len);
-
-        println!("checked delta: {} bytes, rebuilds {} bytes", checked.len(), expected_len);
-
-        let mut wrong_base = base.clone();
-        wrong_base[0] ^= b' ';
-        match ndelta::decode_with(&wrong_base, &checked, dec_opts) {
-            Err(Error::Mismatch) => println!("wrong base: Mismatch"),
-            other => panic!("unexpected: {other:?}"),
-        }
-
-        let tiny_cap = DecodeOptions::new().max_output(200);
-        match ndelta::decode_with(&base, &checked, tiny_cap) {
-            Err(Error::TooLarge) => println!("tiny cap: TooLarge"),
-            other => panic!("unexpected: {other:?}"),
-        }
-        Ok(())
+    for (b, d) in pairs {
+        decoder.decode_into(b, d, dec_opts, &mut out)?;
+        assert_eq!(out, new);
     }
-    ```
+    println!("decoded {} deltas with one Decoder", pairs.len());
+```
 
-    ```rust
+??? note "Complete src/main.rs"
+    ```rust title="src/main.rs"
     use ndelta::{DecodeOptions, Decoder, Error, Options};
 
     fn main() -> Result<(), Box<dyn std::error::Error>> {

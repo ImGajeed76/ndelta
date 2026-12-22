@@ -33,7 +33,7 @@ Below are the practical caveats that are easiest to run into.
 ## `zstd` and `xz` framing limits
 
 - **`zstd` expansion** only targets frames written from a pipe (omitting a content size in the frame header, as `makepkg`, `tar --zstd`, and `zstd < file` do) at levels `3`-`4` or `16`-`21` (with `--zstd-high` / `-6`). Standalone file commands like `zstd file.tar` embed a content size and are not expanded.
-- **`xz` expansion** only targets streams whose preset, integrity check, and block size `ndelta` can identify and reproduce byte for byte via `ndelta-xz`.
+- **`xz` expansion** only targets streams whose preset, integrity check, and block size `ndelta` can identify and reproduce byte for byte via `ndelta-xz`. Small single-block streams written by multithreaded `xz` defaults (for example under `xz` 5.8 without `-T1`) may not match and fall back to raw diffing.
 
 To check whether a top-level container layer was used, run `ndelta info DELTA` and look for `containers` in `format` (its absence does not rule out nested container layers).
 

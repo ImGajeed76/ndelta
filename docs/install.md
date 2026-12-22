@@ -47,7 +47,7 @@ Requires Rust 1.92+ (`rustc --version`). Source install from Git only (not on cr
 
     For a smaller binary, see [Build a static release binary](./how-to/build-dist-binary.md). For completions and the man page, see [CLI reference](./reference/cli.md#completions-and-man-page).
 
-=== "Rust library"
+=== "Rust"
     Add to `Cargo.toml`:
 
     ```toml title="Cargo.toml"

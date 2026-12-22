@@ -95,13 +95,13 @@ flowchart LR
 
 If a producer fails, its dependents are skipped rather than reading stale files. Every other item still runs, failures print to stderr (or collect under `failed` with `--json`), and the process exits `1` at the end.
 
-Useful flags for production batches: `--threads N` to cap workers, `--json` for structured reporting, and `--max-output SIZE --max-memory SIZE` for untrusted inputs. See [Batch list format](../reference/cli.md#batch-list-format) for full schema and path rules.
+Useful flags for production batches: `--threads N` to cap workers, `--json` for structured reporting, and `--max-output SIZE --max-memory SIZE` for untrusted inputs. See [Batch manifests](../reference/cli/batch-manifests.md) for full schema and path rules.
 
 ## 3. Reuse a `Decoder` or `Encoder` in Rust
 
 In Rust, keep one `Decoder` (or `Encoder`) per thread and pass a reusable `Vec<u8>` to `decode_into` / `encode_into`. Model tables and scratch buffers stay warm across calls without reallocating:
 
-```rust title="src/main.rs"
+```rust
 use ndelta::{DecodeOptions, Decoder};
 
 let items: Vec<(&[u8], &[u8])> = load_pairs();
@@ -118,4 +118,4 @@ for (base, delta) in items {
 1. Keeps level 4-6 model tables and scratch allocations alive between items.
 2. Replaces `out` while reusing its allocated capacity; clears `out` on error.
 
-`Encoder::new()` and `encode_into` follow the same pattern. See [Encoder and Decoder](../reference/rust-api.md#encoder-and-decoder).
+`Encoder::new()` and `encode_into` follow the same pattern. See [Encoder and Decoder](../reference/rust/functions.md#encoder-and-decoder).

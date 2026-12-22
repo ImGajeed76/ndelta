@@ -62,16 +62,7 @@ Measured by `research/tools/sizecheck/check.sh` on native `x86_64` Linux (`opt-l
 
 { .chart type=bar horizontal legend=false title="Compiled decoder size in MB (lower is better)" }
 
-Full build sizes (`wasm32` gzipped: 0.37 MB; native defaults encoder + decoder: 2.11 MB):
-
-| Configuration | Decoder | Encoder + decoder |
-| --- | --- | --- |
-| Core (`no_std` + `alloc`, native) | 0.42 MB | - |
-| Core + `std` (native) | 0.52 MB | - |
-| Defaults (native) | 1.08 MB | 2.11 MB |
-| All format features (`wasm32`, `no_std`) | 0.87 MB (0.37 MB gzipped) | - |
-
-Missing decoder features return `Error::MissingFeature("<name>")` on deltas using that layer. Trimming recipes and `Cargo.toml` examples: [Build a smaller decoder](../how-to/trim-binary-size.md).
+For reference, the `wasm32` all-features decoder compresses to **0.37 MB** gzipped, and a native defaults build including both encoder and decoder is **2.11 MB**. Missing decoder features return `Error::MissingFeature("<name>")` on deltas using that layer. Trimming recipes and `Cargo.toml` examples: [Build a smaller decoder](../how-to/trim-binary-size.md).
 
 ## Platforms and reproducibility
 

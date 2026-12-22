@@ -74,11 +74,11 @@ A few bytes of delta can describe gigabytes of output, or of data the decoder ex
 By default, both output size and the decoder's memory are unlimited. For untrusted deltas, set **both**:
 
 - `--max-output` / `DecodeOptions::max_output`: refuses deltas whose rebuilt output exceeds the limit before decoding (`Error::TooLarge`, exit `1`).
-- `--max-memory` / `DecodeOptions::max_memory`: refuses deltas that need more than this much **extra memory** (expanded archives, `xz`/`zstd` recompression tables, rewritten base copies, and rebuilt history versions) before allocating it (`Error::TooLarge`, exit `1`). Total process memory can still be higher; budget the limit plus:
+- `--max-memory` / `DecodeOptions::max_memory`: refuses deltas that need more than this much **extra memory** (expanded archives, `xz`/`zstd` recompression tables, rewritten base copies, and rebuilt history versions) before allocating it (`Error::TooLarge`, exit `1`). Total process memory is roughly this limit plus:
   - **8 MiB per thread** (or **64 MiB per thread** when decoding `-6` context-mixing deltas),
   - **the rebuilt output** (`--max-output`), and
-  - **about 3× what archives inside your `BASE` expand to** (plus small per-byte tables).
-  See [`DecodeOptions::max_memory`](../reference/rust-api.md#decodeoptions) for the exact accounting.
+  - **about 3× what archives inside your `BASE` expand to** plus per-byte layer tables.
+  See [`DecodeOptions::max_memory`](../reference/rust/options.md#peak-heap-accounting) for the exact peak-heap formula and worst-case terms.
 
 === "CLI"
     ```bash
@@ -113,7 +113,7 @@ By default, both output size and the decoder's memory are unlimited. For untrust
 
 Against hostile senders, verify a cryptographic signature with a **trusted key**, or compare the delta's (or rebuilt file's) SHA-256 against an **expected digest obtained from a trusted channel**, never a digest supplied alongside the patch by the same untrusted sender.
 
-When you control encoding and want to catch accidental corruption or a wrong base, add `--check` or `Options::default().check(true)`. This adds a 4-byte non-cryptographic checksum (XXH64's low 32 bits, 5 bytes on the wire including its 1-byte wrapper tag), verified automatically on decode (`Error::Mismatch` on failure).
+When you control encoding and want to catch accidental corruption or a wrong base, add `--check` or `Options::default().check(true)`. This adds a 4-byte non-cryptographic checksum (XXH64's low 32 bits, 5 bytes on the wire including its 1-byte wrapper tag), verified automatically on decode (failing with `Error::Mismatch`, or earlier with `Error::Corrupt` or `Error::Truncated` if the wrong base breaks decoding before the checksum is reached).
 
 Here we encode a checked delta, intentionally corrupt its last byte, and try to decode it:
 
@@ -123,7 +123,7 @@ printf '\x00' | dd of=v2-checked.nd bs=1 seek=20 count=1 conv=notrunc 2>/dev/nul
 ndelta decode handbook-v1.md v2-checked.nd -o bad.md
 ```
 
-1. Overwrites the final byte of the 21-byte checked delta to simulate bit rot or tampering in transit (decoding against the wrong base file triggers the same error).
+1. Overwrites the final byte of the 21-byte checked delta to simulate bit rot or tampering in transit (decoding against the wrong base fails with `Error::Mismatch` or earlier with `Error::Corrupt` / `Error::Truncated`).
 
 !!! output "Expected error" { type=warning }
     ![Terminal output encoding v2-checked.nd (21 B), corrupting its last byte, and failing the integrity check on decode](../assets/terminal/untrusted-check-light.png){ .light-only }

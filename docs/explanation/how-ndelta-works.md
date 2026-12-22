@@ -78,8 +78,8 @@ Level 1 leaves archives compressed; level 2 keeps an expanded stream only when a
 
 ## Streaming, histories, and reproducibility
 
-Large inputs split into independent windows for parallel decode. In streaming mode (which skips whole-file executable filters and container layers above two segments, 16 MiB by default, while still expanding changed zip entries up to `archive-max-plain`), `NEW` streams in 8 MiB segments while bases over 2 GiB are indexed one 2 GiB window at a time (all tunable via [Limits](../reference/limits.md)); memory-mapping `BASE` keeps RAM bounded to the index and active segments rather than the whole base.
+Large inputs split into independent windows for parallel decode. In streaming mode, `NEW` reads in 8 MiB segments while bases over 2 GiB are indexed one 2 GiB window at a time (all tunable via [Limits](../reference/limits.md)). Memory-mapping `BASE` keeps RAM bounded to the index and active segments rather than the whole file. Above two segments (16 MiB by default), streaming skips whole-file executable filters and non-zip container layers, while still expanding changed zip entries up to `archive-max-plain`.
 
-Multi-version histories sample content-defined fingerprints across every earlier version given (within overridable count and byte limits) and may name earlier versions at any distance (up to a configurable reference limit) for reverts and merges; decoding rebuilds only the versions a delta actually references and drops them once no later step needs them.
+Multi-version histories sample content-defined fingerprints across every earlier version given, bounded by configurable count and byte limits. A delta can reference earlier versions at any distance for reverts and merges, and decoding rebuilds only the versions actually referenced before dropping them.
 
 Every delta is reproducible: identical inputs, level, and options yield byte-identical output across 64-bit, 32-bit, `wasm32`, `no_std`, and any thread count because large inputs always partition into a fixed 8-job layout executed in parallel or sequentially.

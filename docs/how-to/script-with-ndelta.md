@@ -26,7 +26,7 @@ docolin:
 
 # Use ndelta in scripts and pipelines
 
-`ndelta` behaves predictably when run from CI jobs, build scripts, or shell pipelines: it never waits on an interactive prompt, never writes ANSI color codes into pipes, and never reads hidden config files.
+`ndelta` behaves predictably when run from CI jobs, build scripts, or shell pipelines: it never waits on an interactive prompt, disables ANSI color on pipes by default, and never reads hidden config files.
 
 The examples below use `handbook-v1.md` and `handbook-v2.md` from [Quickstart](../quickstart.md).
 
@@ -91,14 +91,12 @@ By default, `ndelta` writes to a temporary file in the same directory and rename
 When stdout is piped or redirected, you can omit `-o` (or pass `-o -`) to stream the output directly. `ndelta` refuses to dump raw binary output to an interactive terminal.
 
 ```bash
-ndelta encode handbook-v1.md - < handbook-v2.md \ # (1)!
-  | ndelta decode handbook-v1.md - \               # (2)!
-  > rebuilt.md                                     # (3)!
+set -o pipefail
+ndelta encode handbook-v1.md - < handbook-v2.md |
+  ndelta decode handbook-v1.md - > rebuilt.md
 ```
 
-1. Reads the new version from stdin (`-`) and writes the delta to the pipe because `-o` is omitted.
-2. Reads the delta from stdin (`-`) and rebuilds the file against `handbook-v1.md`.
-3. Captures the decoded bytes into `rebuilt.md` via shell redirection.
+The first command reads `NEW` from stdin (`-`) and writes the delta to the pipe because `-o` is omitted. The second reads that delta from stdin (`-`), rebuilds it against `handbook-v1.md`, and redirects the decoded bytes to `rebuilt.md`. `set -o pipefail` ensures a failure in `encode` fails the whole pipeline.
 
 ## 3. Parse structured output with `--json`
 
@@ -135,14 +133,19 @@ ndelta info --json handbook-v1.md v2.nd
     {"delta_bytes":16,"rebuilds_bytes":414,"checked":false,"layers":["fast layout"],"features":[],"versions_needed":1}
     ```
 
-When a `--json` command fails, it writes one error object to stdout before exiting:
+When a `--json` command fails, it writes one error object to stdout before exiting. Runtime errors exit `1`:
 
 ```json
-{"error":"'v2.nd': already exists (pass -f to overwrite)"}
-{"error":"unknown option '--bad'","usage":true}
+{"error":"'v2.nd' already exists (pass -f to overwrite)"}
 ```
 
-See [CLI reference](../reference/cli.md#json-output) for the full list of fields across `encode`, `decode`, `info`, and `--list`.
+Usage errors exit `2` and include `"usage":true`:
+
+```json
+{"error":"unknown option --bad","usage":true}
+```
+
+See [JSON, environment, and exit codes](../reference/cli/json-and-env.md#json-output) for the full list of fields across `encode`, `decode`, `info`, and `--list`.
 
 ## 4. Control verbosity and environment variables
 
@@ -152,9 +155,9 @@ Use verbosity flags when you want more or less output in CI logs:
 
 | Flag / variable | Effect |
 |---|---|
-| `-v` / `--verbose` | Print the `wrote ...` summary line even when stderr is redirected |
-| `-q` / `--quiet` | Suppress non-fatal notes (such as ignored flags) |
-| `-vv` or `NDELTA_LOG=debug` | Print debug traces (active limits, temp-file paths, layer choices) |
+| `-v` | Print the `wrote ...` summary line even when stderr is redirected |
+| `-q` | Suppress the summary line, progress bar, and non-fatal notes (such as ignored flags) |
+| `-vv` or `NDELTA_LOG=debug` / `trace` | Print debug traces (active limits, temp-file paths, layer choices) |
 
 Two environment variables let you set defaults across a build environment without editing every command. Command-line flags always take precedence, and `ndelta` never reads a config file:
 

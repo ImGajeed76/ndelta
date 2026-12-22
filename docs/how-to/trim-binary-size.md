@@ -27,7 +27,7 @@ docolin:
 
 # Build a smaller decoder
 
-Disable unused Cargo features to shrink the native stripped LTO `ndelta` decoder from ~1.08 MB to ~0.52 MB (`std`) or ~0.42 MB (`no_std` + `alloc`; `wasm32` defaults start at 0.87 MB / 0.37 MB gzipped). Linker dead-code elimination drops unused encoder code automatically.
+Disabling unused Cargo features shrinks the native stripped LTO `ndelta` decoder from ~1.08 MB down to ~0.52 MB (`std`) or ~0.42 MB (`no_std` + `alloc`). On `wasm32`, all-features builds start at 0.87 MB (0.37 MB gzipped). Linker dead-code elimination drops unused encoder code automatically.
 
 ## 1. Disable features in `Cargo.toml`
 
@@ -51,7 +51,7 @@ See [Cargo features and platforms](../reference/cargo-features.md) for each feat
 
 ## 2. Disable matching layers in the encoder
 
-Cargo feature names map 1:1 to encoder flags. Disable every feature you omitted from the decoder, or decoding returns `Error::MissingFeature("<name>")`. These seven flags cover all optional layers across every level (disabling `containers` disables `corrections` and `xz`; `--no-zstd` also disables standalone `zstd` frames at `-2` or with `--zstd-after`):
+Cargo feature names map 1:1 to encoder flags. Disable every feature you omitted from the decoder, or decoding returns `Error::MissingFeature("<name>")`. The seven flags below turn off all optional layers across every level: disabling `containers` also turns off `corrections` and `xz`, and `--no-zstd` also disables standalone `zstd` frames at `-2` or with `--zstd-after`.
 
 === "CLI"
     Using the `log-v1.gz` / `log-v2.gz` pair from [Choose a compression level](./choose-a-level.md#compare-levels-on-your-files):

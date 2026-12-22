@@ -13,9 +13,31 @@ sitemap:
   - title: Reference
     children:
       - title: CLI
-        url: ./cli.md
+        children:
+          - title: Overview
+            url: ./cli.md
+          - title: encode
+            url: ./cli/encode.md
+          - title: decode
+            url: ./cli/decode.md
+          - title: info
+            url: ./cli/info.md
+          - title: Batch manifests
+            url: ./cli/batch-manifests.md
+          - title: JSON, env, and exit codes
+            url: ./cli/json-and-env.md
       - title: Rust API
-        url: ./rust-api.md
+        children:
+          - title: Overview
+            url: ./rust-api.md
+          - title: Functions and streaming
+            url: ./rust/functions.md
+          - title: Options and DecodeOptions
+            url: ./rust/options.md
+          - title: Histories and Chain
+            url: ./rust/histories.md
+          - title: Errors and Info
+            url: ./rust/errors-and-info.md
       - title: Limits
         url: ./limits.md
       - title: Cargo features

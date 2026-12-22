@@ -62,4 +62,4 @@ New to `ndelta`? Start with the [Quickstart](./quickstart.md) to encode and veri
       Encode, decode, and handle errors in Rust.
 
     - [Benchmarks](./explanation/benchmarks.md){ icon=bar-chart-2 }
-      Milestone 16 size and speed against zstd, xdelta3, bsdiff, and gdelta.
+      Size and speed against zstd, xdelta3, bsdiff, and gdelta.

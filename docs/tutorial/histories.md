@@ -312,7 +312,7 @@ ndelta encode v3.md v4.md -o v4-single.nd
     ![Terminal output: wrote v4-single.nd: 248 B (27.3% of 907 B)](../assets/terminal/histories-single-light.png){ .light-only }
     ![Terminal output: wrote v4-single.nd: 248 B (27.3% of 907 B)](../assets/terminal/histories-single-dark.png){ .dark-only }
 
-`ndelta` reuses `v3.md` for the template and `v2.md` for the runbooks. Inspect `v4-history.nd` directly (without needing any earlier versions) to see how many versions a decoder must fetch (pass `--decode` with the real history for an exact rebuilt size and integrity check):
+`ndelta` reuses `v3.md` for the template and `v2.md` for the runbooks. You can inspect `v4-history.nd` by itself to see how many earlier versions a decoder needs to fetch. Pass `--decode` with the real history when you also want the exact rebuilt size or an integrity check:
 
 ```bash
 ndelta info v4-history.nd
@@ -357,7 +357,17 @@ ndelta decode v3.md v4-history.nd -o v4-fail.md
 
 ## 4. Stream a history in Rust with `Chain`
 
-For sequential encoding or decoding without rebuilding earlier deltas on every call, use `ndelta::Chain` to keep earlier versions in memory according to `Options` (up to 1 GiB beyond the latest by default):
+For sequential encoding or decoding without rebuilding earlier deltas on every call, use `ndelta::Chain` to keep earlier versions in memory according to `Options` (up to 1 GiB beyond the latest by default).
+
+Create a small Rust project inside `history-demo` and copy `v1.md` through `v4.md` into it:
+
+```bash
+cargo new history-rust && cd history-rust
+cargo add --git https://github.com/ImGajeed76/ndelta ndelta
+cp ../v1.md ../v2.md ../v3.md ../v4.md .
+```
+
+Replace `src/main.rs` with:
 
 ```rust title="src/main.rs"
 use ndelta::{Chain, DecodeOptions, Options, Version};
@@ -405,4 +415,4 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 In a long-lived history, save periodic full snapshots (`Version::Data`) and pass only the slice from the nearest snapshot; `Chain::after` rebuilds the retained versions once.
 
-See the [Rust API reference](../reference/rust-api.md) for `Options::history_window`, `history_bytes`, `history_refs`, `Version`, and `Error::NeedsEarlier`.
+See [Histories and Chain](../reference/rust/histories.md), [History bounds](../reference/rust/options.md#history-bounds), and [Error](../reference/rust/errors-and-info.md#error) for full API details.

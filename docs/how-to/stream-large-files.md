@@ -62,7 +62,7 @@ cmp events-v2.log events-rebuilt.log && echo "identical"
 
 Requires the default `std` feature. Pass `base` as `&[u8]` (memory-map it if it exceeds RAM) and stream `new` and `delta` through standard `Read` / `Write` handles:
 
-```rust title="src/main.rs"
+```rust
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
 use ndelta::{DecodeOptions, Options};
@@ -89,4 +89,4 @@ rebuilt.flush()?;
 
 - **Regular file `NEW`, single `BASE`:** `--stream` needs the exact length of `NEW` up front, so `NEW` cannot be stdin (`-`) or a pipe, and multi-version histories are not supported in streaming mode.
 - **Whole-file layers skipped above 16 MiB:** Once streaming kicks in, whole-file executable filters and non-zip container layers are skipped (changed zip entries up to `archive-max-plain` still expand from `-2`). Deltas on huge executables or `.tar.gz` archives can therefore be larger than in-memory encodes.
-- **Tunable defaults:** Segment size (`stream-segment-log`, default 8 MiB), base window (`stream-window`, default 2 GiB), and Rust decode read-ahead (`DecodeOptions::stream_ahead`, default 64 MiB) are all configurable in [Limits](../reference/limits.md). See also [Streaming functions](../reference/rust-api.md#streaming-functions-std-feature).
+- **Tunable defaults:** Segment size (`stream-segment-log`, default 8 MiB), base window (`stream-window`, default 2 GiB), and Rust decode read-ahead (`DecodeOptions::stream_ahead`, default 64 MiB) are all configurable in [Limits](../reference/limits.md). See also [Streaming functions](../reference/rust/functions.md#streaming-std-feature).
