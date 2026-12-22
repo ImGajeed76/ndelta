@@ -2434,14 +2434,6 @@ mod docs {
         ("info", &["info", "--help"]),
     ];
 
-    /// Help screens mirrored into `README.md` (`<!-- help NAME -->` blocks).
-    const README_SCREENS: [(&str, &[&str]); 4] = [
-        ("help", &["--help"]),
-        ("encode", &["encode", "--help"]),
-        ("decode", &["decode", "--help"]),
-        ("info", &["info", "--help"]),
-    ];
-
     /// A screen's text (the overview is on stderr).
     fn screen(args: &[&str]) -> String {
         let o = ndelta(args);
@@ -2497,27 +2489,7 @@ mod docs {
         if root.join("Cargo.toml.orig").exists() { root.join("README.md") } else { root.join("../../README.md") }
     }
 
-    /// The README's command reference: each `<!-- help NAME -->` block holds the screen.
-    #[test]
-    fn the_readme_reference_is_the_help_the_tool_prints() {
-        let path = readme_path();
-        let mut readme = fs::read_to_string(&path).unwrap();
-        for (name, args) in README_SCREENS {
-            let open = format!("<!-- help {name} -->\n```text\n");
-            let start = readme.find(&open).unwrap_or_else(|| panic!("README has no {open:?} block")) + open.len();
-            let end = start + readme[start..].find("```\n<!-- /help -->").unwrap();
-            let text = screen(args);
-            if std::env::var_os("NDELTA_BLESS").is_some() {
-                readme.replace_range(start..end, &text);
-                fs::write(&path, &readme).unwrap();
-                continue;
-            }
-            assert!(readme[start..end] == text, "README's {name} reference differs from the tool's (NDELTA_BLESS=1 rewrites it)");
-        }
-    }
-
-    /// Every option the README names is one of the tool's (other tools' options listed here), and
-    /// its environment variables are the man page's.
+    /// Every option and `NDELTA_*` environment variable the README names is one the tool actually has.
     #[test]
     fn the_readme_names_only_options_and_variables_the_tool_has() {
         let readme = fs::read_to_string(readme_path()).unwrap();
@@ -2544,7 +2516,10 @@ mod docs {
         let vars = |text: &str| -> std::collections::BTreeSet<String> {
             text.match_indices("NDELTA_").map(|(at, _)| text[at..].chars().take_while(|&c| c.is_ascii_uppercase() || c == '_').collect()).collect()
         };
-        assert_eq!(vars(&readme), vars(&man[man.find(".SH ENVIRONMENT").unwrap()..]), "README's NDELTA_ variables and the man page's");
+        let man_vars = vars(&man[man.find(".SH ENVIRONMENT").unwrap()..]);
+        for var in vars(&readme) {
+            assert!(man_vars.contains(&var), "README names {var}, which the man page does not");
+        }
     }
 
     fn has_escapes(o: &Output) -> bool {

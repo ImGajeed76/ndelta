@@ -31,30 +31,12 @@ Pass `-0` to `-6` (`--level N`) to `ndelta encode`, or `Options::level(n)` in Ru
 ## Levels
 
 === "Source code"
-    | Level | Delta size | Decode time |
-    | --- | --- | --- |
-    | -0 | 1.62 | 0.72 |
-    | -1 | 1.17 | 0.94 |
-    | -2 | 1.01 | 0.96 |
-    | -3 | 1.00 | 1.00 |
-    | -4 | 0.96 | 1.27 |
-    | -5 | 0.94 | 1.90 |
-    | -6 | 0.90 | 3.93 |
-
-    { .chart type=bar title="Source code relative to -3 (1.0 = default; lower is better)" }
+    ![Chart of source code delta size and decode time by compression level (-0 to -6) relative to -3](../assets/charts/levels-source-light.png){ .light-only }
+    ![Chart of source code delta size and decode time by compression level (-0 to -6) relative to -3](../assets/charts/levels-source-dark.png){ .dark-only }
 
 === "Executables"
-    | Level | Delta size | Decode time |
-    | --- | --- | --- |
-    | -0 | 2.59 | 0.15 |
-    | -1 | 1.39 | 0.26 |
-    | -2 | 1.22 | 0.31 |
-    | -3 | 1.00 | 1.00 |
-    | -4 | 0.94 | 1.02 |
-    | -5 | 0.92 | 1.37 |
-    | -6 | 0.92 | 2.31 |
-
-    { .chart type=bar title="Executables relative to -3 (1.0 = default; lower is better)" }
+    ![Chart of executable delta size and decode time by compression level (-0 to -6) relative to -3](../assets/charts/levels-exec-light.png){ .light-only }
+    ![Chart of executable delta size and decode time by compression level (-0 to -6) relative to -3](../assets/charts/levels-exec-dark.png){ .dark-only }
 
 Medians from the single-threaded CLI level-frontier run across 209 held-out source-code pairs (`-3`: 1.68 KiB, 0.67 ms) and 33 held-out executable pairs (`-3`: 550 KiB, 54.4 ms), normalized to `-3`; see [Benchmarks](../explanation/benchmarks.md).
 

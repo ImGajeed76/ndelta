@@ -26,6 +26,9 @@ docolin:
 
 # ndelta
 
+![ndelta](./assets/brand/ndelta-banner-light.svg){ .light-only }
+![ndelta](./assets/brand/ndelta-banner-dark.svg){ .dark-only }
+
 `ndelta` produces small patches that rebuild a file from an older base. Built for text; also handles binaries and expands compressed archives.
 
 === "CLI"

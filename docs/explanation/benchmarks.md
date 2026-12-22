@@ -43,18 +43,8 @@ The tables and figures below report **Milestone 16** (2026-11-09, `ndelta` commi
 
 ## Per-file-type results (Milestone 16)
 
-| Group | Level 1 | Level 3 | Level 5 |
-| --- | --- | --- | --- |
-| Data (368) | 1.18 | 0.91 | 0.79 |
-| Documents (320) | 1.18 | 1.00 | 0.90 |
-| Source code (1,068) | 1.18 | 1.00 | 0.87 |
-| Fonts (148) | 1.32 | 0.94 | 0.79 |
-| Images (364) | 1.05 | 0.80 | 0.47 |
-| Linux x64 executables (66) | 0.99 | 0.81 | 0.80 |
-| Windows x64 executables (63) | 1.14 | 0.92 | 0.92 |
-| Arch packages (144) | 1.00 | 1.00 | 1.00 |
-
-{ .chart type=bar horizontal title="Delta size ratio c vs. smallest competitor (lower is better; 1.0 = tie)" }
+![Chart of Milestone 16 delta size ratio c vs smallest competitor across 8 file groups for levels 1, 3, and 5](../assets/charts/benchmarks-ratios-light.png){ .light-only }
+![Chart of Milestone 16 delta size ratio c vs smallest competitor across 8 file groups for levels 1, 3, and 5](../assets/charts/benchmarks-ratios-dark.png){ .dark-only }
 
 Full `c` (size ratio) / `s` encode / `s` decode table:
 

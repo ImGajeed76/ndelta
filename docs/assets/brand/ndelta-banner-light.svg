@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="300" viewBox="0 0 1200 300" role="img" aria-label="ndelta">
+<defs>
+  <clipPath id="cb-light"><rect width="1200" height="300" rx="8"/></clipPath>
+  <radialGradient id="af-light" cx="372" cy="151" r="780" gradientUnits="userSpaceOnUse">
+    <stop offset="0%" stop-color="white" stop-opacity="1"/>
+    <stop offset="55%" stop-color="white" stop-opacity="0.72"/>
+    <stop offset="100%" stop-color="white" stop-opacity="0.12"/>
+  </radialGradient>
+  <mask id="am-light"><rect width="1200" height="300" fill="url(#af-light)"/></mask>
+  <radialGradient id="gl-light" cx="392" cy="209" r="250" gradientUnits="userSpaceOnUse">
+    <stop offset="0%" stop-color="#fa663b" stop-opacity="0.10"/>
+    <stop offset="100%" stop-color="#fa663b" stop-opacity="0"/>
+  </radialGradient>
+</defs>
+<g clip-path="url(#cb-light)">
+  <rect width="1200" height="300" fill="#f7f8fa"/>
+  <g fill="none" stroke="#24292f" stroke-opacity="0.10" stroke-width="1.6" mask="url(#am-light)">
+  <path d="M242 310V151a130 130 0 0 1 260 0v159"/>
+  <path d="M194 310V151a178 178 0 0 1 356 0v159"/>
+  <path d="M146 310V151a226 226 0 0 1 452 0v159"/>
+  <path d="M98 310V151a274 274 0 0 1 548 0v159"/>
+  <path d="M50 310V151a322 322 0 0 1 644 0v159"/>
+  <path d="M2 310V151a370 370 0 0 1 740 0v159"/>
+  <path d="M-46 310V151a418 418 0 0 1 836 0v159"/>
+  <path d="M-94 310V151a466 466 0 0 1 932 0v159"/>
+  <path d="M-142 310V151a514 514 0 0 1 1028 0v159"/>
+  <path d="M-190 310V151a562 562 0 0 1 1124 0v159"/>
+  <path d="M-238 310V151a610 610 0 0 1 1220 0v159"/>
+  <path d="M-286 310V151a658 658 0 0 1 1316 0v159"/>
+  <path d="M-334 310V151a706 706 0 0 1 1412 0v159"/>
+  <path d="M-382 310V151a754 754 0 0 1 1508 0v159"/>
+  <path d="M-430 310V151a802 802 0 0 1 1604 0v159"/>
+  <path d="M-478 310V151a850 850 0 0 1 1700 0v159"/>
+  </g>
+  <rect width="1200" height="300" fill="url(#gl-light)"/>
+  <g transform="translate(304 83)" fill="none" stroke="#20231f" stroke-width="11">
+ <path d="M0 138V68a68 68 0 0 1 136 0v70"/>
+ <path d="M24 138V68a44 44 0 0 1 88 0v70"/>
+ <path d="M48 138V68a20 20 0 0 1 40 0v28"/>
+ <circle cx="88" cy="126" r="12" fill="#fa663b" stroke="none"/></g><g fill="#20231f"><path transform="translate(482.000 209) scale(0.0800781 -0.0800781)" d="M825 0V686Q825 793 804.0 852.0Q783 911 737.0 937.0Q691 963 602 963Q472 963 397.0 874.0Q322 785 322 627V0H142V851Q142 1040 136 1082H306Q307 1077 308.0 1055.0Q309 1033 310.5 1004.5Q312 976 314 897H317Q379 1009 460.5 1055.5Q542 1102 663 1102Q841 1102 923.5 1013.5Q1006 925 1006 721V0Z"/><path transform="translate(566.209 209) scale(0.0800781 -0.0800781)" d="M821 174Q771 70 688.5 25.0Q606 -20 484 -20Q279 -20 182.5 118.0Q86 256 86 536Q86 1102 484 1102Q607 1102 689.0 1057.0Q771 1012 821 914H823L821 1035V1484H1001V223Q1001 54 1007 0H835Q832 16 828.5 74.0Q825 132 825 174ZM275 542Q275 315 335.0 217.0Q395 119 530 119Q683 119 752.0 225.0Q821 331 821 554Q821 769 752.0 869.0Q683 969 532 969Q396 969 335.5 868.5Q275 768 275 542Z"/><path transform="translate(650.418 209) scale(0.0800781 -0.0800781)" d="M276 503Q276 317 353.0 216.0Q430 115 578 115Q695 115 765.5 162.0Q836 209 861 281L1019 236Q922 -20 578 -20Q338 -20 212.5 123.0Q87 266 87 548Q87 816 212.5 959.0Q338 1102 571 1102Q1048 1102 1048 527V503ZM862 641Q847 812 775.0 890.5Q703 969 568 969Q437 969 360.5 881.5Q284 794 278 641Z"/><path transform="translate(734.627 209) scale(0.0800781 -0.0800781)" d="M138 0V1484H318V0Z"/><path transform="translate(764.062 209) scale(0.0800781 -0.0800781)" d="M554 8Q465 -16 372 -16Q156 -16 156 229V951H31V1082H163L216 1324H336V1082H536V951H336V268Q336 190 361.5 158.5Q387 127 450 127Q486 127 554 141Z"/><path transform="translate(809.627 209) scale(0.0800781 -0.0800781)" d="M414 -20Q251 -20 169.0 66.0Q87 152 87 302Q87 470 197.5 560.0Q308 650 554 656L797 660V719Q797 851 741.0 908.0Q685 965 565 965Q444 965 389.0 924.0Q334 883 323 793L135 810Q181 1102 569 1102Q773 1102 876.0 1008.5Q979 915 979 738V272Q979 192 1000.0 151.5Q1021 111 1080 111Q1106 111 1139 118V6Q1071 -10 1000 -10Q900 -10 854.5 42.5Q809 95 803 207H797Q728 83 636.5 31.5Q545 -20 414 -20ZM455 115Q554 115 631.0 160.0Q708 205 752.5 283.5Q797 362 797 445V534L600 530Q473 528 407.5 504.0Q342 480 307.0 430.0Q272 380 272 299Q272 211 319.5 163.0Q367 115 455 115Z"/></g>
+</g>
+</svg>
