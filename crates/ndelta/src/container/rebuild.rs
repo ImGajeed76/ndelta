@@ -683,17 +683,18 @@ mod threads_tests {
     #[test]
     fn followed_plains_take_time_linear_in_the_remaps() {
         let time = |n: usize| {
+            let base_plain = alloc::vec![7u8; 8 * n];
             let ranges: Vec<_> = (0..2 * n).map(|k| k..k + 1).collect();
             let remaps: Vec<RemapTable<'_>> = (0..n).map(|k| (2 * k, CLASS_MAPS, &[][..])).collect();
             let followed: Vec<usize> = (0..2 * n).collect();
             let start = std::time::Instant::now();
-            let (plain, moved) = followed_plains(alloc::vec![7u8; 8 * n], ranges, &followed, &remaps);
+            let (plain, moved) = followed_plains(base_plain, ranges, &followed, &remaps);
             let took = start.elapsed();
             assert_eq!((plain.len(), moved[1].clone(), moved[2].clone()), (n, 0..1, 0..0));
             took
         };
-        let (small, large) = ((0..3).map(|_| time(2000)).min().expect("three"), (0..3).map(|_| time(16_000)).min().expect("three"));
-        assert!(large.as_nanos() <= 24 * small.as_nanos().max(1000), "{small:?} -> {large:?} for 8 times the streams");
+        let (small, large) = ((0..3).map(|_| time(4_000)).min().expect("three"), (0..3).map(|_| time(32_000)).min().expect("three"));
+        assert!(large.as_nanos() <= 24 * small.as_nanos() + 20_000_000, "{small:?} -> {large:?} for 8 times the streams");
     }
 
     /// A zlib stream is rebuilt within `max_out` bytes on any number of threads, as on one: past

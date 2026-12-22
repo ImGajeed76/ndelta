@@ -959,11 +959,21 @@ mod info {
         assert!(matches!(v.get("features"), Some(json::Value::Array(_))));
         assert_eq!(v.get("versions_needed"), Some(&json::Value::Number(1.0)));
         // Errors are JSON too (on stdout), with the usual status.
+        let missing = dir.join("no-such-file");
+        let o = ndelta(&["info", "--json", p(&base), p(&missing)]);
+        assert_eq!(o.status.code(), Some(1));
+        let v = json::parse(&stdout(&o)).unwrap();
+        assert!(matches!(v.get("error"), Some(json::Value::String(s)) if s.contains("no such file")), "{}", stdout(&o));
+        // Quotes in paths are escaped in the JSON string (Windows rejects '"' as an invalid filename).
         let none = dir.join("no \"such\" file");
         let o = ndelta(&["info", "--json", p(&base), p(&none)]);
         assert_eq!(o.status.code(), Some(1));
         let v = json::parse(&stdout(&o)).unwrap();
-        assert!(matches!(v.get("error"), Some(json::Value::String(s)) if s.contains("no such file") && s.contains("\"such\"")), "{}", stdout(&o));
+        assert!(
+            matches!(v.get("error"), Some(json::Value::String(s)) if s.contains("cannot read DELTA") && s.contains("\"such\"") && (!cfg!(unix) || s.contains("no such file"))),
+            "{}",
+            stdout(&o),
+        );
         let o = ndelta(&["info", "--json", "--bogus", p(&base), p(&delta)]);
         assert_eq!(o.status.code(), Some(2));
         let v = json::parse(&stdout(&o)).unwrap();
