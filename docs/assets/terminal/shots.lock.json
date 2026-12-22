@@ -1,11 +1,11 @@
 {
-  "config_hash": "9d785a4b10846a22",
+  "config_hash": "c367116e6414577d",
   "shots": {
     "batch-decode.png": "3dd23f1e1f162cd2",
     "batch-encode.png": "4971c45b6b5698da",
     "histories-decode.png": "4411869e8d80d6ce",
     "histories-encode.png": "d2564c12b612f936",
-    "histories-info.png": "39de574bc0601f39",
+    "histories-info.png": "e4cc62996ab2ac55",
     "histories-missing-err.png": "51ffe2c6dc76e755",
     "histories-revert.png": "d7ebff3b104ac47f",
     "histories-rust.png": "40e8344916e0e18b",
@@ -29,7 +29,7 @@
     "trim-info-with.png": "3ee0379758dca3c2",
     "trim-info-without.png": "5f5c0413bb6b0b48",
     "trim-nocont.png": "38e8e8a558da41eb",
-    "untrusted-check.png": "b18f30b183011a68",
+    "untrusted-check.png": "a5f23879a14bfd97",
     "untrusted-max-output.png": "966310ab88c09104"
   }
 }

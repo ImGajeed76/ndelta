@@ -26,7 +26,9 @@ docolin:
 
 # Use ndelta in scripts and pipelines
 
-Examples below use `handbook-v1.md`, `handbook-v2.md`, and `v2.nd` from [Quickstart](../quickstart.md).
+`ndelta` behaves predictably when run from CI jobs, build scripts, or shell pipelines: it never waits on an interactive prompt, never writes ANSI color codes into pipes, and never reads hidden config files.
+
+The examples below use `handbook-v1.md` and `handbook-v2.md` from [Quickstart](../quickstart.md).
 
 ??? note "Create handbook-v1.md and handbook-v2.md"
     ```bash
@@ -67,29 +69,42 @@ Examples below use `handbook-v1.md`, `handbook-v2.md`, and `v2.nd` from [Quickst
     EOF
     ```
 
-## Overwrite files non-interactively
+## 1. Overwrite outputs safely with `-f`
 
-Outside a terminal, `encode` and `decode` refuse overwrites (exit `1`); pass `-f` (`--force`):
+In an interactive terminal, `ndelta` asks before replacing an existing file. When stdin is not a terminal, it refuses immediately with exit code `1` so scripts never hang waiting for input.
+
+Pass `-f` (`--force`) when your script intends to replace an existing target:
 
 ```bash
 ndelta encode -f handbook-v1.md handbook-v2.md -o v2.nd
 ```
 
-Regular file outputs normally write to a same-directory temp file and rename on completion, leaving no partial files (if the target directory denies creating temp files and an allowed overwrite—`-f`, or `y` at the prompt—targets an existing writable file that is not an input, `ndelta` falls back to writing in place).
+By default, `ndelta` writes to a temporary file in the same directory and renames it into place once complete. If encoding or decoding fails partway through, the previous file stays intact and no half-written output is left behind.
 
-## Pipe through stdin and stdout
+!!! note "Read-only directory fallback"
+    If the target directory denies creating temporary files and an allowed overwrite (`-f`, or `y` at an interactive prompt) targets an existing writable file that is not also an input, `ndelta` falls back to writing directly in place. For untrusted inputs or strict atomicity, write to a fresh path inside a writable staging directory and move it after a `0` exit.
 
-`BASE` must be a file; `NEW` (`encode`) and `DELTA` (`decode`, `info`) accept `-` for stdin. Omit `-o` (or pass `-o -`) to write to piped or redirected stdout:
+## 2. Stream through stdin and stdout
+
+`BASE` must always be a regular file on disk so `ndelta` can read and index it randomly. Both `NEW` (on `encode`) and `DELTA` (on `decode` and `info`) accept `-` to read from stdin.
+
+When stdout is piped or redirected, you can omit `-o` (or pass `-o -`) to stream the output directly. `ndelta` refuses to dump raw binary output to an interactive terminal.
 
 ```bash
-ndelta encode handbook-v1.md - < handbook-v2.md \
-  | ndelta decode handbook-v1.md - \
-  > rebuilt.md
+ndelta encode handbook-v1.md - < handbook-v2.md \ # (1)!
+  | ndelta decode handbook-v1.md - \               # (2)!
+  > rebuilt.md                                     # (3)!
 ```
 
-## Parse `--json` output
+1. Reads the new version from stdin (`-`) and writes the delta to the pipe because `-o` is omitted.
+2. Reads the delta from stdin (`-`) and rebuilds the file against `handbook-v1.md`.
+3. Captures the decoded bytes into `rebuilt.md` via shell redirection.
 
-`--json` on `encode`, `decode`, or `info` prints one JSON object on stdout—including errors, instead of stderr. Single-file `encode` and `decode` require `-o PATH` pointing to a file (`--list --json` prints `items` and `failed` without `-o`):
+## 3. Parse structured output with `--json`
+
+Pass `--json` to `encode`, `decode`, or `info` to get one JSON object on stdout. Errors are also printed as JSON on stdout instead of plain text on stderr, so a caller only needs to parse one stream.
+
+For single-file `encode` and `decode`, `--json` requires `-o PATH` pointing to a real file so the JSON report never collides with raw binary bytes on stdout (`--list --json` prints `items` and `failed` without `-o`).
 
 ```bash
 ndelta encode --json -f handbook-v1.md handbook-v2.md -o v2.nd
@@ -100,6 +115,17 @@ ndelta encode --json -f handbook-v1.md handbook-v2.md -o v2.nd
     {"output":"v2.nd","base_bytes":404,"new_bytes":414,"delta_bytes":16,"ratio":0.038647,"seconds":0.000516,"level":3}
     ```
 
+Because stdout is a single JSON object, tools like `jq` can pull fields directly into shell variables or CI logs:
+
+```bash
+stats=$(ndelta encode --json -f handbook-v1.md handbook-v2.md -o v2.nd)
+printf 'delta=%s bytes (ratio=%s)\n' \
+  "$(jq -r '.delta_bytes' <<< "$stats")" \
+  "$(jq -r '.ratio' <<< "$stats")"
+```
+
+`ndelta info --json` reports header metadata the same way. Passing `BASE` fills in `rebuilds_bytes` when the base length is needed; omitting `BASE` inspects the delta file alone:
+
 ```bash
 ndelta info --json handbook-v1.md v2.nd
 ```
@@ -109,14 +135,44 @@ ndelta info --json handbook-v1.md v2.nd
     {"delta_bytes":16,"rebuilds_bytes":414,"checked":false,"layers":["fast layout"],"features":[],"versions_needed":1}
     ```
 
-Errors print `{"error":"..."}` (exit `1`) or `{"error":"...","usage":true}` (exit `2`). See [CLI reference](../reference/cli.md#json-output) for all fields.
+When a `--json` command fails, it writes one error object to stdout before exiting:
 
-## Control logs, threads, and exit codes
+```json
+{"error":"'v2.nd': already exists (pass -f to overwrite)"}
+{"error":"unknown option '--bad'","usage":true}
+```
 
-When stderr is not a terminal, `ndelta` disables color, omits the summary, and prints plain `ndelta: ...` error lines.
+See [CLI reference](../reference/cli.md#json-output) for the full list of fields across `encode`, `decode`, `info`, and `--list`.
 
-- `-v` logs the summary; `-q` silences notes (such as ignored flags); `-vv` (`NDELTA_LOG=debug`) logs debug traces.
-- `NDELTA_THREADS` caps threads (`--threads` wins); `NDELTA_COLOR=never` or `NO_COLOR=1` disables color even on TTYs (`--color` wins). No config file is read.
-- Exit codes: `0` done (or closed stdout pipe), `1` runtime failure, `2` usage error. A closed stdout pipe exits `0` deliberately; under `set -o pipefail`, a failing downstream command still fails the pipeline.
+## 4. Control verbosity and environment variables
 
-See also: [Batch encode and decode in one process](./batch-decode.md).
+When stderr is not a terminal, `ndelta` keeps logs quiet and easy to parse: ANSI color is turned off, the `wrote ...` summary line is suppressed, and errors use a plain `ndelta: ...` prefix.
+
+Use verbosity flags when you want more or less output in CI logs:
+
+| Flag / variable | Effect |
+|---|---|
+| `-v` / `--verbose` | Print the `wrote ...` summary line even when stderr is redirected |
+| `-q` / `--quiet` | Suppress non-fatal notes (such as ignored flags) |
+| `-vv` or `NDELTA_LOG=debug` | Print debug traces (active limits, temp-file paths, layer choices) |
+
+Two environment variables let you set defaults across a build environment without editing every command. Command-line flags always take precedence, and `ndelta` never reads a config file:
+
+| Variable | Effect | Overridden by |
+|---|---|---|
+| `NDELTA_THREADS` | Cap worker threads for parallel stages and `--list` | `--threads N` |
+| `NDELTA_COLOR=never` or `NO_COLOR=1` | Disable ANSI color even on interactive terminals | `--color auto\|always\|never` |
+
+## 5. Check exit codes in shell scripts
+
+`ndelta` uses three exit codes so scripts can distinguish bad invocations from runtime failures:
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Success (or stdout was closed early by a downstream pipe reader) |
+| `1` | Runtime error (missing file, refused overwrite, corrupt delta, or limit exceeded) |
+| `2` | Usage error (unknown flag, missing argument, or invalid option combination) |
+
+When stdout is a pipe and the downstream command closes early (for example, `ndelta decode base.bin patch.nd | head -c 64`), `ndelta` exits `0` rather than failing with `SIGPIPE`. Under `set -o pipefail`, a downstream command that actually fails with a non-zero exit code still fails the pipeline as expected.
+
+If you are encoding or decoding many files in a loop, switch to [Batch encode and decode in one process](./batch-decode.md) to avoid process-startup overhead and run independent items in parallel.

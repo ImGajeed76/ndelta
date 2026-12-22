@@ -38,7 +38,7 @@ Set `default-features = false` and enable only the layers you decode. Executable
 ndelta = { git = "https://github.com/ImGajeed76/ndelta", default-features = false, features = ["std"] } # (1)!
 ```
 
-1. Drops all optional format layers (containers, xz, zstd, jvm, fonts, base64, cm, words) while keeping core levels 0–6, executable filters, threading, and streaming.
+1. Drops all optional format layers (containers, xz, zstd, jvm, fonts, base64, cm, words) while keeping core levels 0-6, executable filters, threading, and streaming.
 
 For `wasm32-unknown-unknown` or `no_std` (`alloc` is always required; single-threaded, in-memory only):
 
@@ -72,7 +72,8 @@ Cargo feature names map 1:1 to encoder flags. Disable every feature you omitted 
     1. `--no-containers` also suppresses `corrections` and `xz`; `--no-zstd` also disables standalone `--zstd-after` frames. Together these seven flags disable every optional layer across all levels.
 
     !!! output
-        ![Terminal output: wrote log-nocont.nd: 179 B (29.9% of 599 B)](../assets/terminal/trim-nocont.png)
+        ![Terminal output: wrote log-nocont.nd: 179 B (29.9% of 599 B)](../assets/terminal/trim-nocont-light.png){ .light-only }
+        ![Terminal output: wrote log-nocont.nd: 179 B (29.9% of 599 B)](../assets/terminal/trim-nocont-dark.png){ .dark-only }
 
 === "Rust"
     ```rust
@@ -93,11 +94,9 @@ Cargo feature names map 1:1 to encoder flags. Disable every feature you omitted 
     2. Also disables standalone `zstd_after` frames.
     3. Single-base `encode_with` returns `Vec<u8>` directly.
 
-Notice the trade-off on `.gz`: without `containers`, compressed streams diff as raw bytes (179 B vs 35 B). If you patch compressed archives, keep `containers` or diff uncompressed payloads.
-
 ## 3. Inspect headers and test with your trimmed build
 
-`ndelta info` reads outer delta headers without decoding—useful as a quick pre-flight check (or with `--json` in CI), though it does not inspect nested layers inside font, call-site, base64, or container deltas and does not verify the base or integrity check unless `--decode` is passed. Encode a default delta and inspect both:
+`ndelta info` reads outer delta headers without decoding. That makes it useful as a quick pre-flight check (or with `--json` in CI), though it does not inspect nested layers inside font, call-site, base64, or container deltas and does not verify the base or integrity check unless `--decode` is passed. Encode a default delta and inspect both:
 
 ```bash
 ndelta encode log-v1.gz log-v2.gz -o log-l3.nd
@@ -105,7 +104,8 @@ ndelta info log-v1.gz log-l3.nd
 ```
 
 !!! output
-    ![Terminal output encoding log-l3.nd (35 B) and running ndelta info showing format containers and requires base file; features: containers](../assets/terminal/trim-info-with.png)
+    ![Terminal output encoding log-l3.nd (35 B) and running ndelta info showing format containers and requires base file; features: containers](../assets/terminal/trim-info-with-light.png){ .light-only }
+    ![Terminal output encoding log-l3.nd (35 B) and running ndelta info showing format containers and requires base file; features: containers](../assets/terminal/trim-info-with-dark.png){ .dark-only }
 
 With `containers` disabled:
 
@@ -114,6 +114,9 @@ ndelta info log-v1.gz log-nocont.nd
 ```
 
 !!! output
-    ![Terminal output of ndelta info log-v1.gz log-nocont.nd showing delta 179 B, format copies and literals, requires base file only](../assets/terminal/trim-info-without.png)
+    ![Terminal output of ndelta info log-v1.gz log-nocont.nd showing delta 179 B, format copies and literals, requires base file only](../assets/terminal/trim-info-without-light.png){ .light-only }
+    ![Terminal output of ndelta info log-v1.gz log-nocont.nd showing delta 179 B, format copies and literals, requires base file only](../assets/terminal/trim-info-without-dark.png){ .dark-only }
 
-To guarantee a patch decodes cleanly—including nested layers and integrity checks—test it with your actual trimmed decoder build (or run `ndelta info --decode` with the real base when verifying with the full CLI).
+Notice the trade-off on `.gz`: without `containers`, compressed streams diff as raw bytes (179 B vs 35 B). If you patch compressed archives, keep `containers` or diff uncompressed payloads.
+
+To guarantee a patch decodes cleanly (including nested layers and integrity checks), test it with your actual trimmed decoder build, or run `ndelta info --decode` with the real base when verifying with the full CLI.

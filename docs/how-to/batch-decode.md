@@ -28,77 +28,94 @@ docolin:
 
 # Batch encode and decode in one process
 
-Skip per-file startup and table setup: batch files in one CLI run or reuse a `Decoder` in Rust.
+On small files, most of a single `ndelta` call goes into starting the process and setting up encoder or decoder tables. When you have dozens or thousands of files to patch, `--list` runs everything in one process across all CPU cores, reusing one `Encoder` or `Decoder` per worker thread.
 
-=== "CLI"
-    Create sample files and a tab-separated manifest `batch/items.txt` (`BASE<TAB>NEW<TAB>DELTA`) for simple pairs:
+## 1. Simple pairs with TSV
 
-    ```bash
-    mkdir -p batch
-    printf 'v1 chapter 1\n' > batch/ch1-v1.md; printf 'v2 chapter 1\n' > batch/ch1-v2.md
-    printf 'v1 chapter 2\n' > batch/ch2-v1.md; printf 'v2 chapter 2\n' > batch/ch2-v2.md
-    printf 'v1 chapter 3\n' > batch/ch3-v1.md; printf 'v2 chapter 3\n' > batch/ch3-v2.md
+For plain base-to-new pairs, write a tab-separated manifest (`BASE<TAB>NEW<TAB>DELTA`). Both `encode --list` and `decode --list` read the exact same file format, so you do not need to rewrite manifests between creating patches and applying them.
 
-    printf 'batch/ch1-v1.md\tbatch/ch1-v2.md\tbatch/ch1.nd\n' > batch/items.txt
-    printf 'batch/ch2-v1.md\tbatch/ch2-v2.md\tbatch/ch2.nd\n' >> batch/items.txt
-    printf 'batch/ch3-v1.md\tbatch/ch3-v2.md\tbatch/ch3.nd\n' >> batch/items.txt
-    ```
+Create three sample pairs and a manifest `batch/items.txt`:
 
-    Or use JSONL / a JSON array for multi-version histories, earlier `-d` deltas, or mixed batches:
+```bash
+mkdir -p batch
+printf 'v1 chapter 1\n' > batch/ch1-v1.md; printf 'v2 chapter 1\n' > batch/ch1-v2.md
+printf 'v1 chapter 2\n' > batch/ch2-v1.md; printf 'v2 chapter 2\n' > batch/ch2-v2.md
+printf 'v1 chapter 3\n' > batch/ch3-v1.md; printf 'v2 chapter 3\n' > batch/ch3-v2.md
 
-    ```json title="batch/manifest.jsonl"
-    {"base": "batch/ch1-v1.md", "new": "batch/ch1-v2.md", "delta": "batch/ch1.nd"}
-    {"earlier": ["batch/ch1-v1.md", {"delta": "batch/ch1.nd"}], "new": "batch/ch1-v3.md", "delta": "batch/ch1-v3.nd"}
-    ```
+printf 'batch/ch1-v1.md\tbatch/ch1-v2.md\tbatch/ch1.nd\n' > batch/items.txt
+printf 'batch/ch2-v1.md\tbatch/ch2-v2.md\tbatch/ch2.nd\n' >> batch/items.txt
+printf 'batch/ch3-v1.md\tbatch/ch3-v2.md\tbatch/ch3.nd\n' >> batch/items.txt
+```
 
-    Encode all items in one process across all cores (or pass `--list -` to read the manifest from stdin):
+Encode every row in one process (or pass `--list -` to read from stdin):
 
-    ```bash
-    ndelta encode --list batch/items.txt
-    ```
+```bash
+ndelta encode --list batch/items.txt
+```
 
-    !!! output
-        ![Terminal output: encoded 3 items](../assets/terminal/batch-encode.png)
+!!! output
+    ![Terminal output: encoded 3 items](../assets/terminal/batch-encode-light.png){ .light-only }
+    ![Terminal output: encoded 3 items](../assets/terminal/batch-encode-dark.png){ .dark-only }
 
-    Decode using the exact same manifest. On a machine that only has the bases and deltas, omit `-f`; if the `NEW` files already exist (as in this local round trip), `-f` overwrites them in place:
+Apply the deltas with the same manifest. On a target machine that only has the bases and `.nd` files, run `ndelta decode --list batch/items.txt`. Because `batch/ch*-v2.md` already exist in this local directory, pass `-f` to allow overwriting them:
 
-    ```bash
-    ndelta decode -f --list batch/items.txt
-    ```
+```bash
+ndelta decode -f --list batch/items.txt
+```
 
-    !!! output
-        ![Terminal output: decoded 3 items](../assets/terminal/batch-decode.png)
+!!! output
+    ![Terminal output: decoded 3 items](../assets/terminal/batch-decode-light.png){ .light-only }
+    ![Terminal output: decoded 3 items](../assets/terminal/batch-decode-dark.png){ .dark-only }
 
-    !!! warning
-        Running `ndelta decode -f --list` on the same manifest overwrites the `NEW` paths listed in column 2 (or `"new"`). To keep originals untouched when verifying locally, point column 2 to fresh output paths in a separate manifest.
+!!! warning "Overwrites in local round trips"
+    Running `ndelta decode -f --list` against the same manifest replaces the `NEW` files in column 2 (or `"new"` in JSON). To keep originals untouched while testing locally, point column 2 to fresh output paths in a separate manifest.
 
-    ```mermaid
-    flowchart LR
-        A["item 1: ch1.nd"] --> B["item 2: ch1-v3.nd\n(waits for ch1.nd)"]
-        C["item 3: ch2.nd\n(runs in parallel)"]
-    ```
+## 2. Histories and chained items with JSON
 
-    - Refuses to overwrite existing outputs unless `-f` / `--force` is passed.
-    - Independent items run in parallel; chained items where a later entry reads an earlier entry's output wait automatically.
-    - All valid items run; failures skip writing that item's output, print to stderr, and exit `1` at the end.
+When a batch includes multi-version histories, earlier `-d` deltas, or filenames containing tabs, use JSONL (one object per line, which can also be mixed with TSV lines) or a JSON array. Add a third chapter-1 version and write `batch/manifest.jsonl`:
 
-    Use `--threads N` to cap workers, `--json` for structured output, or `--max-output SIZE --max-memory SIZE` for untrusted inputs; see [CLI reference](../reference/cli.md#batch-list-format) for manifest rules and option details.
+```bash
+printf 'v3 chapter 1\n' > batch/ch1-v3.md
+cat <<'EOF' > batch/manifest.jsonl
+{"base": "batch/ch1-v1.md", "new": "batch/ch1-v2.md", "delta": "batch/ch1.nd"}
+{"earlier": ["batch/ch1-v1.md", {"delta": "batch/ch1.nd"}], "new": "batch/ch1-v3.md", "delta": "batch/ch1-v3.nd"}
+{"base": "batch/ch2-v1.md", "new": "batch/ch2-v2.md", "delta": "batch/ch2.nd"}
+EOF
 
-=== "Rust"
-    Keep one `Decoder` per thread and reuse a `Vec<u8>` with `decode_into`:
+ndelta encode -f --list batch/manifest.jsonl
+```
 
-    ```rust
-    use ndelta::{DecodeOptions, Decoder};
+`ndelta` inspects every item's inputs and outputs before starting workers. Independent items run in parallel across all cores, while any item that reads an earlier item's output waits automatically for its producer to finish (for `encode --list` above, item 2 waits for `ch1.nd`; on `decode --list`, `ch1.nd` is already an input on disk):
 
-    let items: Vec<(&[u8], &[u8])> = load_pairs();
-    let mut decoder = Decoder::new();
-    let mut out = Vec::new();
-    let opts = DecodeOptions::new().max_output(10 << 20).max_memory(Some(64 << 20));
+```mermaid
+flowchart LR
+    A["encode item 1: ch1.nd"] --> B["encode item 2: ch1-v3.nd\n(waits for ch1.nd)"]
+    C["encode item 3: ch2.nd\n(runs in parallel)"]
+```
 
-    for (base, delta) in items {
-        decoder.decode_into(base, delta, opts, &mut out)?;
-        process(&out);
-    }
-    ```
+If a producer fails, its dependents are skipped rather than reading stale files. Every other item still runs, failures print to stderr (or collect under `failed` with `--json`), and the process exits `1` at the end.
 
-    `Encoder::new()` and `encode_into` work the same way; see [Rust API reference](../reference/rust-api.md#encoder-and-decoder).
+Useful flags for production batches: `--threads N` to cap workers, `--json` for structured reporting, and `--max-output SIZE --max-memory SIZE` for untrusted inputs. See [Batch list format](../reference/cli.md#batch-list-format) for full schema and path rules.
+
+## 3. Reuse a `Decoder` or `Encoder` in Rust
+
+In Rust, keep one `Decoder` (or `Encoder`) per thread and pass a reusable `Vec<u8>` to `decode_into` / `encode_into`. Model tables and scratch buffers stay warm across calls without reallocating:
+
+```rust title="src/main.rs"
+use ndelta::{DecodeOptions, Decoder};
+
+let items: Vec<(&[u8], &[u8])> = load_pairs();
+let mut decoder = Decoder::new(); // (1)!
+let mut out = Vec::new();
+let opts = DecodeOptions::new().max_output(10 << 20).max_memory(Some(64 << 20));
+
+for (base, delta) in items {
+    decoder.decode_into(base, delta, opts, &mut out)?; // (2)!
+    process(&out);
+}
+```
+
+1. Keeps level 4-6 model tables and scratch allocations alive between items.
+2. Replaces `out` while reusing its allocated capacity; clears `out` on error.
+
+`Encoder::new()` and `encode_into` follow the same pattern. See [Encoder and Decoder](../reference/rust-api.md#encoder-and-decoder).

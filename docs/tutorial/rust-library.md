@@ -102,7 +102,8 @@ cargo run --quiet
 ```
 
 !!! output
-    ![Terminal output of cargo run --quiet: delta: 16 bytes (rebuilt 414 bytes, identical)](../assets/terminal/rust-step2.png)
+    ![Terminal output of cargo run --quiet: delta: 16 bytes (rebuilt 414 bytes, identical)](../assets/terminal/rust-step2-light.png){ .light-only }
+    ![Terminal output of cargo run --quiet: delta: 16 bytes (rebuilt 414 bytes, identical)](../assets/terminal/rust-step2-dark.png){ .dark-only }
 
 ## 3. Add options, inspect metadata, and cap output and memory
 
@@ -149,7 +150,8 @@ Update `src/main.rs` to attach a 4-byte integrity check (5 bytes with tag), insp
 Run `cargo run --quiet`:
 
 !!! output
-    ![Terminal output of cargo run --quiet: checked delta: 21 bytes, rebuilds 414 bytes](../assets/terminal/rust-step3.png)
+    ![Terminal output of cargo run --quiet: checked delta: 21 bytes, rebuilds 414 bytes](../assets/terminal/rust-step3-light.png){ .light-only }
+    ![Terminal output of cargo run --quiet: checked delta: 21 bytes, rebuilds 414 bytes](../assets/terminal/rust-step3-dark.png){ .dark-only }
 
 ## 4. Handle decode errors
 
@@ -218,7 +220,8 @@ Import `Error` and check `Error::Mismatch` (wrong base) and `Error::TooLarge` (o
 Run `cargo run --quiet`:
 
 !!! output
-    ![Terminal output of cargo run --quiet showing checked delta: 21 bytes, wrong base: Mismatch, and tiny cap: TooLarge](../assets/terminal/rust-step4.png)
+    ![Terminal output of cargo run --quiet showing checked delta: 21 bytes, wrong base: Mismatch, and tiny cap: TooLarge](../assets/terminal/rust-step4-light.png){ .light-only }
+    ![Terminal output of cargo run --quiet showing checked delta: 21 bytes, wrong base: Mismatch, and tiny cap: TooLarge](../assets/terminal/rust-step4-dark.png){ .dark-only }
 
 `ndelta::Error` is `#[non_exhaustive]`; include a wildcard arm.
 
@@ -313,6 +316,5 @@ Import `Decoder` and reuse one instance plus output buffer across multiple delta
 Run `cargo run --quiet`:
 
 !!! output
-    ![Terminal output of cargo run --quiet showing checked delta, Mismatch, TooLarge, and decoded 2 deltas with one Decoder](../assets/terminal/rust-step5.png)
-
-Next: [Delta-compress a version history](./histories.md) or the [Rust API reference](../reference/rust-api.md).
+    ![Terminal output of cargo run --quiet showing checked delta, Mismatch, TooLarge, and decoded 2 deltas with one Decoder](../assets/terminal/rust-step5-light.png){ .light-only }
+    ![Terminal output of cargo run --quiet showing checked delta, Mismatch, TooLarge, and decoded 2 deltas with one Decoder](../assets/terminal/rust-step5-dark.png){ .dark-only }

@@ -38,7 +38,7 @@ flowchart LR
 
 ## 1. Create a four-version history
 
-Start with four versions of an operations handbook (`v1.md`–`v4.md`). `v2.md` edits two lines, `v3.md` replaces the runbooks with a postmortem template, and `v4.md` restores the runbooks below the template:
+Start with four versions of an operations handbook (`v1.md` to `v4.md`). `v2.md` edits two lines, `v3.md` replaces the runbooks with a postmortem template, and `v4.md` restores the runbooks below the template:
 
 === "v1 → v2"
     !!! diff "v1.md → v2.md"
@@ -185,7 +185,7 @@ Start with four versions of an operations handbook (`v1.md`–`v4.md`). `v2.md` 
         2. Apply the rollback and watch error rates for 10 minutes.
         ```
 
-??? note "Create v1.md–v4.md"
+??? note "Create v1.md to v4.md"
     ```bash
     mkdir history-demo && cd history-demo
 
@@ -299,7 +299,8 @@ ndelta encode v1.md -d v2.nd -d v3.nd v4.md -o v4-history.nd
 ```
 
 !!! output
-    ![Terminal output encoding v2.nd (8 B), v3.nd (135 B), and v4-history.nd (12 B, 1.3% of 907 B)](../assets/terminal/histories-encode.png)
+    ![Terminal output encoding v2.nd (8 B), v3.nd (135 B), and v4-history.nd (12 B, 1.3% of 907 B)](../assets/terminal/histories-encode-light.png){ .light-only }
+    ![Terminal output encoding v2.nd (8 B), v3.nd (135 B), and v4-history.nd (12 B, 1.3% of 907 B)](../assets/terminal/histories-encode-dark.png){ .dark-only }
 
 Compare against encoding from `v3.md` alone:
 
@@ -308,16 +309,18 @@ ndelta encode v3.md v4.md -o v4-single.nd
 ```
 
 !!! output
-    ![Terminal output: wrote v4-single.nd: 248 B (27.3% of 907 B)](../assets/terminal/histories-single.png)
+    ![Terminal output: wrote v4-single.nd: 248 B (27.3% of 907 B)](../assets/terminal/histories-single-light.png){ .light-only }
+    ![Terminal output: wrote v4-single.nd: 248 B (27.3% of 907 B)](../assets/terminal/histories-single-dark.png){ .dark-only }
 
-`ndelta` reuses `v3.md` for the template and `v2.md` for the runbooks. Because `ndelta info` reads headers only by default, you can pass `/dev/null` as a placeholder base solely to inspect `requires` before fetching earlier versions from storage (for an exact rebuilt size and integrity check, pass `--decode` with the real history):
+`ndelta` reuses `v3.md` for the template and `v2.md` for the runbooks. Inspect `v4-history.nd` directly (without needing any earlier versions) to see how many versions a decoder must fetch (pass `--decode` with the real history for an exact rebuilt size and integrity check):
 
 ```bash
-ndelta info /dev/null v4-history.nd
+ndelta info v4-history.nd
 ```
 
 !!! output
-    ![Terminal output of ndelta info /dev/null v4-history.nd showing delta 12 B, format history, fast copies and literals, requires 2 earlier versions](../assets/terminal/histories-info.png)
+    ![Terminal output of ndelta info v4-history.nd showing delta 12 B, format history, fast copies and literals, requires 2 earlier versions](../assets/terminal/histories-info-light.png){ .light-only }
+    ![Terminal output of ndelta info v4-history.nd showing delta 12 B, format history, fast copies and literals, requires 2 earlier versions](../assets/terminal/histories-info-dark.png){ .dark-only }
 
 An exact revert to `v1.md` encodes in 1 byte:
 
@@ -326,7 +329,8 @@ ndelta encode v1.md -d v2.nd -d v3.nd -d v4-history.nd v1.md -o v5-revert.nd
 ```
 
 !!! output
-    ![Terminal output: wrote v5-revert.nd: 1 B (0.17% of 577 B)](../assets/terminal/histories-revert.png)
+    ![Terminal output: wrote v5-revert.nd: 1 B (0.17% of 577 B)](../assets/terminal/histories-revert-light.png){ .light-only }
+    ![Terminal output: wrote v5-revert.nd: 1 B (0.17% of 577 B)](../assets/terminal/histories-revert-dark.png){ .dark-only }
 
 ## 3. Decode a history delta (CLI)
 
@@ -338,7 +342,8 @@ cmp v4.md v4-rebuilt.md && echo "identical"
 ```
 
 !!! output
-    ![Terminal output: wrote v4-rebuilt.md: 907 B from 12 B delta, followed by identical from cmp](../assets/terminal/histories-decode.png)
+    ![Terminal output: wrote v4-rebuilt.md: 907 B from 12 B delta, followed by identical from cmp](../assets/terminal/histories-decode-light.png){ .light-only }
+    ![Terminal output: wrote v4-rebuilt.md: 907 B from 12 B delta, followed by identical from cmp](../assets/terminal/histories-decode-dark.png){ .dark-only }
 
 Passing too few versions reports the required count:
 
@@ -347,7 +352,8 @@ ndelta decode v3.md v4-history.nd -o v4-fail.md
 ```
 
 !!! output "Expected error" { type=warning }
-    ![Terminal error output: 'v4-history.nd' requires 2 earlier versions (oldest first)](../assets/terminal/histories-missing-err.png)
+    ![Terminal error output: 'v4-history.nd' requires 2 earlier versions (oldest first)](../assets/terminal/histories-missing-err-light.png){ .light-only }
+    ![Terminal error output: 'v4-history.nd' requires 2 earlier versions (oldest first)](../assets/terminal/histories-missing-err-dark.png){ .dark-only }
 
 ## 4. Stream a history in Rust with `Chain`
 
@@ -394,7 +400,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 4. One-shot random-access decode against a stored slice without constructing a `Chain`.
 
 !!! output
-    ![Terminal output of cargo run --quiet showing v1–v4 delta sizes (269, 8, 135, 12 bytes), 4 versions rebuilt identically, and Chain::after matching 12-byte v4 delta](../assets/terminal/histories-rust.png)
+    ![Terminal output of cargo run --quiet showing v1 to v4 delta sizes (269, 8, 135, 12 bytes), 4 versions rebuilt identically, and Chain::after matching 12-byte v4 delta](../assets/terminal/histories-rust-light.png){ .light-only }
+    ![Terminal output of cargo run --quiet showing v1 to v4 delta sizes (269, 8, 135, 12 bytes), 4 versions rebuilt identically, and Chain::after matching 12-byte v4 delta](../assets/terminal/histories-rust-dark.png){ .dark-only }
 
 In a long-lived history, save periodic full snapshots (`Version::Data`) and pass only the slice from the nearest snapshot; `Chain::after` rebuilds the retained versions once.
 

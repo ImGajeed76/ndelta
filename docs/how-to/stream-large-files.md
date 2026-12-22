@@ -26,60 +26,67 @@ docolin:
 
 # Stream large files with bounded memory
 
-Stream large files window by window instead of holding `NEW` in RAM (defaults: 8 MiB segments, 2 GiB base window; files under 16 MiB encode in memory—all tunable in [Limits](../reference/limits.md)).
+By default, `ndelta encode` reads `NEW` into memory and builds a full match index over `BASE` (the CLI memory-maps large regular `BASE` files on 64-bit platforms, while small files, pipes, and 32-bit targets are read into RAM). That is fast for megabyte-sized files, but multi-gigabyte disk images, database dumps, or log archives can quickly exhaust memory.
 
-=== "CLI"
-    On 64-bit Unix and Windows, the CLI memory-maps large regular `BASE` files automatically (small files, pipes, and 32-bit targets are read into memory). Generate a ~17.9 MiB log pair (above the 16 MiB default streaming threshold) and encode with `--stream`:
+Streaming mode reads `NEW` in **8 MiB segments** and indexes bases larger than **2 GiB** one window at a time, keeping memory bounded while still finding matches across the base. Any file shorter than two segments (**16 MiB** by default) automatically encodes in memory instead, so `--stream` is safe to turn on for mixed workloads.
 
-    ```bash
-    seq -f '2026-11-01T12:00:00Z INFO request=%07g status=200 latency_ms=14' 1 280000 \
-      > events-v1.log
-    sed '140000s/status=200 latency_ms=14/status=503 latency_ms=912/' \
-      events-v1.log > events-v2.log
+## 1. Stream from the CLI
 
-    ndelta encode --stream events-v1.log events-v2.log -o events-stream.nd
-    ```
+Generate a ~17.9 MiB log pair (above the 16 MiB streaming threshold) and encode it with `--stream`:
 
-    !!! output
-        ![Terminal output: wrote events-stream.nd: 35 B (0.00019% of 17.9 MiB)](../assets/terminal/stream-encode.png)
+```bash
+seq -f '2026-11-01T12:00:00Z INFO request=%07g status=200 latency_ms=14' 1 280000 \
+  > events-v1.log
+sed '140000s/status=200 latency_ms=14/status=503 latency_ms=912/' \
+  events-v1.log > events-v2.log
 
-    `ndelta decode` streams by default:
+ndelta encode --stream events-v1.log events-v2.log -o events-stream.nd
+```
 
-    ```bash
-    ndelta decode events-v1.log events-stream.nd -o events-rebuilt.log
-    cmp events-v2.log events-rebuilt.log && echo "identical"
-    ```
+!!! output
+    ![Terminal output: wrote events-stream.nd: 35 B (0.00019% of 17.9 MiB)](../assets/terminal/stream-encode-light.png){ .light-only }
+    ![Terminal output: wrote events-stream.nd: 35 B (0.00019% of 17.9 MiB)](../assets/terminal/stream-encode-dark.png){ .dark-only }
 
-    !!! output
-        ![Terminal output: wrote events-rebuilt.log: 17.9 MiB from 35 B delta, followed by identical from cmp](../assets/terminal/stream-decode.png)
+`ndelta decode` already streams by default, so decoding needs no extra flag:
 
-    See [`--stream` in the CLI reference](../reference/cli.md#ndelta-encode) for constraints (file-only `NEW`, single `BASE`, disabled layers) and [Limits](../reference/limits.md) to tune segment and window sizes.
+```bash
+ndelta decode events-v1.log events-stream.nd -o events-rebuilt.log
+cmp events-v2.log events-rebuilt.log && echo "identical"
+```
 
-=== "Rust"
-    Requires the default `std` feature. Pass `base` as `&[u8]` (memory-map it if it exceeds RAM):
+!!! output
+    ![Terminal output: wrote events-rebuilt.log: 17.9 MiB from 35 B delta, followed by identical from cmp](../assets/terminal/stream-decode-light.png){ .light-only }
+    ![Terminal output: wrote events-rebuilt.log: 17.9 MiB from 35 B delta, followed by identical from cmp](../assets/terminal/stream-decode-dark.png){ .dark-only }
 
-    ```rust
-    use std::fs::File;
-    use std::io::{BufReader, BufWriter, Write};
-    use ndelta::{DecodeOptions, Options};
+## 2. Stream from Rust
 
-    let base = std::fs::read("events-v1.log")?;
-    let new_file = File::open("events-v2.log")?;
-    let new_len = new_file.metadata()?.len(); // (1)!
+Requires the default `std` feature. Pass `base` as `&[u8]` (memory-map it if it exceeds RAM) and stream `new` and `delta` through standard `Read` / `Write` handles:
 
-    let mut delta = BufWriter::new(File::create("events-stream.nd")?);
-    ndelta::encode_stream(&base, BufReader::new(new_file), new_len, &mut delta, Options::level(3))?; // (2)!
-    delta.flush()?;
+```rust title="src/main.rs"
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Write};
+use ndelta::{DecodeOptions, Options};
 
-    let delta_in = BufReader::new(File::open("events-stream.nd")?);
-    let mut rebuilt = BufWriter::new(File::create("events-rebuilt.log")?);
-    ndelta::decode_stream(&base, delta_in, &mut rebuilt, DecodeOptions::new())?; // (3)!
-    rebuilt.flush()?;
-    ```
+let base = std::fs::read("events-v1.log")?;
+let new_file = File::open("events-v2.log")?;
+let new_len = new_file.metadata()?.len(); // (1)!
 
-    1. `encode_stream` requires the exact byte length of `new` up front (`UnexpectedEof` if the reader ends early).
-    2. Streams `new` in 8 MiB segments (default) without loading it into RAM; files shorter than 16 MiB encode in memory automatically.
-    3. Interoperates with in-memory `encode` and `decode`; use `decode_stream_mut` to avoid copying `base` for filtered deltas.
+let mut delta = BufWriter::new(File::create("events-stream.nd")?);
+ndelta::encode_stream(&base, BufReader::new(new_file), new_len, &mut delta, Options::level(3))?; // (2)!
+delta.flush()?;
 
-    - Interoperates with in-memory `encode` and `decode`.
-    - See [Rust API reference](../reference/rust-api.md#streaming-functions-std-feature) for `decode_stream_mut` and errors, and [Limits](../reference/limits.md) for `stream_segment_log`, `stream_window`, and `DecodeOptions::stream_ahead`.
+let delta_in = BufReader::new(File::open("events-stream.nd")?);
+let mut rebuilt = BufWriter::new(File::create("events-rebuilt.log")?);
+ndelta::decode_stream(&base, delta_in, &mut rebuilt, DecodeOptions::new())?; // (3)!
+rebuilt.flush()?;
+```
+
+1. `encode_stream` requires the exact byte length of `new` up front (`UnexpectedEof` if the reader ends early).
+2. Streams `new` in 8 MiB segments (default) without loading it into RAM; files shorter than 16 MiB encode in memory automatically.
+3. Interoperates with in-memory `encode` and `decode`; use `decode_stream_mut` to avoid copying `base` for filtered deltas.
+
+## Trade-offs to keep in mind
+
+- **Regular file `NEW`, single `BASE`:** `--stream` needs the exact length of `NEW` up front, so `NEW` cannot be stdin (`-`) or a pipe, and multi-version histories are not supported in streaming mode.
+- **Whole-file layers skipped above 16 MiB:** Once streaming kicks in, whole-file executable filters and non-zip container layers are skipped (changed zip entries up to `archive-max-plain` still expand from `-2`). Deltas on huge executables or `.tar.gz` archives can therefore be larger than in-memory encodes.
+- **Tunable defaults:** Segment size (`stream-segment-log`, default 8 MiB), base window (`stream-window`, default 2 GiB), and Rust decode read-ahead (`DecodeOptions::stream_ahead`, default 64 MiB) are all configurable in [Limits](../reference/limits.md). See also [Streaming functions](../reference/rust-api.md#streaming-functions-std-feature).

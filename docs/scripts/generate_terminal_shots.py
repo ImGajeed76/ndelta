@@ -49,21 +49,35 @@ LOCK_PATH = OUT_DIR / "shots.lock.json"
 
 # Visual & geometry constants (included in the lock config hash).
 RENDER_CONFIG = {
-    "version": 2,
+    "version": 4,
     "cols": 84,
     "rows_capture": 40,
     "font": "DejaVu Sans Mono",
     "font_size": 12,
     "internal_border": 16,
     "pad_y": 16,
-    "bg": "#16181d",
-    "fg": "#e6eaf0",
-    "palette": [
-        "#16181d", "#f7768e", "#9ece6a", "#e0af68",
-        "#7aa2f7", "#bb9af7", "#7dcfff", "#c0caf5",
-        "#565f89", "#ff7a93", "#b9f27c", "#ff9e64",
-        "#7da6ff", "#bb9af7", "#0db9d7", "#ffffff",
-    ],
+    "themes": {
+        "dark": {
+            "bg": "#16181d",
+            "fg": "#e6eaf0",
+            "palette": [
+                "#16181d", "#f7768e", "#9ece6a", "#e0af68",
+                "#7aa2f7", "#bb9af7", "#7dcfff", "#c0caf5",
+                "#565f89", "#ff7a93", "#b9f27c", "#ff9e64",
+                "#7da6ff", "#bb9af7", "#0db9d7", "#ffffff",
+            ],
+        },
+        "light": {
+            "bg": "#f6f8fa",
+            "fg": "#24292f",
+            "palette": [
+                "#24292f", "#cf222e", "#1a7f37", "#9a6700",
+                "#0969da", "#8250df", "#1b7c83", "#57606a",
+                "#57606a", "#a40e26", "#2da44e", "#bf8700",
+                "#218bff", "#a475f9", "#3192aa", "#8c959f",
+            ],
+        },
+    },
 }
 
 PROMPT = "\x1b[1;34m$\x1b[0m"
@@ -252,14 +266,29 @@ def config_hash() -> str:
     return hashlib.sha256(payload).hexdigest()[:16]
 
 
-def render_ansi_in_xterm(ansi_transcript: str, out_png: Path, work_dir: Path, display: str) -> tuple[int, int]:
+def render_ansi_in_xterm(
+    ansi_transcript: str,
+    out_png: Path,
+    theme_name: str,
+    work_dir: Path,
+    display: str,
+) -> tuple[int, int]:
     """Render an ANSI transcript inside a real xterm under Xvfb and save optimized PNG."""
+    theme = RENDER_CONFIG["themes"][theme_name]
     transcript_file = work_dir / f".transcript-{out_png.stem}.txt"
     done_flag = work_dir / f".done-{out_png.stem}"
     runner = work_dir / f".run-{out_png.stem}.sh"
     raw_png = work_dir / f".raw-{out_png.stem}.png"
 
-    transcript_file.write_text(ansi_transcript, encoding="utf-8")
+    # xterm dims SGR 2 toward black, which barely softens dark text on a light
+    # background; map SGR 2 to color8 (muted gray) on light theme to match modern
+    # light-mode terminals (Ghostty, iTerm2, Kitty, VS Code).
+    rendered_text = (
+        ansi_transcript.replace("\x1b[2m", "\x1b[90m")
+        if theme_name == "light"
+        else ansi_transcript
+    )
+    transcript_file.write_text(rendered_text, encoding="utf-8")
     if done_flag.exists():
         done_flag.unlink()
     if raw_png.exists():
@@ -283,14 +312,14 @@ sleep 30
         "-geometry", f"{cols}x{rows}+0+0",
         "-fa", RENDER_CONFIG["font"],
         "-fs", str(RENDER_CONFIG["font_size"]),
-        "-bg", RENDER_CONFIG["bg"],
-        "-fg", RENDER_CONFIG["fg"],
+        "-bg", theme["bg"],
+        "-fg", theme["fg"],
         "-xrm", f"XTerm*internalBorder: {RENDER_CONFIG['internal_border']}",
         "-xrm", "XTerm*cursorBlink: false",
-        "-xrm", f"XTerm*cursorColor: {RENDER_CONFIG['bg']}",
+        "-xrm", f"XTerm*cursorColor: {theme['bg']}",
         "+sb",
     ]
-    for i, color in enumerate(RENDER_CONFIG["palette"]):
+    for i, color in enumerate(theme["palette"]):
         cmd += ["-xrm", f"XTerm*color{i}: {color}"]
     cmd += ["-e", "bash", str(runner)]
 
@@ -327,7 +356,7 @@ sleep 30
 
     # Auto-trim height while preserving the exact consistent terminal width.
     img = Image.open(raw_png).convert("RGB")
-    bg_hex = RENDER_CONFIG["bg"].lstrip("#")
+    bg_hex = theme["bg"].lstrip("#")
     bg_rgb = tuple(int(bg_hex[i : i + 2], 16) for i in (0, 2, 4))
     w, h = img.size
     pixels = img.load()
@@ -347,7 +376,7 @@ sleep 30
     crop_h = min(h, max(bottom + 1 + pad_y, pad_y * 2 + 20))
     cropped = img.crop((0, 0, w, crop_h))
 
-    # Optimize PNG size cleanly: quantize to 256-color adaptive palette (crisp text, ~3-12 KB).
+    # Optimize PNG size cleanly: quantize to 256-color adaptive palette (crisp text, ~3-15 KiB).
     pal = cropped.quantize(colors=256, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
     out_png.parent.mkdir(parents=True, exist_ok=True)
     pal.save(out_png, format="PNG", optimize=True, compress_level=9)
@@ -369,7 +398,7 @@ def prepare_fixtures(work: Path) -> None:
     (hb / "v3.md").write_text(HIST_V3, encoding="utf-8")
     (hb / "v4.md").write_text(HIST_V4, encoding="utf-8")
 
-    # 3. Gzipped log files (choose-a-level + trim-binary-size) — exact `gzip -n` output
+    # 3. Gzipped log files (choose-a-level + trim-binary-size), exact `gzip -n` output
     gb = work / "gzip"
     gb.mkdir(parents=True, exist_ok=True)
     lines = [
@@ -630,7 +659,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 def build_specs() -> list[ShotSpec]:
     return [
-        # Landing page (index.md) — uses fresh copies so quickstart doesn't collide
+        # Landing page (index.md): uses fresh copies so quickstart doesn't collide
         ShotSpec(
             "index-cli.png",
             [
@@ -738,8 +767,8 @@ def build_specs() -> list[ShotSpec]:
             "histories-info.png",
             [
                 (
-                    "ndelta info /dev/null v4-history.nd",
-                    "ndelta info /dev/null v4-history.nd",
+                    "ndelta info v4-history.nd",
+                    "ndelta info v4-history.nd",
                     0,
                 ),
             ],
@@ -817,8 +846,13 @@ def build_specs() -> list[ShotSpec]:
                     0,
                 ),
                 (
-                    "ndelta decode handbook-v2.md v2-checked.nd -o bad.md",
-                    "ndelta decode handbook-v2.md v2-checked.nd -o bad.md",
+                    "printf '\\x00' | dd of=v2-checked.nd bs=1 seek=20 count=1 conv=notrunc 2>/dev/null",
+                    "printf '\\x00' | dd of=v2-checked.nd bs=1 seek=20 count=1 conv=notrunc 2>/dev/null",
+                    0,
+                ),
+                (
+                    "ndelta decode handbook-v1.md v2-checked.nd -o bad.md",
+                    "ndelta decode handbook-v1.md v2-checked.nd -o bad.md",
                     1,
                 ),
             ],
@@ -1005,30 +1039,34 @@ def main() -> int:
                         f"error: shot {spec.name} command failed (rc={rc}, expected {expected_rc}):\n"
                         f"  cmd: {shell_cmd}\n  out:\n{out}"
                     )
-                parts.append(f"{PROMPT} {display_cmd}\n{out.rstrip(chr(10))}\n")
+                out_clean = out.rstrip("\n")
+                parts.append(f"{PROMPT} {display_cmd}\n{out_clean}\n" if out_clean else f"{PROMPT} {display_cmd}\n")
             # Separate consecutive commands with one blank row so multi-command shots stay readable.
             transcript = "\n".join(parts)
             sem_hash = hashlib.sha256(semantic_normalize(transcript).encode("utf-8")).hexdigest()[:16]
             transcripts[spec.name] = (transcript, sem_hash)
 
-        to_render: list[str] = []
+        to_render: list[tuple[str, str]] = []  # (spec_name, theme)
         for spec in specs:
-            out_png = OUT_DIR / spec.name
+            stem = Path(spec.name).stem
             _, sem_hash = transcripts[spec.name]
-            unchanged = (
-                not args.force
-                and out_png.is_file()
-                and prev_cfg == cfg_hash
-                and prev_shots.get(spec.name) == sem_hash
-            )
-            if not unchanged:
-                to_render.append(spec.name)
+            for theme_name in ("light", "dark"):
+                out_png = OUT_DIR / f"{stem}-{theme_name}.png"
+                unchanged = (
+                    not args.force
+                    and out_png.is_file()
+                    and prev_cfg == cfg_hash
+                    and prev_shots.get(spec.name) == sem_hash
+                )
+                if not unchanged:
+                    to_render.append((spec.name, theme_name))
 
         if args.check:
             if to_render:
-                print("Stale or missing terminal screenshots:", ", ".join(to_render), file=sys.stderr)
+                names = [f"{Path(n).stem}-{t}.png" for n, t in to_render]
+                print("Stale or missing terminal screenshots:", ", ".join(names), file=sys.stderr)
                 return 1
-            print(f"All {len(specs)} terminal screenshots are up to date.")
+            print(f"All {len(specs) * 2} terminal screenshots ({len(specs)} light/dark pairs) are up to date.")
             return 0
 
         if to_render:
@@ -1040,12 +1078,13 @@ def main() -> int:
             )
             try:
                 time.sleep(0.4)
-                for name in to_render:
+                for name, theme_name in to_render:
                     transcript, _ = transcripts[name]
-                    out_png = OUT_DIR / name
-                    w, h = render_ansi_in_xterm(transcript, out_png, work, display)
+                    stem = Path(name).stem
+                    out_png = OUT_DIR / f"{stem}-{theme_name}.png"
+                    w, h = render_ansi_in_xterm(transcript, out_png, theme_name, work, display)
                     kb = out_png.stat().st_size / 1024.0
-                    print(f"rendered {name:28s} {w}x{h:<4d}  {kb:5.1f} KiB")
+                    print(f"rendered {out_png.name:34s} {w}x{h:<4d}  {kb:5.1f} KiB")
             finally:
                 xvfb.terminate()
                 try:
@@ -1054,7 +1093,7 @@ def main() -> int:
                     xvfb.kill()
                     xvfb.wait()
         else:
-            print(f"All {len(specs)} terminal screenshots unchanged (byte-identical).")
+            print(f"All {len(specs) * 2} terminal screenshots unchanged (byte-identical).")
 
         new_lock = {
             "config_hash": cfg_hash,

@@ -40,16 +40,17 @@ All items are exported at the crate root (`ndelta::*`). Pure Rust (1.92+, editio
 | `decode_with` | `fn decode_with<B: Base + ?Sized>(base: &B, delta: &[u8], options: DecodeOptions) -> Result<Vec<u8>, Error>` | Rebuild `new` with `options`. |
 | `decoded_len` | `fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error>` | Rebuilt byte length from headers without decoding; `Error::NeedsEarlier` for multi-version deltas. |
 | `inspect` | `fn inspect(base_len: usize, delta: &[u8]) -> Result<Info, Error>` | Header-only metadata report ([`Info`](#info)): rebuilt length (if known without decoding), `versions_needed`, `checked`, and outer `features`. |
+| `inspect_delta` | `fn inspect_delta(delta: &[u8]) -> Result<Info, Error>` | Like `inspect`, without needing `base_len`: `output_len` is `Some` when recorded in the header (containers, DEX/class container remaps, fonts, base64, standalone zstd, or Mach-O/call-site filters wrapping one of those) and `None` otherwise. Because format version 1 has no magic header, arbitrary bytes may parse as a splice without `base_len`, so `Ok` does not prove a file is a valid delta for a given base. |
 | `history_window` | `const fn history_window(options: Options) -> usize` | Recent versions `encode_with` can inspect (`usize::MAX` by default, or `n + 1` with `Options::history_window(Some(n))`); encoding is also bounded by `Options::history_bytes`, and omitting older whole versions leaves output unchanged. |
 
 ### `Info`
 
-Returned by `ndelta::inspect(base_len, delta)`. `#[non_exhaustive]`, `Clone`, `Debug`, `PartialEq`, `Eq`:
+Returned by `ndelta::inspect(base_len, delta)` and `ndelta::inspect_delta(delta)`. `#[non_exhaustive]`, `Clone`, `Debug`, `PartialEq`, `Eq`:
 
 ```rust
 #[non_exhaustive]
 pub struct Info {
-    pub output_len: Option<usize>,       // None if history is needed or build lacks a feature
+    pub output_len: Option<usize>,       // None if history is needed, build lacks a feature, or base_len was omitted on a base-relative delta
     pub versions_needed: usize,          // 1 for single-base, N for history deltas
     pub checked: bool,                   // true if delta carries a 4-byte integrity checksum (5 bytes with tag)
     pub features: Vec<&'static str>,     // outer header Cargo features required (outermost first)
@@ -73,8 +74,8 @@ Types `io::Read`, `io::Write`, and `io::Result` are from `std::io`.
 `Copy`, `Clone`, `Debug`, `PartialEq`, `Eq`, `Default` (`Options::new()`, level 3).
 
 - `pub const MAX_LEVEL: u8 = 6`
-- `pub const fn new() -> Self` — Default options (`Options::level(3)`).
-- `pub const fn level(level: u8) -> Self` — Levels `0`..=`6` (`> 6` clamps to `6`).
+- `pub const fn new() -> Self`: Default options (`Options::level(3)`).
+- `pub const fn level(level: u8) -> Self`: Levels `0`..=`6` (`> 6` clamps to `6`).
 
 Every builder method has signature `pub const fn <name>(self, value: <T>) -> Self`. Feature toggles permit or suppress optional layers; features omitted at compile time are skipped during encoding. The layer switches marked *level* are decided by the level unless set: `true` then turns the layer on at any level, `false` off at every level.
 
@@ -86,22 +87,22 @@ Every builder method has signature `pub const fn <name>(self, value: <T>) -> Sel
 | `history_bytes(Option<usize>)` | `Some(1 << 30)` (1 GiB) | Max total bytes of earlier versions considered besides the one before, nearest first (`Some(0)`: only the one before; `None`: unlimited). Bounds encode memory; also caps `Chain` retention. |
 | `history_refs(Option<usize>)` | `Some(7)` | Max earlier versions a delta may name besides the one before (`Some(0)`: none; `None`: unlimited). Bounds joined-encode cost and per-copy overhead. |
 | `limits(Limits)` | `Limits::new()` | Encoder size and memory limits (see [`Limits`](#limits-limit-and-limiterror)), passed by value. |
-| `search_depth(u8)` | `1` | Parser searches this many times as far (`1`–`16`, clamped): more index ways and suffix-array candidates, longer matches before stopping; encodes up to that many times as long, decodes as fast. |
-| `max_slowdown(Option<u16>)` | `-1`–`-3`: `125`, `-4`: `150`, `-5`: `400`, `-6`: `1000` | Cap on modelled decoding time, percent of the fastest candidate (`>= 100`, clamped; `None`: no cap). Levels 1–3 still price slower codings against size; for size first at any decode cost, use level 5 or 6 with `None`. Does not limit archive expansion, the font layer, or level 6 binary context mixing. Passing a level's default leaves output unchanged. |
+| `search_depth(u8)` | `1` | Parser searches this many times as far (`1`-`16`, clamped): more index ways and suffix-array candidates, longer matches before stopping; encodes up to that many times as long, decodes as fast. |
+| `max_slowdown(Option<u16>)` | `-1` to `-3`: `125`, `-4`: `150`, `-5`: `400`, `-6`: `1000` | Cap on modelled decoding time, percent of the fastest candidate (`>= 100`, clamped; `None`: no cap). Levels 1-3 still price slower codings against size; for size first at any decode cost, use level 5 or 6 with `None`. Does not limit archive expansion, the font layer, or level 6 binary context mixing. Passing a level's default leaves output unchanged. |
 | `big_streams(bool)` | `false` | Container streams up to 4 GiB of plain text, 4 GiB in all (else 256 MiB and 1 GiB; 32-bit stays 256 MiB); more memory when encoding and decoding. Bypasses `Limits::archive_stream_from`. |
 | `containers(bool)` | *level*: from level 2 (executables from 3) | Gzip, zip, PNG, PDF stream expansion (`containers` feature); `true` works from level 1 (level 0 writes raw operations only). |
 | `corrections(bool)` | `true` | Permit non-zlib deflate rebuild via corrections (`corrections` feature). |
 | `xz(bool)` | `true` | Permit recognized xz stream expansion (`xz` feature; at level 6, or wherever `xz_high(true)`). |
 | `xz_high(bool)` | *level*: level 6 | xz streams rebuilt at the xz tools' slow presets (requires `xz(true)` and containers). |
-| `zstd(bool)` | `true` | Permit pipe-written zstd tool frames (zstd levels 3–4; 16–21 with `zstd_high(true)`; `zstd` feature) and standalone `zstd_after` frames. |
-| `zstd_high(bool)` | *level*: level 6 | Enable pipe-written zstd levels 16–21 below level 6, or disable at level 6 when `false` (requires `zstd(true)` and containers). |
+| `zstd(bool)` | `true` | Permit pipe-written zstd tool frames (zstd levels 3-4; 16-21 with `zstd_high(true)`; `zstd` feature) and standalone `zstd_after` frames. |
+| `zstd_high(bool)` | *level*: level 6 | Enable pipe-written zstd levels 16-21 below level 6, or disable at level 6 when `false` (requires `zstd(true)` and containers). |
 | `jvm(bool)` | `true` | Permit DEX and Java class renumbering (`jvm` feature). |
 | `fonts(bool)` | *level*: from level 3 | TrueType `glyf`/`loca` outline transforms (`fonts` feature). |
-| `codesign(bool)` | *level*: from level 3 | Mach-O page hashes left out and recomputed by the decoder; where set at levels 0–2, taken by size alone. |
+| `codesign(bool)` | *level*: from level 3 | Mach-O page hashes left out and recomputed by the decoder; where set at levels 0-2, taken by size alone. |
 | `call_sites(bool)` | *level*: from level 3 | Executables' call-site tables coded against the base's. |
 | `zstd_after(bool)` | *level*: level 2 | One zstd frame compressed after the base for mostly new binary data, where clearly smaller (`zstd` feature; up to `Limits::zstd_after_max`); `true` works from level 1. |
 | `base64(bool)` | *level*: from level 2 | Long base64 runs decoded before the delta (`base64` feature; tried as `Limits::base64_share` says). |
-| `words(bool)` | *level*: from level 5 | Base-vocabulary text rewriting (`words` feature); `true` enables it at levels 1–4 (level 0 writes raw operations only), `false` disables it at levels 5–6. |
+| `words(bool)` | *level*: from level 5 | Base-vocabulary text rewriting (`words` feature); `true` enables it at levels 1-4 (level 0 writes raw operations only), `false` disables it at levels 5-6. |
 | `cm(bool)` | `true` | Permit context-mixing literals at level 6 (`cm` feature). |
 
 ## `Limits`, `Limit`, and `LimitError`
@@ -120,22 +121,22 @@ let limits = Limits::new()
 let options = Options::level(5).limits(limits);
 ```
 
-For runtime config, call `pub fn set(self, name: &str, value: Option<u64>) -> Result<Self, LimitError>` and pass the resulting `Limits` value directly to `Options::limits`. `set` takes a pre-parsed byte count or number (`Option<u64>`); the crate does not expose a `NAME=VALUE` or `K`/`M`/`G`/`T` string parser—use `Limits::ALL` to drive your own parser if needed.
+For runtime config, call `pub fn set(self, name: &str, value: Option<u64>) -> Result<Self, LimitError>` and pass the resulting `Limits` value directly to `Options::limits`. `set` takes a pre-parsed byte count or number (`Option<u64>`); the crate does not expose a `NAME=VALUE` or `K`/`M`/`G`/`T` string parser (use `Limits::ALL` to drive your own parser if needed).
 
 Const builders clamp into each limit's range; `set` refuses values outside it. Sizes are kept in whole KiB (rounded down), `suffix_array_max` in whole MiB; the encoder also uses `one_stream_max`, `self_stream_max`, and `random_parse_max` in whole MiB (rounded down).
 
 | Builder method (`set` name) | Default | Range |
 | --- | --- | --- |
-| `suffix_array_max(usize)` (`suffix-array-max`) | `256 MiB` | `1 MiB`–`1 GiB` (stored ≤ `1023 MiB`) |
+| `suffix_array_max(usize)` (`suffix-array-max`) | `256 MiB` | `1 MiB`-`1 GiB` (stored ≤ `1023 MiB`) |
 | `suffix_array_budget(Option<usize>)` (`suffix-array-budget`) | `96 MiB` | any, `None` |
-| `index_bits(u32)` (`index-bits`) | `26` | `16`–`30` (32-bit: `26`) |
+| `index_bits(u32)` (`index-bits`) | `26` | `16`-`30` (32-bit: `26`) |
 | `stream_window(Option<usize>)` (`stream-window`) | `2 GiB` | `>= 1 MiB`, `None` |
-| `stream_segment_log(u32)` (`stream-segment-log`) | `23` (`8 MiB`) | `16`–`30` (32-bit: `25`) |
+| `stream_segment_log(u32)` (`stream-segment-log`) | `23` (`8 MiB`) | `16`-`30` (32-bit: `25`) |
 | `archive_stream_from(Option<usize>)` (`archive-stream-from`) | `1 GiB` | any, `None` |
 | `one_stream_max(Option<usize>)` (`one-stream-max`) | `32 MiB` | any, `None` |
 | `self_stream_max(Option<usize>)` (`self-stream-max`) | `8 MiB` | any, `None` |
 | `random_parse_max(Option<usize>)` (`random-parse-max`) | `8 MiB` | any, `None` |
-| `archive_max_plain(u64)` (`archive-max-plain`) | `2 GiB` | `0`–`4 GiB` |
+| `archive_max_plain(u64)` (`archive-max-plain`) | `2 GiB` | `0`-`4 GiB` |
 | `corrections_full_max(Option<usize>)` (`corrections-full-max`) | `8 MiB` | any, `None` |
 | `deflate_analysis_max(Option<usize>)` (`deflate-analysis-max`) | `256 MiB` | any, `None` |
 | `xz_memory(Option<usize>)` (`xz-memory`) | `1 GiB` | any, `None` |
@@ -171,7 +172,7 @@ pub enum LimitError {
 
 | Method | Default | Description |
 | --- | --- | --- |
-| `pub const fn new() -> Self` | — | Default settings. |
+| `pub const fn new() -> Self` | - | Default settings. |
 | `pub const fn max_output(self, bytes: usize) -> Self` | `usize::MAX` | Cap rebuilt output and rebuilt history versions at `bytes` (`Error::TooLarge`). For untrusted deltas, set `max_memory` as well. |
 | `pub const fn max_memory(self, bytes: Option<usize>) -> Self` | `None` (no limit beyond the format's own) | Refuse deltas needing more than `bytes` of memory besides the output, what the base's streams expand to and each thread's fixed state (`Error::TooLarge` before allocating): container inner output and rebuilt streams, `xz`/`zstd` compressor tables, copies and transforms of the base by layers (filtered copies, DEX/Java remapped copies, rewritten word-layer bases, call-site tables, base64/font transforms), layer and archive-entry outputs, and rebuilt history versions. Peak heap is at most `bytes + T × W + E + O` (see its rustdoc; `W` = 8 MiB per thread, 64 MiB with level 6 context mixing). |
 | `pub const fn threads(self, threads: usize) -> Self` | `0` (adaptive, up to all cores) | Max worker threads (ignored without `std`). |

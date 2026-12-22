@@ -29,7 +29,8 @@ docolin:
 `ndelta` produces small patches that rebuild a file from an older base. Built for text; also handles binaries and expands compressed archives.
 
 === "CLI"
-    ![Terminal running ndelta encode handbook-v1.md handbook-v2.md -o v2.nd (wrote v2.nd: 16 B, 3.9% of 414 B) followed by ndelta decode handbook-v1.md v2.nd -o rebuilt.md (wrote rebuilt.md: 414 B from 16 B delta)](./assets/terminal/index-cli.png)
+    ![Terminal running ndelta encode handbook-v1.md handbook-v2.md -o v2.nd (wrote v2.nd: 16 B, 3.9% of 414 B) followed by ndelta decode handbook-v1.md v2.nd -o rebuilt.md (wrote rebuilt.md: 414 B from 16 B delta)](./assets/terminal/index-cli-light.png){ .light-only }
+    ![Terminal running ndelta encode handbook-v1.md handbook-v2.md -o v2.nd (wrote v2.nd: 16 B, 3.9% of 414 B) followed by ndelta decode handbook-v1.md v2.nd -o rebuilt.md (wrote rebuilt.md: 414 B from 16 B delta)](./assets/terminal/index-cli-dark.png){ .dark-only }
 
 === "Rust"
     ```rust

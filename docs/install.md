@@ -40,7 +40,8 @@ Requires Rust 1.92+ (`rustc --version`). Source install from Git only (not on cr
     ```
 
     !!! output
-        ![Terminal output of ndelta --version showing ndelta 0.1.0 with commit hash and date](./assets/terminal/install-version.png)
+        ![Terminal output of ndelta --version showing ndelta 0.1.0 with commit hash and date](./assets/terminal/install-version-light.png){ .light-only }
+        ![Terminal output of ndelta --version showing ndelta 0.1.0 with commit hash and date](./assets/terminal/install-version-dark.png){ .dark-only }
 
     The short commit hash and date vary per Git checkout; builds from a source archive without Git metadata print `ndelta 0.1.0`.
 

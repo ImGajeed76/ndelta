@@ -33,7 +33,7 @@ The tables and figures below report **Milestone 16** (2026-11-09, `ndelta` commi
 
 ## Methodology
 
-- **Held-out corpora (2,541 pairs across 8 groups):** Source code (1,068), documents (320), structured data (368), fonts (148), images (364), Linux x64 executables (66), Windows x64 executables (63), and Arch Linux packages (144)—all excluded from tuning.
+- **Held-out corpora (2,541 pairs across 8 groups):** Source code (1,068), documents (320), structured data (368), fonts (148), images (364), Linux x64 executables (66), Windows x64 executables (63), and Arch Linux packages (144), all excluded from tuning.
 - **Verified round-trips:** Every decoded output (34,049 held-out rows) matched the target byte for byte.
 - **Compared tools and threading:** `gdelta`, `xpatch`, `xdelta3`, `zstd --patch-from`, `bsdiff`, `HDiffPatch`, `brotli -D`, and `Zucchini + xz`, at fast and slow presets on the same machine (8 cores) and files. Timings measure wall-clock time on all available cores (with multi-threading enabled where a tool supports it; single-threaded tools run on one core). A tool finishing fewer than 90% of a group's pairs within the timeout (such as `ndelta -6` on the largest executables) is omitted from that group's frontier.
 - **Metrics:**
@@ -69,8 +69,8 @@ Full `c` (size ratio) / `s` encode / `s` decode table:
 | Windows x64 executables (63) | 1.14 / 0.71 / 0.96 | 0.92 / 0.07 / 0.53 | 0.92 / 0.01 / 0.41 |
 | Arch packages (144) | 1.00 / 0.86 / 1.11 | 1.00 / 0.04 / 1.02 | 1.00 / 0.01 / 1.01 |
 
-- **Speed:** Level 1 encodes source files faster than `zstd -3 --patch-from`, and levels 1–3 decode text faster than every other tested tool.
-- **Arch packages:** Levels 0–5 leave high-level zstd frames compressed; the smallest deltas come from tools that unpack zstd frames (`ndelta -6` or `zstd -19` on unpacked files and repacked). Everything else sits near 2.6× their size.
+- **Speed:** Level 1 encodes source files faster than `zstd -3 --patch-from`, and levels 1-3 decode text faster than every other tested tool.
+- **Arch packages:** Levels 0-5 leave high-level zstd frames compressed; the smallest deltas come from tools that unpack zstd frames (`ndelta -6` or `zstd -19` on unpacked files and repacked). Everything else sits near 2.6× their size.
 - **Frontier plots:** Light and dark SVGs for the overall and per-group decode/encode frontiers are published in the repository (`research/plots/overall-light.svg`, `groups-decode-light.svg`, `groups-encode-light.svg`) and rendered in [`README.md`](https://github.com/ImGajeed76/ndelta#results).
 
 ## Transfer scenarios
@@ -82,7 +82,7 @@ The scenario matrix tests all 8 file groups across link speeds and update modes 
 
 ## Multi-version histories
 
-- **16-version chains (120 real git histories, 20–50 versions each):** Given 16 earlier versions natively, `ndelta` level 5 stores the chains in **0.62–0.78×** the total bytes of the best competing tool given the same versions concatenated, and level 3 in **0.78–0.97×**.
+- **16-version chains (120 real git histories, 20-50 versions each):** Given 16 earlier versions natively, `ndelta` level 5 stores the chains in **0.62-0.78×** the total bytes of the best competing tool given the same versions concatenated, and level 3 in **0.78-0.97×**.
 - **Per-file git histories at level 3 (vs. previous version alone):** `lix` 0.86×, `rust-analyzer` 0.92×, `rails` 0.98×, `tokio` 0.99× (never larger).
 - **Two-parent merge commits (vs. first parent alone):** **0.21×** total size (**0.38×** median per file).
 

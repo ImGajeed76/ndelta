@@ -74,7 +74,7 @@ A few bytes of delta can describe gigabytes of output, or of data the decoder ex
 By default, both output size and the decoder's memory are unlimited. For untrusted deltas, set **both**:
 
 - `--max-output` / `DecodeOptions::max_output`: refuses deltas whose rebuilt output exceeds the limit before decoding (`Error::TooLarge`, exit `1`).
-- `--max-memory` / `DecodeOptions::max_memory`: refuses deltas that need more than this much **extra memory** (expanded archives, `xz`/`zstd` recompression tables, rewritten base copies, and rebuilt history versions) before allocating it (`Error::TooLarge`, exit `1`). Total process memory can still be higher—budget the limit plus:
+- `--max-memory` / `DecodeOptions::max_memory`: refuses deltas that need more than this much **extra memory** (expanded archives, `xz`/`zstd` recompression tables, rewritten base copies, and rebuilt history versions) before allocating it (`Error::TooLarge`, exit `1`). Total process memory can still be higher; budget the limit plus:
   - **8 MiB per thread** (or **64 MiB per thread** when decoding `-6` context-mixing deltas),
   - **the rebuilt output** (`--max-output`), and
   - **about 3× what archives inside your `BASE` expand to** (plus small per-byte tables).
@@ -86,7 +86,8 @@ By default, both output size and the decoder's memory are unlimited. For untrust
     ```
 
     !!! output "Expected error" { type=warning }
-        ![Terminal error output: 'v2.nd' rebuilds 414 B, exceeding --max-output 200 B](../assets/terminal/untrusted-max-output.png)
+        ![Terminal error output: 'v2.nd' rebuilds 414 B, exceeding --max-output 200 B](../assets/terminal/untrusted-max-output-light.png){ .light-only }
+        ![Terminal error output: 'v2.nd' rebuilds 414 B, exceeding --max-output 200 B](../assets/terminal/untrusted-max-output-dark.png){ .dark-only }
 
     Suffixes `K`, `M`, `G`, `T` mean KiB, MiB, GiB, TiB (e.g. `10M`).
 
@@ -110,19 +111,25 @@ By default, both output size and the decoder's memory are unlimited. For untrust
 
 ## 2. Verify authenticity and integrity
 
-Against hostile senders, verify a cryptographic signature with a **trusted key**, or compare the delta's (or rebuilt file's) SHA-256 against an **expected digest obtained from a trusted channel**—never a digest supplied alongside the patch by the same untrusted sender.
+Against hostile senders, verify a cryptographic signature with a **trusted key**, or compare the delta's (or rebuilt file's) SHA-256 against an **expected digest obtained from a trusted channel**, never a digest supplied alongside the patch by the same untrusted sender.
 
-When you control encoding and want to catch accidental corruption or a wrong base, add `--check` or `Options::default().check(true)`. This adds a 4-byte non-cryptographic checksum (XXH64's low 32 bits, 5 bytes on the wire including its 1-byte wrapper tag), verified automatically on decode (`Error::Mismatch` on failure):
+When you control encoding and want to catch accidental corruption or a wrong base, add `--check` or `Options::default().check(true)`. This adds a 4-byte non-cryptographic checksum (XXH64's low 32 bits, 5 bytes on the wire including its 1-byte wrapper tag), verified automatically on decode (`Error::Mismatch` on failure).
+
+Here we encode a checked delta, intentionally corrupt its last byte, and try to decode it:
 
 ```bash
 ndelta encode --check handbook-v1.md handbook-v2.md -o v2-checked.nd
-ndelta decode handbook-v2.md v2-checked.nd -o bad.md
+printf '\x00' | dd of=v2-checked.nd bs=1 seek=20 count=1 conv=notrunc 2>/dev/null # (1)!
+ndelta decode handbook-v1.md v2-checked.nd -o bad.md
 ```
 
-!!! output "Expected error" { type=warning }
-    ![Terminal output encoding v2-checked.nd (21 B) then failing integrity check when decoded against wrong base handbook-v2.md](../assets/terminal/untrusted-check.png)
+1. Overwrites the final byte of the 21-byte checked delta to simulate bit rot or tampering in transit (decoding against the wrong base file triggers the same error).
 
-With `-o`, `ndelta` normally writes a temporary file beside the target and renames it only on success, leaving the target untouched on failure. If the target directory denies creating temporary files and an allowed overwrite (`-f`, or `y` at the prompt) targets an existing writable file that is not an input, the CLI falls back to writing in place—so for untrusted inputs, always decode to a fresh path in a writable staging directory and move it into place only after exit `0`. On stdout, unverified bytes stream before the check finishes; discard them if `ndelta` exits `1`.
+!!! output "Expected error" { type=warning }
+    ![Terminal output encoding v2-checked.nd (21 B), corrupting its last byte, and failing the integrity check on decode](../assets/terminal/untrusted-check-light.png){ .light-only }
+    ![Terminal output encoding v2-checked.nd (21 B), corrupting its last byte, and failing the integrity check on decode](../assets/terminal/untrusted-check-dark.png){ .dark-only }
+
+With `-o`, `ndelta` normally writes a temporary file beside the target and renames it only on success, leaving the target untouched on failure. If the target directory denies creating temporary files and an allowed overwrite (`-f`, or `y` at the prompt) targets an existing writable file that is not an input, the CLI falls back to writing in place. For untrusted inputs, always decode to a fresh path in a writable staging directory and move it into place only after exit `0`. On stdout, unverified bytes stream before the check finishes; discard them if `ndelta` exits `1`.
 
 ## 3. Bound CPU time
 
