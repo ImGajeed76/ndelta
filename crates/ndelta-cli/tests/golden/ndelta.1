@@ -47,7 +47,7 @@ fastest decode, largest deltas (uncompressed)
 fastest compressed encode and decode
 .TP
 .B \-2
-faster decode than \-3 on text
+faster decode than \-3 (especially binaries and archives)
 .TP
 .B \-3
 balanced size and speed (default)
@@ -119,7 +119,7 @@ at \-6, skip expanding zstd level 16\-21 streams
 enable word\-dictionary text rewriting at levels \-1 to \-4 (on at \-5..\-6)
 .TP
 .B \-\-zstd\-after
-at \-1, allow zstd\-compressed trailing binary data (on at \-2..\-6)
+from \-1, code mostly new binary data as one zstd frame after the base (default at \-2)
 .TP
 .B \-\-big\-streams
 expand compressed streams up to 4 GiB each / 4 GiB total (default: 256 MiB / 1 GiB; 32\-bit stays 256 MiB)

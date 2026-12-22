@@ -26,6 +26,8 @@ docolin:
 
 # Use ndelta in scripts and pipelines
 
+Examples below use `handbook-v1.md`, `handbook-v2.md`, and `v2.nd` from [Quickstart](../quickstart.md).
+
 ## Overwrite files non-interactively
 
 Outside a terminal, `encode` and `decode` refuse overwrites (exit `1`); pass `-f` (`--force`):
@@ -34,7 +36,7 @@ Outside a terminal, `encode` and `decode` refuse overwrites (exit `1`); pass `-f
 ndelta encode -f handbook-v1.md handbook-v2.md -o v2.nd
 ```
 
-Regular file outputs write to a same-directory temp file and rename on completion, leaving no partial files.
+Regular file outputs normally write to a same-directory temp file and rename on completion, leaving no partial files (if the target directory denies creating temp files and an allowed overwrite—`-f`, or `y` at the prompt—targets an existing writable file that is not an input, `ndelta` falls back to writing in place).
 
 ## Pipe through stdin and stdout
 
@@ -48,7 +50,7 @@ ndelta encode handbook-v1.md - < handbook-v2.md \
 
 ## Parse `--json` output
 
-`--json` on `encode`, `decode`, or `info` prints one JSON object on stdout—including errors, instead of stderr. `encode` and `decode` require `-o PATH` pointing to a file:
+`--json` on `encode`, `decode`, or `info` prints one JSON object on stdout—including errors, instead of stderr. Single-file `encode` and `decode` require `-o PATH` pointing to a file (`--list --json` prints `items` and `failed` without `-o`):
 
 ```bash
 ndelta encode --json -f handbook-v1.md handbook-v2.md -o v2.nd

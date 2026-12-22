@@ -30,23 +30,30 @@ docolin:
 
 ## Format and release stability
 
-Format version 1 is frozen: every delta the version 1 decoder accepts, every later decoder accepts and decodes to the same output (crashes and other bugs aside; error kinds may change in a release). Deltas from builds before the freeze may not decode on later releases; archiving them requires keeping the matching decoder build. Installation is git-only (not crates.io). The CLI and Rust library APIs are also `0.1.0` pre-release; fuzz targets and 146 stored golden deltas guard round-trip correctness. See [Delta format](../reference/format.md).
+Format version 1 is frozen: every delta the version 1 decoder accepts, every later decoder implementing those layers accepts and decodes to the same output (crashes and other bugs aside; error kinds may change in a release). Deltas from builds before the freeze may not decode on later releases; archiving them requires keeping the matching decoder build. Installation is git-only (not crates.io). The CLI and Rust library APIs are also `0.1.0` pre-release; fuzz targets, stored golden encoder deltas, and the frozen decoder corpus guard round-trip correctness. See [Delta format](../reference/format.md).
+
+## `zstd` and `xz` framing limits
+
+- **`zstd` expansion** targets frames written from a pipe (omitting a content size in the frame header, as `makepkg`, `tar --zstd`, and `zstd < file` do) at levels `3`–`4` or `16`–`21` (with `--zstd-high` / `-6`). Standalone file commands like `zstd file.tar` embed a content size and are not expanded.
+- **`xz` expansion** targets streams whose preset, integrity check, and block size `ndelta` can identify and reproduce byte for byte via `ndelta-xz`.
+
+To check whether a top-level container layer was used, run `ndelta info BASE DELTA` and look for `containers` in `format` (its absence does not rule out nested container layers).
 
 ## Slow decodes on `xz` and high-level `zstd`
 
-Level 6 (unless `--no-xz-high` / `--no-zstd-high`)—and levels 2–5 with `--xz-high` or `--zstd-high`—expands `.xz` streams and `zstd` CLI level 16–21 frames, recompressing changed streams byte-for-byte on decode (roughly `xz -6e` speed for `.xz`, 1–6 MB/s for high-level zstd). Smaller deltas trade off against minutes of CPU work at gigabyte scale.
+Level 6 (unless `--no-xz-high` / `--no-zstd-high`)—and levels 2–5 with `--xz-high` or `--zstd-high`—expands recognized `.xz` streams and pipe-written `zstd` CLI level 16–21 frames, recompressing changed streams byte-for-byte on decode (roughly `xz -6e` speed for `.xz`, 1–6 MB/s for high-level zstd). Smaller deltas trade off against minutes of CPU work at gigabyte scale. `--max-slowdown` does not limit archive expansion.
 
 `--max-output` (`DecodeOptions::max_output`) and `--max-memory` (`DecodeOptions::max_memory`) cap output size and memory, not wall-clock time. Because `--no-xz` and `--no-zstd` are encoder-side flags, services decoding untrusted deltas must pair output and memory caps with a subprocess timeout—or compile the Rust decoder without the `xz` and `zstd` Cargo features so such deltas fail immediately with `Error::MissingFeature`. See [Decode untrusted deltas safely](../how-to/untrusted-deltas.md).
 
 ## Wrong base without `--check`
 
-Integrity checks (`--check` / `Options::check(true)`) append a 5-byte hash of the rebuilt output (not of the base up front) and default to off so tiny patches stay minimal. Most wrong-base decodes fail with `Error::Corrupt` or `Error::Truncated`, but single-region splice deltas can succeed and emit silent wrong bytes unless verified by `--check` or an external hash of the rebuilt file.
+Integrity checks (`--check` / `Options::check(true)`) append a 4-byte checksum (XXH64's low 32 bits, 5 bytes on the wire including its 1-byte wrapper tag) of the rebuilt output—not of the base up front—and default to off so tiny patches stay minimal. Most wrong-base decodes fail with `Error::Corrupt` or `Error::Truncated`, but single-region splice deltas can succeed and emit silent wrong bytes unless verified by `--check` or an external hash of the rebuilt file.
 
 `decode_stream` verifies the check only after writing all bytes, returning `Error::Mismatch` at the end; callers must stage and discard streamed output on error (the CLI handles this via a temp file).
 
 ## Interrupt-safe, not crash-safe
 
-`-o PATH` writes a temp file beside the target and atomically renames it on completion; failed or interrupted runs (`Ctrl+C`, `SIGTERM`) leave no partial output and preserve existing files. The CLI has no `--fsync` flag and omits `fsync` on the file and parent directory, so immediate power loss or a kernel crash after exit can lose the renamed file. Callers requiring power-loss durability must `fsync` the output file and parent directory themselves.
+`-o PATH` normally writes a temp file beside the target and atomically renames it on completion; failed or interrupted runs (`Ctrl+C`, `SIGTERM`) leave no partial output and preserve existing files. If the target directory denies creating temp files and an allowed overwrite (`-f`, or `y` at the prompt) targets an existing writable file that is not an input, the CLI falls back to writing that file in place (in which case a failure mid-write can truncate it). The CLI has no `--fsync` flag and omits `fsync` on the file and parent directory, so immediate power loss or a kernel crash after exit can lose the renamed file. Callers requiring power-loss durability must `fsync` the output file and parent directory themselves.
 
 ## Memory and platform limits
 

@@ -1,6 +1,6 @@
 ---
 title: Benchmarks and comparisons
-description: How ndelta is benchmarked against other delta compressors across file types, transfer scenarios, and version histories (awaiting M18 measurements).
+description: Milestone 16 benchmark results and methodology comparing ndelta against zstd, xdelta3, brotli, bsdiff, HDiffPatch, gdelta, xpatch, and Zucchini + xz.
 authors:
   - handle: imgajeed
   - name: Gemini
@@ -26,50 +26,51 @@ docolin:
 
 # Benchmarks and comparisons
 
-!!! warning "Pending Milestone 18 measurements"
-    Published benchmark charts will be populated from the upcoming **Milestone 18 (M18)** run. Earlier milestone numbers are intentionally omitted here because they predate recent encoder and decoder changes.
+The tables and figures below report **Milestone 16** (2026-11-09, `ndelta` commit `91e848fc`, `dist` profile), measured on held-out corpora never used during tuning.
+
+!!! note "Dated snapshot"
+    These numbers are from Milestone 16 (`91e848fc`, 2026-11-09). Later encoder tuning and CLI polish postdate this run and will be refreshed in the next full benchmark milestone; see [`research/RESULTS.md`](https://github.com/ImGajeed76/ndelta/blob/main/research/RESULTS.md) for every historical milestone.
 
 ## Methodology
 
-- **Held-out corpora:** Pairs excluded from tuning across eight groups: source code, documents, structured data, fonts, images, Linux and Windows x64 executables, and Arch Linux packages.
-- **Verified round-trips:** Every decoded output is verified byte-for-byte against the target.
-- **Compared tools and threading:** `gdelta`, `xpatch`, `xdelta3`, `zstd --patch-from`, `bsdiff`, `HDiffPatch`, `brotli -D`, and `Zucchini + xz`, measured on the same machine and files at fast and slow settings. Timings measure wall-clock time on all available cores (with multi-threading enabled where a tool supports it; single-threaded tools run on one core). Exact command lines, timeout rules, and memory limits live in `research/RESULTS.md` in the repository.
-- **Frontier charts:** Each point is one tool's median per-pair ratio: delta size vs. smallest (y-axis) and encode or decode time vs. fastest (x-axis). **Lower-left is better** (`1.0` means best on at least half of pairs). A blue line connects `ndelta` levels `0`–`6`; a dashed line traces the competitor Pareto frontier.
+- **Held-out corpora (2,541 pairs across 8 groups):** Source code (1,068), documents (320), structured data (368), fonts (148), images (364), Linux x64 executables (66), Windows x64 executables (63), and Arch Linux packages (144)—all excluded from tuning.
+- **Verified round-trips:** Every decoded output (34,049 held-out rows) matched the target byte for byte.
+- **Compared tools and threading:** `gdelta`, `xpatch`, `xdelta3`, `zstd --patch-from`, `bsdiff`, `HDiffPatch`, `brotli -D`, and `Zucchini + xz`, at fast and slow presets on the same machine (8 cores) and files. Timings measure wall-clock time on all available cores (with multi-threading enabled where a tool supports it; single-threaded tools run on one core). A tool finishing fewer than 90% of a group's pairs within the timeout (such as `ndelta -6` on the largest executables) is omitted from that group's frontier.
+- **Metrics:**
+  - `c` = `ndelta` total size ÷ smallest other tool's total size (below `1.0`: `ndelta` smaller).
+  - `s` = fastest other tool's encode or decode time ÷ `ndelta`'s time (above `1.0`: `ndelta` faster).
+  - In the frontier plots, each point is one tool's **median per-pair ratio** (size ÷ smallest, time ÷ fastest). Lower-left is better; `1.0` on an axis means best on at least half the pairs.
 
-## Overall size vs. speed frontier
+## Per-file-type results (Milestone 16)
 
-<!-- PLACEHOLDER(M18): Insert overall frontier chart (light/dark SVG pair: overall-light.svg / overall-dark.svg) plotting median normalized delta size vs. decode time and vs. encode time across all held-out pairs (each tool as a point, ndelta levels 0-6 connected, competitor Pareto frontier dashed). Include M18 commit SHA, run date, hardware spec, thread mode (all cores), total pair count, and handling of timed-out tools. -->
+| Group (pairs) | Level 1 (`c` / `s` enc / `s` dec) | Level 3 (`c` / `s` enc / `s` dec) | Level 5 (`c` / `s` enc / `s` dec) |
+| --- | --- | --- | --- |
+| Data (368) | 1.18 / 1.07 / 1.24 | 0.91 / 0.34 / 1.19 | 0.79 / 0.04 / 0.70 |
+| Documents (320) | 1.18 / 1.03 / 1.15 | 1.00 / 0.36 / 1.09 | 0.90 / 0.14 / 0.67 |
+| Source code (1,068) | 1.18 / 1.20 / 1.20 | 1.00 / 0.49 / 1.14 | 0.87 / 0.15 / 0.74 |
+| Fonts (148) | 1.32 / 1.03 / 1.07 | 0.94 / 0.12 / 0.62 | 0.79 / 0.02 / 0.40 |
+| Images (364) | 1.05 / 1.05 / 1.18 | 0.80 / 0.04 / 0.74 | 0.47 / 0.01 / 0.23 |
+| Linux x64 executables (66) | 0.99 / 0.73 / 1.01 | 0.81 / 0.07 / 0.56 | 0.80 / 0.01 / 0.40 |
+| Windows x64 executables (63) | 1.14 / 0.71 / 0.96 | 0.92 / 0.07 / 0.53 | 0.92 / 0.01 / 0.41 |
+| Arch packages (144) | 1.00 / 0.86 / 1.11 | 1.00 / 0.04 / 1.02 | 1.00 / 0.01 / 1.01 |
 
-!!! note "Placeholder — M18 overall frontier chart"
-    **Needs from M18:** Overall size-vs-decode-time and size-vs-encode-time frontier charts (tools as points), commit SHA, run date, hardware spec, thread mode (all cores), total held-out pair count, and peak-memory / timeout notes.
-
-## Per-file-type frontiers
-
-M18 publishes separate decode- and encode-time frontiers per group, excluding tools or levels completing under 90% of a group's pairs within the timeout.
-
-<!-- PLACEHOLDER(M18): Insert per-group decode-time frontier chart (groups-decode-light.svg / groups-decode-dark.svg) and encode-time frontier chart (groups-encode-light.svg / groups-encode-dark.svg) across all 8 groups, with per-group pair counts, exclusion/timeout notes (e.g., level 6 timeouts on the largest executables), and a compact summary table for levels 1, 3, and 5 (size ratio c, encode speed ratio s_enc, decode speed ratio s_dec). -->
-
-!!! note "Placeholder — M18 per-group frontier charts"
-    **Needs from M18:** Decode-time and encode-time frontier charts for all 8 file groups (tools as points), per-group pair counts, exclusion/timeout notes (e.g., level 6 on the largest executables), and summary ratios for levels 1, 3, and 5.
+- **Speed:** Level 1 encodes source files faster than `zstd -3 --patch-from`, and levels 1–3 decode text faster than every other tested tool.
+- **Arch packages:** Levels 0–5 leave high-level zstd frames compressed; the smallest deltas come from tools that unpack zstd frames (`ndelta -6` or `zstd -19` on unpacked files and repacked). Everything else sits near 2.6× their size.
+- **Frontier plots:** Light and dark SVGs for the overall and per-group decode/encode frontiers are published in the repository (`research/plots/overall-light.svg`, `groups-decode-light.svg`, `groups-encode-light.svg`) and rendered in [`README.md`](https://github.com/ImGajeed76/ndelta#results).
 
 ## Transfer scenarios
 
-The scenario matrix tests file groups across multiple link speeds, measuring both live (encode + transfer + decode) and encode-once/download-many update latency where CPU time dominates fast links.
+The scenario matrix tests all 8 file groups across link speeds and update modes (1:1 live encode + transfer + decode, 1:many encode-once / download-many, storage, and chains), 96 cells total:
 
-<!-- PLACEHOLDER(M18): Insert M18 scenario-matrix dimensions (file groups x link speeds x transfer modes), win count (X of N cells won), and exact margin/opponent for any lost cells. -->
-
-!!! note "Placeholder — M18 transfer scenario summary"
-    **Needs from M18:** Matrix axes (file groups, link speeds, and live vs. download-many modes), `ndelta` win count out of total cells, and exact margin/opponent for any lost cells.
+- `ndelta` wins **92 of 96 cells** using its best level per cell.
+- All 4 losses are against `zstd --patch-from` on executables for live 1:1 updates over 1 Gbit/s and 10 Gbit/s links (Linux `1.005` and `1.050`; Windows `1.019` and `1.073`), where encode and decode CPU time dominate transfer time.
 
 ## Multi-version histories
 
-History benchmarks give `ndelta` 16 prior versions natively and compare against the best single-base competitor given those same versions concatenated, plus `ndelta` two-parent merge deltas compared against single-parent (`parent-1`) deltas.
-
-<!-- PLACEHOLDER(M18): Insert M18 16-version history total size ratios (level 3 and level 5 vs. best competing tool on concatenated versions, across tested repositories) and merge-commit size ratios (total and median per file vs. parent-1 alone). -->
-
-!!! note "Placeholder — M18 history benchmark results"
-    **Needs from M18:** Level 3 and level 5 total-byte ratios on 16-version chains across tested repositories (vs. best competitor on concatenated versions), plus two-parent merge total and median per-file ratios (vs. `parent-1` alone).
+- **16-version chains (120 real git histories, 20–50 versions each):** Given 16 earlier versions natively, `ndelta` level 5 stores the chains in **0.62–0.78×** the total bytes of the best competing tool given the same versions concatenated, and level 3 in **0.78–0.97×**.
+- **Per-file git histories at level 3 (vs. previous version alone):** `lix` 0.86×, `rust-analyzer` 0.92×, `rails` 0.98×, `tokio` 0.99× (never larger).
+- **Two-parent merge commits (vs. first parent alone):** **0.21×** total size (**0.38×** median per file).
 
 ## Reproducing results
 
-Scripts, exact tool command lines, historical milestone logs, and plotting code live in `research/RESULTS.md`, `research/LOG.md`, and `research/tools/` in the repository.
+Scripts, exact tool command lines, historical milestone logs, and plotting code live in [`research/RESULTS.md`](https://github.com/ImGajeed76/ndelta/blob/main/research/RESULTS.md) and `research/tools/plots/` in the repository.

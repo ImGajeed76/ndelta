@@ -133,7 +133,7 @@ ndelta encode handbook-v1.md handbook-v2.md -o v2.nd
 
 !!! output
     ```text
-    wrote v2.nd: 414 -> 16 bytes (3.9% of new) in 0.7 ms
+    wrote v2.nd: 16 B (3.9% of 414 B) in 0.7 ms
     ```
 
 ## 3. Inspect the delta
@@ -163,7 +163,7 @@ ndelta decode handbook-v1.md v2.nd -o rebuilt.md
 
 !!! output
     ```text
-    wrote rebuilt.md: 414 bytes from a 16-byte delta in 0.1 ms
+    wrote rebuilt.md: 414 B from 16 B delta in 0.1 ms
     ```
 
 Confirm `rebuilt.md` matches `handbook-v2.md` byte for byte:

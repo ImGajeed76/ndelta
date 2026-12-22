@@ -60,15 +60,15 @@ ndelta encode [options] --list FILE
 | `-d DELTA` | — | Earlier history entry as a delta rebuilt from preceding entries. |
 | `--threads N` | all cores | Max worker threads (`0` = all cores); output bytes are identical for any `N`. In `--list` mode, worker count (default: all cores). |
 | `--list FILE` | — | Batch-encode from a TSV (`BASE<TAB>NEW<TAB>DELTA`) or JSON/JSONL manifest (`FILE` or `-`), writing `DELTA`; requires `-f` to overwrite existing outputs. |
-| `--stream` | off | Windowed bounded-memory read of `NEW` (`BASE` is memory-mapped copy-on-write on 64-bit Unix and Windows); skips whole-file archive/executable layers (changed zip entries up to `archive-max-plain` still expand from `-2`). `NEW` must be a regular file (not stdin or a pipe such as `<(cmd)`: its length is needed first); single base only. Segment and window defaults are tunable via `--limit`. |
-| `--xz-high` | off (on at `-6`) | Expand xz streams (`.tar.xz`) below `-6` (from `-2`: archives stay compressed at `-0` and `-1`). |
-| `--zstd-high` | off (on at `-6`) | Expand zstd tool levels 16–21 (`.pkg.tar.zst`) below `-6` (from `-2`: archives stay compressed at `-0` and `-1`). |
+| `--stream` | off | Windowed bounded-memory read of `NEW` (`BASE` is memory-mapped copy-on-write on 64-bit Unix and Windows when large enough); inputs shorter than two segments (16 MiB default) encode in memory with normal layers, while larger inputs skip whole-file archive/executable layers (changed zip entries up to `archive-max-plain` still expand from `-2`). `NEW` must be a regular file (not stdin or a pipe such as `<(cmd)`: its length is needed first); single base only. Segment and window defaults are tunable via `--limit`. |
+| `--xz-high` | off (on at `-6`) | Expand recognized xz streams (`.tar.xz`) below `-6` (from `-2`: archives stay compressed at `-0` and `-1`). |
+| `--zstd-high` | off (on at `-6`) | Expand pipe-written zstd tool levels 16–21 (such as `makepkg` / `tar --zstd` / `.pkg.tar.zst`) below `-6` (from `-2`: archives stay compressed at `-0` and `-1`). |
 | `--no-xz-high` | off | `-6` without expanding xz streams (decodes at the speed of lower levels). |
-| `--no-zstd-high` | off | `-6` without expanding zstd tool levels 16–21 (levels 3–4 still expand). |
-| `--words` | off (on at `-5`, `-6`) | Rewrite text with the base's vocabulary below `-5` too, where smaller. |
+| `--no-zstd-high` | off | `-6` without expanding pipe-written zstd tool levels 16–21 (levels 3–4 still expand). |
+| `--words` | off (on at `-5`, `-6`) | Rewrite text with the base's vocabulary at `-1`–`-4` too, where smaller. |
 | `--zstd-after` | off (on at `-2`) | From `-1` up, code mostly new binary data (such as fonts with new outlines) as one zstd frame after the base where clearly smaller (up to `zstd-after-max`). |
 | `--big-streams` | off | Expand compressed streams up to 4 GiB plain text, 4 GiB total (default 256 MiB / 1 GiB; 32-bit stays 256 MiB), using a few× plain size in encode and decode memory. |
-| `--max-slowdown PCT\|none` | `-1`–`-3`: `125`, `-4`: `150`, `-5`: `400`, `-6`: `1000` | Take a smaller coding only if its modelled decode time is `<= PCT`% of the fastest candidate (`100`–`65535`, or lowercase `none` for no cap). `-1`–`-3` still price slower codings in size; for size first, use `-5` or `-6` with `none`. |
+| `--max-slowdown PCT\|none` | `-1`–`-3`: `125`, `-4`: `150`, `-5`: `400`, `-6`: `1000` | Take a smaller coding only if its modelled decode time is `<= PCT`% of the fastest candidate (`100`–`65535`, or lowercase `none` for no cap). `-1`–`-3` still price slower codings in size; for size first, use `-5` or `-6` with `none`. Does not limit archive expansion, the font layer, or `-6` binary context mixing. |
 | `--limit NAME=VALUE` | defaults | Raise, lower, or remove (lowercase `none` where allowed) one of the 15 encoder limits; repeatable (`-vv` logs active overrides). See [Limits and how to change them](./limits.md). |
 | `--history-window N\|all` | `all` | Earlier versions considered besides the one before (`0`: only the version before; `all`: every version given). Bounds encode time and memory on long histories. |
 | `--history-bytes SIZE\|all` | `1G` | Max total bytes of earlier versions considered besides the one before, nearest first (`0`: only the version before; `all`: unlimited). Bounds encode memory on huge files. |
@@ -78,7 +78,8 @@ ndelta encode [options] --list FILE
 | `-q` | off | Suppress stderr summary, progress, and notes (overrides `-v` for summary; `-vv` still prints debug logs). |
 | `-v`, `-vv` | off | `-v`: summary on non-TTY stderr; `-vv`: plus stderr debug logs. |
 | `--color WHEN` | `auto` | `always`, `never`, or `auto`. |
-| `-h`, `--help` | — | Print help; exit `0`. |
+| `-h`, `--help` | — | Print common `encode` help; exit `0`. |
+| `--help-all` | — | Print full `encode` help including tuning, history limits, layer switches, and all 15 `--limit` knobs; exit `0`. |
 
 ### Layer switches
 
@@ -123,7 +124,7 @@ ndelta decode [options] --list FILE
 
 Both `encode --list` and `decode --list` take the exact same manifest format (auto-detected):
 
-- **TSV** (simple single-base pairs): `BASE<TAB>NEW<TAB>DELTA`, paths resolved relative to the current directory (leading UTF-8 BOM stripped). Trailing `\r` is stripped; only empty lines are skipped (no `#` comments; whitespace-only lines and empty columns fail). To avoid JSONL auto-detection for a literal TSV path starting with `{"`, prefix it with `./`.
+- **TSV** (simple single-base pairs): `BASE<TAB>NEW<TAB>DELTA`, paths resolved relative to the current directory (leading UTF-8 BOM stripped). Trailing `\r` is stripped; only empty lines are skipped (no `#` comments; whitespace-only lines and empty columns fail). To avoid JSON auto-detection for a literal TSV path starting with `[` or `{` (such as `{"...`, `[]`, or `{}`), prefix it with `./`.
 - **JSONL or JSON array** (for multi-version histories, earlier `-d` deltas, mixed batches, or paths containing tabs): either one JSON object per line (freely mixable with TSV lines) or a top-level JSON array `[ ... ]`:
   - Single base: `{"base": "v1.bin", "new": "v2.bin", "delta": "d2.nd"}`
   - History: `{"earlier": ["v1.bin", {"delta": "d2.nd"}], "new": "v3.bin", "delta": "d3.nd"}` (`earlier` entries are oldest first; strings are full files and `{"delta": "PATH"}` objects are deltas; `earlier[0]` must be a full file).
@@ -152,14 +153,14 @@ ndelta info --decode [options] EARLIER... DELTA
 | `--max-output SIZE` | unlimited | Max rebuilt size when `--decode` is set. |
 | `--max-memory SIZE` | unlimited | Max extra decode memory when `--decode` is set (earlier versions rebuilt count too). |
 
-By default, `ndelta info BASE DELTA` inspects headers only without decoding (printing `unknown (pass --decode with earlier versions)` if `DELTA` needs history, or `unknown (needs optional features)` if a required Cargo feature was omitted from the build). Pass `--decode` with `EARLIER...` (or a single `BASE`) to decode `DELTA` for the exact rebuilt size.
+By default, `ndelta info BASE DELTA` is a fast **header report** without decoding (printing `unknown (pass --decode with earlier versions)` if `DELTA` needs history, or `unknown (needs optional features)` if a required Cargo feature was omitted from the build). Without `--decode`, it does not verify that `BASE` matches `DELTA` or run integrity checks, and `features` omits layers nested inside font, call-site, base64, or container deltas; `--threads`, `--max-output`, and `--max-memory` are ignored with a stderr note (`note:` on a terminal, `ndelta:` when piped) unless `-q` is set. Pass `--decode` with `EARLIER...` (or a single `BASE`) to decode `DELTA` for the exact rebuilt size and full verification.
 
 ## Input, output, and overwrite rules
 
 - **Stdin (`-`):** `BASE` and `EARLIER...` must be files. Only `NEW` (`encode`, non-`--stream`), `DELTA` (`decode`, `info`), or `--list FILE` may be `-`.
 - **Pipes:** any input may be a named pipe or a process substitution (`<(cmd)`), except `NEW` with `--stream`; it is read to its end, never mapped.
 - **Stdout:** Omitting `-o` writes to non-TTY stdout (TTY exits `2`; `-o -` forces TTY output).
-- **Atomic writes:** Regular outputs write to `.ndelta-PID-R.tmp` in the target directory, `R` 16 random hex digits as `mkstemp` makes them (following symlinks, preserving permissions), then rename after inputs close; temp files are removed on failure, panic, `SIGINT`, `SIGTERM`, or `SIGHUP`. Non-regular outputs (`/dev/null`, FIFOs) write in place.
+- **Atomic writes:** Regular outputs normally write to `.ndelta-PID-R.tmp` in the target directory, `R` 16 random hex digits as `mkstemp` makes them (following symlinks, preserving permissions), then rename after inputs close; temp files are removed on failure, panic, `SIGINT`, `SIGTERM`, or `SIGHUP`. If the target directory denies creating temp files and an allowed overwrite (`-f`, or `y` at the prompt) targets an existing writable file that is not an input, `encode`/`decode` (including `--list -f`) falls back to writing that file in place. Non-regular outputs (`/dev/null`, FIFOs) write in place.
 - **Overwrites:** Without `-f`, an existing regular file (including a symlink target) prompts `[y/N]` on stderr if stdin and stderr are TTYs and no input is `-`; otherwise (and always for `--list` items) exits `1`. Without `-f`, an output that did not exist when the run began is renamed into place only if its name is still free: a file created there meanwhile is kept and the run exits `1`. Non-regular outputs overwrite without prompting.
 - **Histories:** `EARLIER...` lists prior versions oldest first, interleaving files and `-d DELTA` (e.g. `v1.txt -d d2 v3.txt NEW`). The encoder considers every version given (within `--history-window` and `--history-bytes`), and a delta may name up to `--history-refs` earlier versions at any distance.
 
@@ -179,21 +180,21 @@ By default, `ndelta info BASE DELTA` inspects headers only without decoding (pri
     {"output":"rebuilt.md","base_bytes":404,"delta_bytes":16,"new_bytes":414,"seconds":0.000150}
     ```
 
-    `delta_bytes` is `null` for stdin `DELTA` (`-`); with a history, `base_bytes` is the byte length of the last earlier version (rebuilt if given as `-d DELTA`, or `null` if an unreferenced `-d DELTA` could not be rebuilt).
+    `delta_bytes` is `null` for stdin (`-`) or pipe `DELTA`; with a history, `base_bytes` is the byte length of the last earlier version (rebuilt if given as `-d DELTA`, or `null` if an unreferenced `-d DELTA` could not be rebuilt).
 
 === "encode/decode --list"
     ```json
     {"items":1,"failed":[],"seconds":0.000379}
     ```
 
-    `items` is total manifest items attempted; each `failed` entry is `{"line": <1-based line>, "error": "<message>"}` (plus `"item": <1-based index>` for JSON arrays).
+    `items` is total manifest items attempted (TSV/JSONL lines or JSON array elements); each `failed` entry is `{"line": <1-based line>, "error": "<message>"}` (plus `"item": <1-based index>` for JSON arrays).
 
 === "info"
     ```json
     {"delta_bytes":16,"rebuilds_bytes":414,"checked":false,"layers":["fast layout"],"features":[],"versions_needed":1}
     ```
 
-    `delta_bytes` is always populated (including from stdin); `rebuilds_bytes` is `null` if required earlier versions are omitted or a required Cargo feature was left out of the build. `features` lists required [Cargo features](./cargo-features.md).
+    `delta_bytes` is always populated (including from stdin); `rebuilds_bytes` is `null` if required earlier versions are omitted or a required Cargo feature was left out of the build. `features` lists outer header [Cargo features](./cargo-features.md) (it does not inspect nested layers inside font, call-site, base64, or container deltas).
 
 === "errors"
     Runtime error (exit `1`; `--list` item failures return the batch object above):

@@ -56,49 +56,58 @@ Pass `-0`–`-6` (`--level N`) to `ndelta encode`, or `Options::level(n)` in Rus
 
     { .chart type=bar title="Executables relative to -3 (1.0 = default; lower is better)" }
 
-Medians across 209 source-code pairs (`-3`: 1.68 KiB, 0.67 ms) and 33 executable pairs (`-3`: 550 KiB, 54.4 ms), normalized to `-3` (single-threaded CLI); see [Benchmarks](../explanation/benchmarks.md).
+Medians from the single-threaded CLI level-frontier run across 209 held-out source-code pairs (`-3`: 1.68 KiB, 0.67 ms) and 33 held-out executable pairs (`-3`: 550 KiB, 54.4 ms), normalized to `-3`; see [Benchmarks](../explanation/benchmarks.md).
 
 | Lvl | Use when | What changes |
 | --- | --- | --- |
 | `-0` | Decode speed first (caches, IPC). | Raw copies and literals; largest delta. |
-| `-1` | Fast encode and decode. | Fastest compressed level. |
-| `-2` | Fast text decode. | `-3` matching, fast coding; expands archives only when fast enough to pay. |
-| `-3` | Default. | Balanced; expands gzip, zip, PNG/PDF, and default zstd (`3`–`4`). |
+| `-1` | Fast encode and decode. | Fastest compressed level; leaves archives compressed. |
+| `-2` | Faster decode than `-3` (especially binaries and archives). | `-3` matching, fast coding (~3× faster decode on executables, ~1.2× larger); expands archives only when fast enough to pay. |
+| `-3` | Default. | Balanced; expands gzip, zip, PNG/PDF, and pipe-written default zstd (`3`–`4`). |
 | `-4` | Smaller than `-3`, faster than `-5`. | Deeper matching with `-3` literal coding. |
 | `-5` | Small releases and downloads. | Slower encode; adds text and ARM64 rewriting. |
-| `-6` | Minimum size. | Text context mixing (slower decode); expands xz and high zstd (`16`–`21`). |
+| `-6` | Minimum size. | Text context mixing (slower decode); expands recognized xz and pipe-written high zstd (`16`–`21`). |
 
 ## Compare levels on your files
 
-Test candidate levels on your own files. Example on a gzipped archive:
+Test candidate levels on a gzipped log where one early line changes:
 
 ```bash
-ndelta encode -2 handbook-v1.tar.gz handbook-v2.tar.gz -o v2-l2.nd
-ndelta encode -3 handbook-v1.tar.gz handbook-v2.tar.gz -o v2-l3.nd
-ndelta encode -5 handbook-v1.tar.gz handbook-v2.tar.gz -o v2-l5.nd
-ndelta encode -6 handbook-v1.tar.gz handbook-v2.tar.gz -o v2-l6.nd
+seq -f 'record-%04g: service=api region=eu-west retries=3 timeout_ms=250' 1 200 \
+  | gzip -n > log-v1.gz
+seq -f 'record-%04g: service=api region=eu-west retries=3 timeout_ms=250' 1 200 \
+  | sed '5s/timeout_ms=250/timeout_ms=500/' | gzip -n > log-v2.gz
+
+ndelta encode -1 log-v1.gz log-v2.gz -o v2-l1.nd
+ndelta encode -2 log-v1.gz log-v2.gz -o v2-l2.nd
+ndelta encode -3 log-v1.gz log-v2.gz -o v2-l3.nd
+ndelta encode -5 log-v1.gz log-v2.gz -o v2-l5.nd
+ndelta encode -6 log-v1.gz log-v2.gz -o v2-l6.nd
 ```
 
 !!! output
     ```text
-    wrote v2-l2.nd: 1,644 -> 1,620 bytes (98.5% of new) in 2.5 ms
-    wrote v2-l3.nd: 1,644 -> 222 bytes (13.5% of new) in 2.7 ms
-    wrote v2-l5.nd: 1,644 -> 199 bytes (12.1% of new) in 8.6 ms
-    wrote v2-l6.nd: 1,644 -> 197 bytes (12.0% of new) in 18 ms
+    wrote v2-l1.nd: 216 B (36.1% of 599 B) in 0.7 ms
+    wrote v2-l2.nd: 185 B (30.9% of 599 B) in 1.5 ms
+    wrote v2-l3.nd: 35 B (5.8% of 599 B) in 1.4 ms
+    wrote v2-l5.nd: 35 B (5.8% of 599 B) in 1.7 ms
+    wrote v2-l6.nd: 34 B (5.7% of 599 B) in 4.2 ms
     ```
 
-Here `-2` skips expansion to protect decode speed, while `-3` expands the archive.
+Here `-1` leaves the archive compressed and `-2` skips expansion to protect decode speed, while `-3` and up expand the gzip stream.
 
 ## Slow archive expansion
 
-Both `--xz-high` and `--zstd-high` work from `-2` (`-2`–`-5`, since `-0` and `-1` leave archives compressed) without `-6`'s text context-mixing cost; pass `--no-xz-high` or `--no-zstd-high` at `-6` for the reverse:
+Both `--xz-high` and `--zstd-high` work from `-2` (`-2`–`-5`, since `-0` and `-1` leave archives compressed) without `-6`'s text context-mixing cost; pass `--no-xz-high` or `--no-zstd-high` at `-6` for the reverse (substitute your own archive paths):
 
 ```bash
-ndelta encode -5 --xz-high handbook-v1.tar.xz handbook-v2.tar.xz -o v2.nd
-ndelta encode -5 --zstd-high pkg-v1.tar.zst pkg-v2.tar.zst -o v2.nd
+ndelta encode -5 --xz-high release-v1.tar.xz release-v2.tar.xz -o v2-xz.nd
+ndelta encode -5 --zstd-high pkg-v1.tar.zst pkg-v2.tar.zst -o v2-zstd.nd
 ```
 
+`zstd` expansion targets frames written from a pipe (such as `makepkg`, `tar --zstd`, or `zstd < file`, which omit a content size in the frame header) rather than `zstd file.tar`; `xz` expansion targets streams whose preset, check, and block size `ndelta` can identify. Run `ndelta info` and look for `containers` in `format` to confirm a top-level container layer was used (its absence does not rule out expansion inside a nested layer).
+
 !!! warning
-    Decoders recompress expanded xz and high-level zstd byte for byte (often a few MB/s). Use `--xz-high`, `--zstd-high`, or `-6` only when bandwidth savings outweigh decode CPU.
+    Decoders recompress expanded xz and high-level zstd byte for byte (often a few MB/s), and `--max-slowdown` does not limit archive expansion. Use `--xz-high`, `--zstd-high`, or `-6` only when bandwidth savings outweigh decode CPU.
 
 In Rust: `Options::level(5).xz_high(true)` / `.zstd_high(true)` (or `false` at level 6). For decode-time caps (`--max-slowdown`) and limits, see [Limits](../reference/limits.md); for minimal decoders, see [CLI reference](../reference/cli.md#layer-switches).

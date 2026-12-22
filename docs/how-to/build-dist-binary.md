@@ -66,4 +66,4 @@ RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-Wl,-z,pack-relative-relocs
 cargo build --profile dist --bin ndelta
 ```
 
-Output: `target/dist/ndelta`.
+Output: `target/dist/ndelta` (or `target/dist/ndelta.exe` on Windows).

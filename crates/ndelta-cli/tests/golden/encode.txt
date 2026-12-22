@@ -14,7 +14,7 @@ Examples:
 Levels (-0 to -6, or --level N):
   -0   fastest decode, largest deltas (uncompressed)
   -1   fastest compressed encode and decode
-  -2   faster decode than -3 on text
+  -2   faster decode than -3 (especially binaries and archives)
   -3   balanced size and speed (default)
   -4   smaller than -3; faster decode than -5 on fonts and images
   -5   smaller than -4, slower to encode

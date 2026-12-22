@@ -27,7 +27,7 @@ docolin:
 
 # Build a smaller decoder
 
-Disable unused Cargo features to shrink the native stripped LTO `ndelta` decoder from ~1.01 MB to ~0.52 MB (`std`) or ~0.42 MB (`no_std` + `alloc`; `wasm32` defaults start at 0.87 MB / 0.37 MB gzipped). Linker dead-code elimination drops unused encoder code automatically.
+Disable unused Cargo features to shrink the native stripped LTO `ndelta` decoder from ~1.08 MB to ~0.52 MB (`std`) or ~0.42 MB (`no_std` + `alloc`; `wasm32` defaults start at 0.87 MB / 0.37 MB gzipped). Linker dead-code elimination drops unused encoder code automatically.
 
 ## 1. Disable features in `Cargo.toml`
 
@@ -52,14 +52,16 @@ See [Cargo features and platforms](../reference/cargo-features.md) for each feat
 Cargo feature names map 1:1 to encoder flags. Disable every feature you omitted from the decoder, or decoding returns `Error::MissingFeature("<name>")`. These seven flags cover all optional layers across every level (disabling `containers` disables `corrections` and `xz`; `--no-zstd` also disables standalone `zstd` frames at `-2` or with `--zstd-after`):
 
 === "CLI"
+    Using the `log-v1.gz` / `log-v2.gz` pair from [Choose a compression level](./choose-a-level.md#compare-levels-on-your-files):
+
     ```bash
     ndelta encode --no-containers --no-zstd --no-jvm --no-fonts --no-base64 --no-words --no-cm \
-      handbook-v1.tar.gz handbook-v2.tar.gz -o handbook-nocont.nd
+      log-v1.gz log-v2.gz -o log-nocont.nd
     ```
 
     !!! output
         ```text
-        wrote handbook-nocont.nd: 1,644 -> 1,599 bytes (97.3% of new) in 1.5 ms
+        wrote log-nocont.nd: 179 B (29.9% of 599 B) in 0.7 ms
         ```
 
 === "Rust"
@@ -78,20 +80,21 @@ Cargo feature names map 1:1 to encoder flags. Disable every feature you omitted 
     let delta: Vec<u8> = ndelta::encode_with(&base, &new, opts);
     ```
 
-Notice the trade-off on `.tar.gz`: without `containers`, compressed archives diff as raw bytes (1,599 B vs 222 B). If you patch compressed archives, keep `containers` or diff uncompressed payloads.
+Notice the trade-off on `.gz`: without `containers`, compressed streams diff as raw bytes (179 B vs 35 B). If you patch compressed archives, keep `containers` or diff uncompressed payloads.
 
-## 3. Verify with `ndelta info`
+## 3. Inspect headers and test with your trimmed build
 
-Pass the base file (used to compute rebuilt size) and delta to check required features before shipping—or add `--json` in CI to assert the `features` array matches your decoder build. Against a default encode (`ndelta encode handbook-v1.tar.gz handbook-v2.tar.gz -o handbook-tar-l3.nd`):
+`ndelta info` reads outer delta headers without decoding—useful as a quick pre-flight check (or with `--json` in CI), though it does not inspect nested layers inside font, call-site, base64, or container deltas and does not verify the base or integrity check unless `--decode` is passed. Encode a default delta and inspect both:
 
 ```bash
-ndelta info handbook-v1.tar.gz handbook-tar-l3.nd
+ndelta encode log-v1.gz log-v2.gz -o log-l3.nd
+ndelta info log-v1.gz log-l3.nd
 ```
 
 !!! output
     ```text
-    delta     222 B
-    rebuilds  1.6 KiB (1,644 bytes)
+    delta     35 B
+    rebuilds  599 B
     check     none
     format    containers (expanded archives/streams)
     requires  base file; features: containers
@@ -100,14 +103,16 @@ ndelta info handbook-v1.tar.gz handbook-tar-l3.nd
 With `containers` disabled:
 
 ```bash
-ndelta info handbook-v1.tar.gz handbook-nocont.nd
+ndelta info log-v1.gz log-nocont.nd
 ```
 
 !!! output
     ```text
-    delta     1.6 KiB (1,599 bytes)
-    rebuilds  1.6 KiB (1,644 bytes)
+    delta     179 B
+    rebuilds  599 B
     check     none
     format    copies and literals
     requires  base file only
     ```
+
+To guarantee a patch decodes cleanly—including nested layers and integrity checks—test it with your actual trimmed decoder build (or run `ndelta info --decode` with the real base when verifying with the full CLI).

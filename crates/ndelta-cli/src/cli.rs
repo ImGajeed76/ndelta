@@ -171,7 +171,7 @@ const OPTS: &[Opt] = &[
     Opt { name: "--no-xz-high", alias: None, value: None, on: E, shown: E, group: OptGroup::Tuning, key: Key::NoXzHigh, alt: &[], help: "at -6, skip expanding .xz streams (faster decode)" },
     Opt { name: "--no-zstd-high", alias: None, value: None, on: E, shown: E, group: OptGroup::Tuning, key: Key::NoZstdHigh, alt: &[], help: "at -6, skip expanding zstd level 16-21 streams" },
     Opt { name: "--words", alias: None, value: None, on: E, shown: E, group: OptGroup::Tuning, key: Key::Words, alt: &[], help: "enable word-dictionary text rewriting at levels -1 to -4 (on at -5..-6)" },
-    Opt { name: "--zstd-after", alias: None, value: None, on: E, shown: E, group: OptGroup::Tuning, key: Key::ZstdAfter, alt: &[], help: "at -1, allow zstd-compressed trailing binary data (on at -2..-6)" },
+    Opt { name: "--zstd-after", alias: None, value: None, on: E, shown: E, group: OptGroup::Tuning, key: Key::ZstdAfter, alt: &[], help: "from -1, code mostly new binary data as one zstd frame after the base (default at -2)" },
     Opt { name: "--big-streams", alias: None, value: None, on: E, shown: E, group: OptGroup::Tuning, key: Key::BigStreams, alt: &[], help: "expand compressed streams up to 4 GiB each / 4 GiB total (default: 256 MiB / 1 GiB; 32-bit stays 256 MiB)" },
     Opt { name: "--max-slowdown", alias: None, value: Some("PCT"), on: E, shown: E, group: OptGroup::Tuning, key: Key::MaxSlowdown, alt: &[], help: "only pick a smaller coding if decode stays within PCT% of fastest (min 100, or none; default: 125 at -1..-3, 150 at -4, 400 at -5, 1000 at -6)" },
     Opt { name: "--limit", alias: None, value: Some("NAME=VALUE"), on: E, shown: E, group: OptGroup::Tuning, key: Key::Limit, alt: &[], help: "override an advanced encoder limit (see below; repeatable)" },
@@ -1081,7 +1081,7 @@ fn encode_all_sections(p: &mut Page, col: usize) {
 const LEVELS: [(&str, &str); 7] = [
     ("-0", "fastest decode, largest deltas (uncompressed)"),
     ("-1", "fastest compressed encode and decode"),
-    ("-2", "faster decode than -3 on text"),
+    ("-2", "faster decode than -3 (especially binaries and archives)"),
     ("-3", "balanced size and speed (default)"),
     ("-4", "smaller than -3; faster decode than -5 on fonts and images"),
     ("-5", "smaller than -4, slower to encode"),

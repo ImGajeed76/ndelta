@@ -17,7 +17,9 @@ docolin:
   status: draft
   aliases:
     - batch decode
+    - batch encode
     - decode list
+    - encode list
     - reuse decoder
     - decode_into
   prev: ./untrusted-deltas.md
@@ -29,12 +31,17 @@ docolin:
 Skip per-file startup and table setup: batch files in one CLI run or reuse a `Decoder` in Rust.
 
 === "CLI"
-    Create a tab-separated manifest `batch/items.txt` (`BASE<TAB>NEW<TAB>DELTA`) for simple pairs:
+    Create sample files and a tab-separated manifest `batch/items.txt` (`BASE<TAB>NEW<TAB>DELTA`) for simple pairs:
 
-    ```text
-    batch/ch1-v1.md	batch/ch1-v2.md	batch/ch1.nd
-    batch/ch2-v1.md	batch/ch2-v2.md	batch/ch2.nd
-    batch/ch3-v1.md	batch/ch3-v2.md	batch/ch3.nd
+    ```bash
+    mkdir -p batch
+    printf 'v1 chapter 1\n' > batch/ch1-v1.md; printf 'v2 chapter 1\n' > batch/ch1-v2.md
+    printf 'v1 chapter 2\n' > batch/ch2-v1.md; printf 'v2 chapter 2\n' > batch/ch2-v2.md
+    printf 'v1 chapter 3\n' > batch/ch3-v1.md; printf 'v2 chapter 3\n' > batch/ch3-v2.md
+
+    printf 'batch/ch1-v1.md\tbatch/ch1-v2.md\tbatch/ch1.nd\n' > batch/items.txt
+    printf 'batch/ch2-v1.md\tbatch/ch2-v2.md\tbatch/ch2.nd\n' >> batch/items.txt
+    printf 'batch/ch3-v1.md\tbatch/ch3-v2.md\tbatch/ch3.nd\n' >> batch/items.txt
     ```
 
     Or use JSONL / a JSON array for multi-version histories, earlier `-d` deltas, or mixed batches:
@@ -44,21 +51,34 @@ Skip per-file startup and table setup: batch files in one CLI run or reuse a `De
     {"earlier": ["batch/ch1-v1.md", {"delta": "batch/ch1.nd"}], "new": "batch/ch1-v3.md", "delta": "batch/ch1-v3.nd"}
     ```
 
-    Encode or decode it across all cores using the exact same manifest (or `--list -` for stdin):
+    Encode all items in one process across all cores (or pass `--list -` to read the manifest from stdin):
 
     ```bash
     ndelta encode --list batch/items.txt
+    ```
+
+    !!! output
+        ```text
+        encoded 3 items in 1.4 ms
+        ```
+
+    Decode using the exact same manifest. On a machine that only has the bases and deltas, omit `-f`; if the `NEW` files already exist (as in this local round trip), `-f` overwrites them in place:
+
+    ```bash
     ndelta decode -f --list batch/items.txt
     ```
 
     !!! output
         ```text
-        decoded 3 items in 0.5 ms
+        decoded 3 items in 0.6 ms
         ```
+
+    !!! warning
+        Running `ndelta decode -f --list` on the same manifest overwrites the `NEW` paths listed in column 2 (or `"new"`). To keep originals untouched when verifying locally, point column 2 to fresh output paths in a separate manifest.
 
     - Refuses to overwrite existing outputs unless `-f` / `--force` is passed.
     - Independent items run in parallel; chained items where a later entry reads an earlier entry's output wait automatically.
-    - All items run; failures skip writing that item's output, print to stderr, and exit `1` at the end.
+    - All valid items run; failures skip writing that item's output, print to stderr, and exit `1` at the end.
 
     Use `--threads N` to cap workers, `--json` for structured output, or `--max-output SIZE --max-memory SIZE` for untrusted inputs; see [CLI reference](../reference/cli.md#batch-list-format) for manifest rules and option details.
 

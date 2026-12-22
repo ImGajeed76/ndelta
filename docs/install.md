@@ -41,8 +41,10 @@ Requires Rust 1.92+ (`rustc --version`). Source install from Git only (not on cr
 
     !!! output
         ```text
-        ndelta 0.1.0 (ed11e15c 2026-11-23)
+        ndelta 0.1.0 (<commit> <date>)
         ```
+
+    Builds from a source archive without Git metadata print `ndelta 0.1.0`.
 
     For a smaller binary, see [Build a static release binary](./how-to/build-dist-binary.md). For completions and the man page, see [CLI reference](./reference/cli.md#completions-and-man-page).
 

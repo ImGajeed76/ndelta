@@ -26,9 +26,9 @@ docolin:
 # Delta format
 
 !!! info "Format version 1 is frozen"
-    Every delta the version 1 decoder accepts on the day of the freeze, every later `ndelta` decoder accepts and decodes to the same output. See [Stability promise](#stability-promise).
+    Every delta the version 1 decoder accepts on the day of the freeze, every later `ndelta` decoder implementing the same layers accepts and decodes to the same output. See [Stability promise](#stability-promise).
 
-Authoritative wire specification: [`research/FORMAT.md`](../../research/FORMAT.md). Static trained tables live in `research/format-data` in the repository.
+Authoritative wire specification: [`research/FORMAT.md`](https://github.com/ImGajeed76/ndelta/blob/main/research/FORMAT.md). Static trained tables live in [`research/format-data`](https://github.com/ImGajeed76/ndelta/tree/main/research/format-data) in the repository.
 
 ## Structure
 
@@ -41,13 +41,13 @@ Unknown or retired tags are refused; the Rust crate reports them as `Error::Unsu
 
 ## Conformance
 
-Every core layout, level 0, filter, history, base64, font, word, and check layer is mandatory for a conforming decoder and fully specified in [`research/FORMAT.md`](../../research/FORMAT.md) and `research/format-data`.
+Every core layout, level 0, executable/table filter (except filter 5 below), history, base64, font, word, and check layer is mandatory for a conforming decoder and fully specified in [`research/FORMAT.md`](https://github.com/ImGajeed76/ndelta/blob/main/research/FORMAT.md) and `research/format-data`.
 
-The **archive/container, `xz`, and `zstd` layers are optional for conformance**. Because they rebuild compressed streams byte for byte as specific encoders write them, their exact output is defined by `ndelta`'s three reference crates in `crates/` rather than re-specified step by step in prose:
+The **archive/container (`0x40` and filter 5), `xz`, and `zstd` layers are optional for conformance**. Because they rebuild compressed streams byte for byte as specific encoders write them, their exact output is defined by `ndelta`'s three reference crates in `crates/` rather than re-specified step by step in prose:
 
 | Layer | Feature name(s) | Reference crate |
 | --- | --- | --- |
-| Deflate / gzip / zip / PNG / PDF (`containers` = zlib recipes, `corrections` = non-zlib deflate) | `containers`, `corrections` | `ndelta-deflate` |
+| Deflate / gzip / zip / PNG / PDF (`0x40` and filter 5; `containers` = zlib recipes, `corrections` = non-zlib deflate) | `containers`, `corrections` | `ndelta-deflate` |
 | `xz` streams (inside `0x40` containers) | `xz` | `ndelta-xz` |
 | `zstd` frames (inside `0x40` or `0x90`) | `zstd` | `ndelta-zstd` |
 
@@ -55,13 +55,13 @@ A conforming decoder may omit any of these layers and must then refuse deltas re
 
 ## Stability promise
 
-Every byte string the version 1 decoder accepts on the day of the freeze, every later decoder accepts and decodes to the same output. "Accepted" means the forms [`research/FORMAT.md`](../../research/FORMAT.md) allows: its canonical forms and the forms it lists as non-canonical by design.
+Every byte string the version 1 decoder accepts on the day of the freeze, every later decoder implementing those layers accepts and decodes to the same output. "Accepted" means the forms [`research/FORMAT.md`](https://github.com/ImGajeed76/ndelta/blob/main/research/FORMAT.md) allows: its canonical forms and the forms it lists as non-canonical by design.
 
 A later decoder:
 
-- refuses no delta the version 1 decoder accepts;
+- refuses no delta the version 1 decoder accepts (for the layers it implements);
 - accepts nothing differently: every accepted delta decodes to the same output;
 - may fix crashes, hangs and other bugs (a delta that crashed the decoder was never accepted);
 - may give a refused delta a different error kind (`Error::Corrupt`, `Error::Truncated` and the others are library API and can change in a normal release).
 
-The format grows only through values the specification keeps for later versions, which version 1 refuses. A stored corpus of frozen deltas checks the promise on every build. See "Compatibility" in [`research/FORMAT.md`](../../research/FORMAT.md).
+The format grows only through values the specification keeps for later versions, which version 1 refuses. A stored corpus of frozen deltas (`crates/ndelta/tests/data/frozen`) checks the promise on every build. See "Compatibility" in [`research/FORMAT.md`](https://github.com/ImGajeed76/ndelta/blob/main/research/FORMAT.md).

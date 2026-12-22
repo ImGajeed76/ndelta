@@ -12,7 +12,7 @@ sitemap:
         url: ./choose-a-level.md
       - title: Decode untrusted deltas
         url: ./untrusted-deltas.md
-      - title: Batch decode many deltas
+      - title: Batch encode and decode
         url: ./batch-decode.md
       - title: Stream large files
         url: ./stream-large-files.md

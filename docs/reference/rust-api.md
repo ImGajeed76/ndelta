@@ -39,7 +39,24 @@ All items are exported at the crate root (`ndelta::*`). Pure Rust (1.92+, editio
 | `decode` | `fn decode<B: Base + ?Sized>(base: &B, delta: &[u8]) -> Result<Vec<u8>, Error>` | Rebuild `new` from `base` and `delta` (default `DecodeOptions`). |
 | `decode_with` | `fn decode_with<B: Base + ?Sized>(base: &B, delta: &[u8], options: DecodeOptions) -> Result<Vec<u8>, Error>` | Rebuild `new` with `options`. |
 | `decoded_len` | `fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error>` | Rebuilt byte length from headers without decoding; `Error::NeedsEarlier` for multi-version deltas. |
+| `inspect` | `fn inspect(base_len: usize, delta: &[u8]) -> Result<Info, Error>` | Header-only metadata report ([`Info`](#info)): rebuilt length (if known without decoding), `versions_needed`, `checked`, and outer `features`. |
 | `history_window` | `const fn history_window(options: Options) -> usize` | Recent versions `encode_with` can inspect (`usize::MAX` by default, or `n + 1` with `Options::history_window(Some(n))`); encoding is also bounded by `Options::history_bytes`, and omitting older whole versions leaves output unchanged. |
+
+### `Info`
+
+Returned by `ndelta::inspect(base_len, delta)`. `#[non_exhaustive]`, `Clone`, `Debug`, `PartialEq`, `Eq`:
+
+```rust
+#[non_exhaustive]
+pub struct Info {
+    pub output_len: Option<usize>,       // None if history is needed or build lacks a feature
+    pub versions_needed: usize,          // 1 for single-base, N for history deltas
+    pub checked: bool,                   // true if delta carries a 4-byte integrity checksum (5 bytes with tag)
+    pub features: Vec<&'static str>,     // outer header Cargo features required (outermost first)
+}
+```
+
+`inspect` validates headers without decoding and does not check whether `base` matches or verify `--check`. `Info::features` reports outer header layers (including the word layer's inner core delta) and segmented archive entries, not layers nested inside font, base64, or container deltas or the call-site layer's rows; a decoder lacking a nested feature returns `Error::MissingFeature` when decoding it.
 
 ### Streaming functions (`std` feature)
 
@@ -64,27 +81,27 @@ Every builder method has signature `pub const fn <name>(self, value: <T>) -> Sel
 | Builder method | Default | Description |
 | --- | --- | --- |
 | `threads(usize)` | `0` (all cores) | Max worker threads (ignored without `std`); identical output for any count. |
-| `check(bool)` | `false` | Append 5-byte integrity check of `new` (verified automatically on decode when present). |
+| `check(bool)` | `false` | Append a 4-byte integrity checksum (XXH64's low 32 bits, 5 bytes with its 1-byte tag) of `new`, verified automatically on decode when present. |
 | `history_window(Option<usize>)` | `None` (all given) | Earlier versions considered besides the one before (`Some(0)`: only the one before; `None`: all). Bounds encode time and memory; also caps `Chain` retention. |
 | `history_bytes(Option<usize>)` | `Some(1 << 30)` (1 GiB) | Max total bytes of earlier versions considered besides the one before, nearest first (`Some(0)`: only the one before; `None`: unlimited). Bounds encode memory; also caps `Chain` retention. |
 | `history_refs(Option<usize>)` | `Some(7)` | Max earlier versions a delta may name besides the one before (`Some(0)`: none; `None`: unlimited). Bounds joined-encode cost and per-copy overhead. |
 | `limits(Limits)` | `Limits::new()` | Encoder size and memory limits (see [`Limits`](#limits-limit-and-limiterror)), passed by value. |
 | `search_depth(u8)` | `1` | Parser searches this many times as far (`1`–`16`, clamped): more index ways and suffix-array candidates, longer matches before stopping; encodes up to that many times as long, decodes as fast. |
-| `max_slowdown(Option<u16>)` | `-1`–`-3`: `125`, `-4`: `150`, `-5`: `400`, `-6`: `1000` | Cap on modelled decoding time, percent of the fastest candidate (`>= 100`, clamped; `None`: no cap). Levels 1–3 still price slower codings against size; for size first at any decode cost, use level 5 or 6 with `None`. Passing a level's default leaves output unchanged. |
+| `max_slowdown(Option<u16>)` | `-1`–`-3`: `125`, `-4`: `150`, `-5`: `400`, `-6`: `1000` | Cap on modelled decoding time, percent of the fastest candidate (`>= 100`, clamped; `None`: no cap). Levels 1–3 still price slower codings against size; for size first at any decode cost, use level 5 or 6 with `None`. Does not limit archive expansion, the font layer, or level 6 binary context mixing. Passing a level's default leaves output unchanged. |
 | `big_streams(bool)` | `false` | Container streams up to 4 GiB of plain text, 4 GiB in all (else 256 MiB and 1 GiB; 32-bit stays 256 MiB); more memory when encoding and decoding. Bypasses `Limits::archive_stream_from`. |
 | `containers(bool)` | *level*: from level 2 (executables from 3) | Gzip, zip, PNG, PDF stream expansion (`containers` feature); `true` works from level 1 (level 0 writes raw operations only). |
 | `corrections(bool)` | `true` | Permit non-zlib deflate rebuild via corrections (`corrections` feature). |
-| `xz(bool)` | `true` | Permit xz expansion (`xz` feature; at level 6, or wherever `xz_high(true)`). |
+| `xz(bool)` | `true` | Permit recognized xz stream expansion (`xz` feature; at level 6, or wherever `xz_high(true)`). |
 | `xz_high(bool)` | *level*: level 6 | xz streams rebuilt at the xz tools' slow presets (requires `xz(true)` and containers). |
-| `zstd(bool)` | `true` | Permit zstd tool frames (zstd levels 3–4; 16–21 with `zstd_high(true)`; `zstd` feature) and standalone `zstd_after` frames. |
-| `zstd_high(bool)` | *level*: level 6 | Enable zstd levels 16–21 below level 6, or disable at level 6 when `false` (requires `zstd(true)` and containers). |
+| `zstd(bool)` | `true` | Permit pipe-written zstd tool frames (zstd levels 3–4; 16–21 with `zstd_high(true)`; `zstd` feature) and standalone `zstd_after` frames. |
+| `zstd_high(bool)` | *level*: level 6 | Enable pipe-written zstd levels 16–21 below level 6, or disable at level 6 when `false` (requires `zstd(true)` and containers). |
 | `jvm(bool)` | `true` | Permit DEX and Java class renumbering (`jvm` feature). |
 | `fonts(bool)` | *level*: from level 3 | TrueType `glyf`/`loca` outline transforms (`fonts` feature). |
-| `codesign(bool)` | *level*: from level 3 | Mach-O page hashes left out and recomputed by the decoder (filter 8); where set at levels 0–2, taken by size alone. |
+| `codesign(bool)` | *level*: from level 3 | Mach-O page hashes left out and recomputed by the decoder; where set at levels 0–2, taken by size alone. |
 | `call_sites(bool)` | *level*: from level 3 | Executables' call-site tables coded against the base's. |
 | `zstd_after(bool)` | *level*: level 2 | One zstd frame compressed after the base for mostly new binary data, where clearly smaller (`zstd` feature; up to `Limits::zstd_after_max`); `true` works from level 1. |
 | `base64(bool)` | *level*: from level 2 | Long base64 runs decoded before the delta (`base64` feature; tried as `Limits::base64_share` says). |
-| `words(bool)` | *level*: from level 5 | Base-vocabulary text rewriting (`words` feature); `true` enables it at any level, `false` disables it at levels 5–6. |
+| `words(bool)` | *level*: from level 5 | Base-vocabulary text rewriting (`words` feature); `true` enables it at levels 1–4 (level 0 writes raw operations only), `false` disables it at levels 5–6. |
 | `cm(bool)` | `true` | Permit context-mixing literals at level 6 (`cm` feature). |
 
 ## `Limits`, `Limit`, and `LimitError`
@@ -156,14 +173,14 @@ pub enum LimitError {
 | --- | --- | --- |
 | `pub const fn new() -> Self` | — | Default settings. |
 | `pub const fn max_output(self, bytes: usize) -> Self` | `usize::MAX` | Cap rebuilt output and rebuilt history versions at `bytes` (`Error::TooLarge`). For untrusted deltas, set `max_memory` as well. |
-| `pub const fn max_memory(self, bytes: Option<usize>) -> Self` | `None` (no limit beyond the format's own) | Refuse deltas needing more than `bytes` of memory besides the output, what the base's streams expand to and each thread's fixed state (`Error::TooLarge` before allocating): container inner output and rebuilt streams, `xz`/`zstd` compressor tables, copies and transforms of the base by layers, the streams of a base a layer made rather than the caller's bytes untouched (a filter's copy or the base it filters in place, filter 10's remapped copy, the word layer's rewritten base, the call-site rows, a history's versions joined or rebuilt, base64's expanded base, a font's transformed one), layer and archive-entry outputs, history versions. Peak heap at most `bytes + T × W + E + O` (see its rustdoc; `W` = 8 MiB a thread, 64 MiB with context mixing). |
+| `pub const fn max_memory(self, bytes: Option<usize>) -> Self` | `None` (no limit beyond the format's own) | Refuse deltas needing more than `bytes` of memory besides the output, what the base's streams expand to and each thread's fixed state (`Error::TooLarge` before allocating): container inner output and rebuilt streams, `xz`/`zstd` compressor tables, copies and transforms of the base by layers (filtered copies, DEX/Java remapped copies, rewritten word-layer bases, call-site tables, base64/font transforms), layer and archive-entry outputs, and rebuilt history versions. Peak heap is at most `bytes + T × W + E + O` (see its rustdoc; `W` = 8 MiB per thread, 64 MiB with level 6 context mixing). |
 | `pub const fn threads(self, threads: usize) -> Self` | `0` (adaptive, up to all cores) | Max worker threads (ignored without `std`). |
 | `pub const fn stream_ahead(self, bytes: Option<usize>) -> Self` | 64 MiB | Decoded bytes a stream decoder holds ahead of its writing, beyond a segment a thread (at least one segment; `None`: a segment more a thread). More can keep many cores busy at that much more memory. |
 | `pub const fn xz_memory(self, bytes: Option<usize>) -> Self` | 1 GiB | RAM budget for parallel threads rebuilding xz streams (at least 1 thread; `None`: any; kept in whole MiB; reaches worker threads); same output on any count. |
 
 ## `Encoder` and `Decoder`
 
-Reusable per-thread state (`Debug`, `Default`, `Send`, not `Sync` — keep one per thread or wrap in a `Mutex`) retaining model tables and scratch memory across calls.
+Reusable state (`Debug`, `Default`, `Send`, `Sync`) retaining model tables and scratch memory across calls. Because encoding and decoding take `&mut self`, keep one per thread or wrap in a `Mutex`.
 
 | Type | Methods | Notes |
 | --- | --- | --- |
@@ -191,14 +208,19 @@ Passed oldest first; each `Version::Delta` rebuilds from preceding entries.
 
 ### `Chain`
 
-Stateful multi-version encoder/decoder (`Clone`, `Debug`, `Send`, not `Sync`) retaining earlier versions allowed by `Options::history_window` and `Options::history_bytes` without rebuilding earlier deltas. A reader needs limits at least as large as the encoder's (or `None`), or `read` returns `Error::NeedsEarlier`.
+Stateful multi-version encoder/decoder (`Clone`, `Debug`, `Send`, `Sync`; mutation takes `&mut self`) retaining earlier versions allowed by `Options::history_window` and `Options::history_bytes` without rebuilding earlier deltas. A reader needs limits at least as large as the encoder's (or `None`), or `read` returns `Error::NeedsEarlier`.
 
 | Method | Signature | Description |
 | --- | --- | --- |
 | `new` | `fn new(options: Options) -> Self` | Empty history. |
 | `after` | `fn after(history: &[Version], options: Options, decode: DecodeOptions) -> Result<Self, Error>` | Continue `history`, rebuilding only the retained versions once. |
 | `push` | `fn push(&mut self, new: &[u8]) -> Vec<u8>` | Encode `new` against retained versions and append it. |
-| `read` | `fn read(&mut self, delta: &[u8], options: DecodeOptions) -> Result<Vec<u8>, Error>` | Decode `delta` against retained versions and append rebuilt version. |
+| `read` | `fn read(&mut self, delta: &[u8], options: DecodeOptions) -> Result<Vec<u8>, Error>` | Decode `delta` against retained versions, append it, and return an owned copy (`Vec<u8>`). |
+| `read_ref` | `fn read_ref(&mut self, delta: &[u8], options: DecodeOptions) -> Result<&[u8], Error>` | Like `read`, returning a borrowed slice of the retained version without copying. |
+| `len` | `fn len(&self) -> usize` | Number of versions currently retained (latest plus retained earlier versions; `0` when empty). |
+| `is_empty` | `fn is_empty(&self) -> bool` | `true` before the first `push` or `read`. |
+| `latest` | `fn latest(&self) -> Option<&[u8]>` | Borrow the most recently pushed or read version, if any. |
+| `options` | `const fn options(&self) -> Options` | The `Options` this chain encodes with. |
 
 ## `Error`
 

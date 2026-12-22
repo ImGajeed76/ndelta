@@ -26,23 +26,27 @@ docolin:
 
 # Decode untrusted deltas safely
 
-A few bytes of delta can describe gigabytes of output, or of data the decoder expands and compresses again. Cap output size and memory, verify integrity, and bound CPU time.
+A few bytes of delta can describe gigabytes of output, or of data the decoder expands and compresses again. Cap output size and memory, verify integrity, and bound CPU time. Examples below use `handbook-v1.md`, `handbook-v2.md`, and `v2.nd` from [Quickstart](../quickstart.md).
 
 ## 1. Cap output size and memory
 
 By default, both output size and the decoder's memory are unlimited. For untrusted deltas, set **both**:
 
 - `--max-output` / `DecodeOptions::max_output`: refuses deltas whose rebuilt output exceeds the limit before decoding (`Error::TooLarge`, exit `1`).
-- `--max-memory` / `DecodeOptions::max_memory`: refuses deltas that need more memory than the limit besides the output, what the streams in your `BASE` expand to and each thread's fixed tables—expanded containers, the `xz` / `zstd` tables to compress them again (up to hundreds of MiB at their high levels), copies of `BASE` that layers make (the words layer's dictionary of it, as it is made), history versions, the streams of a base a layer made rather than your `BASE` untouched, such as a history version, a filtered or rewritten copy of `BASE`, or base64's or a font's expanded one (`Error::TooLarge`, exit `1`, before allocating). A decode then peaks at most at the limit plus 8 MiB a thread (64 MiB a thread decoding level 6's context mixing), what `BASE`'s streams expand to (three times; a stream the scan gives up on up to its limit, 256 MiB), small tables (at most 33 bytes a byte of `BASE` and 64 a byte of the delta), and the output.
+- `--max-memory` / `DecodeOptions::max_memory`: refuses deltas that need more than this much **extra memory** (expanded archives, `xz`/`zstd` recompression tables, rewritten base copies, and rebuilt history versions) before allocating it (`Error::TooLarge`, exit `1`). Total process memory can still be higher—budget the limit plus:
+  - **8 MiB per thread** (or **64 MiB per thread** when decoding `-6` context-mixing deltas),
+  - **the rebuilt output** (`--max-output`), and
+  - **about 3× what archives inside your `BASE` expand to** (plus small per-byte tables).
+  See [`DecodeOptions::max_memory`](../reference/rust-api.md#decodeoptions) for the exact accounting.
 
 === "CLI"
     ```bash
-    ndelta decode --max-output 200 --max-memory 4M handbook-v1.md v2.nd -o rebuilt.md
+    ndelta decode --max-output 200 --max-memory 4M handbook-v1.md v2.nd -o rebuilt-small.md
     ```
 
     !!! output
         ```text
-        error: 'v2.nd' rebuilds 414 bytes, more than --max-output 200
+        error: 'v2.nd' rebuilds 414 B, exceeding --max-output 200 B
         ```
 
     Suffixes `K`, `M`, `G`, `T` mean KiB, MiB, GiB, TiB (e.g. `10M`).
@@ -63,9 +67,9 @@ By default, both output size and the decoder's memory are unlimited. For untrust
 
 ## 2. Verify authenticity and integrity
 
-Against hostile senders, verify a cryptographic signature or SHA-256 hash of the delta (before decoding) or rebuilt file (after decoding) yourself.
+Against hostile senders, verify a cryptographic signature with a **trusted key**, or compare the delta's (or rebuilt file's) SHA-256 against an **expected digest obtained from a trusted channel**—never a digest supplied alongside the patch by the same untrusted sender.
 
-When you control encoding and want to catch accidental corruption or a wrong base, add `--check` or `Options::default().check(true)`. Decoders verify the 5-byte check automatically (`Error::Mismatch` on failure):
+When you control encoding and want to catch accidental corruption or a wrong base, add `--check` or `Options::default().check(true)`. This adds a 4-byte non-cryptographic checksum (XXH64's low 32 bits, 5 bytes on the wire including its 1-byte wrapper tag), verified automatically on decode (`Error::Mismatch` on failure):
 
 ```bash
 ndelta encode --check handbook-v1.md handbook-v2.md -o v2-checked.nd
@@ -74,17 +78,17 @@ ndelta decode handbook-v2.md v2-checked.nd -o bad.md
 
 !!! output
     ```text
-    wrote v2-checked.nd: 414 -> 21 bytes (5.1% of new) in 0.8 ms
-    error: 'v2-checked.nd' rebuilt data that fails its check: it was made from
-           another base, or is damaged; nothing was written
+    wrote v2-checked.nd: 21 B (5.1% of 414 B) in 0.6 ms
+    error: 'v2-checked.nd' failed integrity check (wrong base or corrupt delta); no
+           output file was written
     ```
 
-With `-o`, a failed check leaves the target untouched. On stdout, unverified bytes stream before the check finishes; discard them if `ndelta` exits `1`.
+With `-o`, `ndelta` normally writes a temporary file beside the target and renames it only on success, leaving the target untouched on failure. If the target directory denies creating temporary files and an allowed overwrite (`-f`, or `y` at the prompt) targets an existing writable file that is not an input, the CLI falls back to writing in place—so for untrusted inputs, always decode to a fresh path in a writable staging directory and move it into place only after exit `0`. On stdout, unverified bytes stream before the check finishes; discard them if `ndelta` exits `1`.
 
 ## 3. Bound CPU time
 
 !!! warning
-    `--max-output` and `--max-memory` bound bytes, not CPU time. Deltas that expand archives make the decoder recompress `xz` or high-level `zstd` at a few MB/s, which can busy a worker for minutes at large limits. A crafted DEX file in `BASE` whose classes share overlapping class data makes the DEX remap walk the same bytes once per class: time that grows with the square of the file's size.
+    `--max-output` and `--max-memory` bound bytes, not CPU time. Deltas that expand archives make the decoder recompress `xz` or high-level `zstd` at a few MB/s, which can busy a worker for minutes at large limits.
 
 - Keep `--max-output` and `--max-memory` as small as possible.
 - Limit parallelism with `--threads 1` or `DecodeOptions::new().threads(1)`. `ndelta` has no built-in timeout; run untrusted decodes in a subprocess with an external timeout if you need hard cancellation.

@@ -26,159 +26,16 @@ docolin:
 
 # Delta-compress a version history
 
-Pass earlier versions (files or deltas) to `ndelta`; the encoder considers the versions given, and deltas may name any earlier version for reverts, restores, and merges.
+Pass earlier versions (files or deltas) to `ndelta`; the encoder considers the versions given, and deltas may name any earlier version for reverts, restores, and merges. In the walkthrough below, restoring deleted sections from an older revision shrinks the patch from **248 B** (against `v3.md` alone) to **12 B**.
 
 ## 1. Create a four-version history
 
-Start with four versions of an operations handbook (`v1.md`–`v4.md`). `v2.md` edits two lines, `v3.md` replaces the runbooks with a postmortem template, and `v4.md` restores the runbooks below the template:
+Create a temporary directory and write four versions of an operations handbook (`v1.md`–`v4.md`). `v2.md` edits two lines, `v3.md` replaces the runbooks with a postmortem template, and `v4.md` restores the runbooks below the template:
 
-=== "v1 → v2"
-    !!! diff "v1.md → v2.md"
-        ```markdown
-        # Operations Handbook
-
-        Release: v1.4.0
-
-        ## Runbooks
-
-        ### High API latency
-        1. Check `p99` latency by region in Grafana.
-        2. Inspect database pool saturation and slow-query logs.
-        3. Drain the slowest availability zone if errors exceed 1%.
-
-        ### Queue backlog
-        1. Verify worker pods are healthy and not crash-looping.
-        2. Scale consumers up by 2x while backlog exceeds 10,000 jobs.
-        3. Pause low-priority backfill tasks until lag drops below 60s.
-
-        ### Rollback
-        1. Re-tag the previous known-good image in the deploy manifest.
-        2. Apply the rollback and watch error rates for 15 minutes.
-        ```
-
-        ```markdown
-        # Operations Handbook
-
-        Release: v1.5.0
-
-        ## Runbooks
-
-        ### High API latency
-        1. Check `p99` latency by region in Grafana.
-        2. Inspect database pool saturation and slow-query logs.
-        3. Drain the slowest availability zone if errors exceed 1%.
-
-        ### Queue backlog
-        1. Verify worker pods are healthy and not crash-looping.
-        2. Scale consumers up by 2x while backlog exceeds 10,000 jobs.
-        3. Pause low-priority backfill tasks until lag drops below 60s.
-
-        ### Rollback
-        1. Re-tag the previous known-good image in the deploy manifest.
-        2. Apply the rollback and watch error rates for 10 minutes.
-        ```
-
-=== "v2 → v3"
-    !!! diff "v2.md → v3.md"
-        ```markdown
-        # Operations Handbook
-
-        Release: v1.5.0
-
-        ## Runbooks
-
-        ### High API latency
-        1. Check `p99` latency by region in Grafana.
-        2. Inspect database pool saturation and slow-query logs.
-        3. Drain the slowest availability zone if errors exceed 1%.
-
-        ### Queue backlog
-        1. Verify worker pods are healthy and not crash-looping.
-        2. Scale consumers up by 2x while backlog exceeds 10,000 jobs.
-        3. Pause low-priority backfill tasks until lag drops below 60s.
-
-        ### Rollback
-        1. Re-tag the previous known-good image in the deploy manifest.
-        2. Apply the rollback and watch error rates for 10 minutes.
-        ```
-
-        ```markdown
-        # Operations Handbook
-
-        Release: v1.6.0
-
-        ## Postmortem template
-
-        ### Summary
-        - Incident ID, date, duration, and customer-visible impact.
-        - Service owner and incident commander.
-
-        ### Timeline (UTC)
-        - Detection time, first mitigation, and full recovery.
-
-        ### Root cause and follow-ups
-        - Primary trigger and contributing factors.
-        - Action items with owner and target week.
-        ```
-
-=== "v3 → v4"
-    !!! diff "v3.md → v4.md"
-        ```markdown
-        # Operations Handbook
-
-        Release: v1.6.0
-
-        ## Postmortem template
-
-        ### Summary
-        - Incident ID, date, duration, and customer-visible impact.
-        - Service owner and incident commander.
-
-        ### Timeline (UTC)
-        - Detection time, first mitigation, and full recovery.
-
-        ### Root cause and follow-ups
-        - Primary trigger and contributing factors.
-        - Action items with owner and target week.
-        ```
-
-        ```markdown
-        # Operations Handbook
-
-        Release: v1.7.0
-
-        ## Postmortem template
-
-        ### Summary
-        - Incident ID, date, duration, and customer-visible impact.
-        - Service owner and incident commander.
-
-        ### Timeline (UTC)
-        - Detection time, first mitigation, and full recovery.
-
-        ### Root cause and follow-ups
-        - Primary trigger and contributing factors.
-        - Action items with owner and target week.
-
-        ## Runbooks
-
-        ### High API latency
-        1. Check `p99` latency by region in Grafana.
-        2. Inspect database pool saturation and slow-query logs.
-        3. Drain the slowest availability zone if errors exceed 1%.
-
-        ### Queue backlog
-        1. Verify worker pods are healthy and not crash-looping.
-        2. Scale consumers up by 2x while backlog exceeds 10,000 jobs.
-        3. Pause low-priority backfill tasks until lag drops below 60s.
-
-        ### Rollback
-        1. Re-tag the previous known-good image in the deploy manifest.
-        2. Apply the rollback and watch error rates for 10 minutes.
-        ```
-
-??? note "Expand to create v1.md–v4.md"
+???+ note "Create v1.md–v4.md"
     ```bash
+    mkdir history-demo && cd history-demo
+
     cat <<'EOF' > v1.md
     # Operations Handbook
 
@@ -278,6 +135,152 @@ Start with four versions of an operations handbook (`v1.md`–`v4.md`). `v2.md` 
     EOF
     ```
 
+??? note "Inspect the diffs between versions"
+    === "v1 → v2"
+        !!! diff "v1.md → v2.md"
+            ```markdown
+            # Operations Handbook
+
+            Release: v1.4.0
+
+            ## Runbooks
+
+            ### High API latency
+            1. Check `p99` latency by region in Grafana.
+            2. Inspect database pool saturation and slow-query logs.
+            3. Drain the slowest availability zone if errors exceed 1%.
+
+            ### Queue backlog
+            1. Verify worker pods are healthy and not crash-looping.
+            2. Scale consumers up by 2x while backlog exceeds 10,000 jobs.
+            3. Pause low-priority backfill tasks until lag drops below 60s.
+
+            ### Rollback
+            1. Re-tag the previous known-good image in the deploy manifest.
+            2. Apply the rollback and watch error rates for 15 minutes.
+            ```
+
+            ```markdown
+            # Operations Handbook
+
+            Release: v1.5.0
+
+            ## Runbooks
+
+            ### High API latency
+            1. Check `p99` latency by region in Grafana.
+            2. Inspect database pool saturation and slow-query logs.
+            3. Drain the slowest availability zone if errors exceed 1%.
+
+            ### Queue backlog
+            1. Verify worker pods are healthy and not crash-looping.
+            2. Scale consumers up by 2x while backlog exceeds 10,000 jobs.
+            3. Pause low-priority backfill tasks until lag drops below 60s.
+
+            ### Rollback
+            1. Re-tag the previous known-good image in the deploy manifest.
+            2. Apply the rollback and watch error rates for 10 minutes.
+            ```
+
+    === "v2 → v3"
+        !!! diff "v2.md → v3.md"
+            ```markdown
+            # Operations Handbook
+
+            Release: v1.5.0
+
+            ## Runbooks
+
+            ### High API latency
+            1. Check `p99` latency by region in Grafana.
+            2. Inspect database pool saturation and slow-query logs.
+            3. Drain the slowest availability zone if errors exceed 1%.
+
+            ### Queue backlog
+            1. Verify worker pods are healthy and not crash-looping.
+            2. Scale consumers up by 2x while backlog exceeds 10,000 jobs.
+            3. Pause low-priority backfill tasks until lag drops below 60s.
+
+            ### Rollback
+            1. Re-tag the previous known-good image in the deploy manifest.
+            2. Apply the rollback and watch error rates for 10 minutes.
+            ```
+
+            ```markdown
+            # Operations Handbook
+
+            Release: v1.6.0
+
+            ## Postmortem template
+
+            ### Summary
+            - Incident ID, date, duration, and customer-visible impact.
+            - Service owner and incident commander.
+
+            ### Timeline (UTC)
+            - Detection time, first mitigation, and full recovery.
+
+            ### Root cause and follow-ups
+            - Primary trigger and contributing factors.
+            - Action items with owner and target week.
+            ```
+
+    === "v3 → v4"
+        !!! diff "v3.md → v4.md"
+            ```markdown
+            # Operations Handbook
+
+            Release: v1.6.0
+
+            ## Postmortem template
+
+            ### Summary
+            - Incident ID, date, duration, and customer-visible impact.
+            - Service owner and incident commander.
+
+            ### Timeline (UTC)
+            - Detection time, first mitigation, and full recovery.
+
+            ### Root cause and follow-ups
+            - Primary trigger and contributing factors.
+            - Action items with owner and target week.
+            ```
+
+            ```markdown
+            # Operations Handbook
+
+            Release: v1.7.0
+
+            ## Postmortem template
+
+            ### Summary
+            - Incident ID, date, duration, and customer-visible impact.
+            - Service owner and incident commander.
+
+            ### Timeline (UTC)
+            - Detection time, first mitigation, and full recovery.
+
+            ### Root cause and follow-ups
+            - Primary trigger and contributing factors.
+            - Action items with owner and target week.
+
+            ## Runbooks
+
+            ### High API latency
+            1. Check `p99` latency by region in Grafana.
+            2. Inspect database pool saturation and slow-query logs.
+            3. Drain the slowest availability zone if errors exceed 1%.
+
+            ### Queue backlog
+            1. Verify worker pods are healthy and not crash-looping.
+            2. Scale consumers up by 2x while backlog exceeds 10,000 jobs.
+            3. Pause low-priority backfill tasks until lag drops below 60s.
+
+            ### Rollback
+            1. Re-tag the previous known-good image in the deploy manifest.
+            2. Apply the rollback and watch error rates for 10 minutes.
+            ```
+
 ## 2. Encode each version against its history (CLI)
 
 Pass earlier versions oldest first, prefixing stored deltas with `-d`:
@@ -290,9 +293,9 @@ ndelta encode v1.md -d v2.nd -d v3.nd v4.md -o v4-history.nd
 
 !!! output
     ```text
-    wrote v2.nd: 577 -> 8 bytes (1.4% of new) in 0.6 ms
-    wrote v3.nd: 369 -> 135 bytes (36.6% of new) in 0.9 ms
-    wrote v4-history.nd: 907 -> 12 bytes (1.3% of new) in 1.3 ms
+    wrote v2.nd: 8 B (1.4% of 577 B) in 0.4 ms
+    wrote v3.nd: 135 B (36.6% of 369 B) in 1.0 ms
+    wrote v4-history.nd: 12 B (1.3% of 907 B) in 1.6 ms
     ```
 
 Compare against encoding from `v3.md` alone:
@@ -303,10 +306,10 @@ ndelta encode v3.md v4.md -o v4-single.nd
 
 !!! output
     ```text
-    wrote v4-single.nd: 907 -> 248 bytes (27.3% of new) in 1.1 ms
+    wrote v4-single.nd: 248 B (27.3% of 907 B) in 1.0 ms
     ```
 
-`ndelta` reuses `v3.md` for the template and `v2.md` for the runbooks. Pass `/dev/null` as a placeholder base to check `requires` before fetching earlier versions from storage:
+`ndelta` reuses `v3.md` for the template and `v2.md` for the runbooks. Because `ndelta info` reads headers only by default, you can pass `/dev/null` as a placeholder base solely to inspect `requires` before fetching earlier versions from storage (for an exact rebuilt size and integrity check, pass `--decode` with the real history):
 
 ```bash
 ndelta info /dev/null v4-history.nd
@@ -329,7 +332,7 @@ ndelta encode v1.md -d v2.nd -d v3.nd -d v4-history.nd v1.md -o v5-revert.nd
 
 !!! output
     ```text
-    wrote v5-revert.nd: 577 -> 1 bytes (0.17% of new) in 0.2 ms
+    wrote v5-revert.nd: 1 B (0.17% of 577 B) in 0.2 ms
     ```
 
 ## 3. Decode a history delta (CLI)
@@ -338,23 +341,26 @@ Decode oldest first back to a full snapshot (`v1.md` so `v2.nd` can rebuild), or
 
 ```bash
 ndelta decode v1.md -d v2.nd -d v3.nd v4-history.nd -o v4-rebuilt.md
+cmp v4.md v4-rebuilt.md && echo "identical"
 ```
 
 !!! output
     ```text
-    wrote v4-rebuilt.md: 907 bytes from a 12-byte delta in 0.2 ms
+    wrote v4-rebuilt.md: 907 B from 12 B delta in 0.2 ms
+    identical
     ```
 
 Passing too few versions reports the required count:
 
 ```bash
-ndelta decode v3.md v4-history.nd -o v4-rebuilt.md
+ndelta decode v3.md v4-history.nd -o v4-fail.md
 ```
 
 !!! output
     ```text
-    error: 'v4-history.nd' needs the 2 versions before it, oldest first: ndelta
-           decode V1 'v3.md' 'v4-history.nd' -o NEW (a version may be -d DELTA)
+    error: 'v4-history.nd' requires 2 earlier versions (oldest first): ndelta
+           decode V1 'v3.md' 'v4-history.nd' -o 'v4-fail.md' (use -d DELTA for
+           delta versions)
     ```
 
 ## 4. Stream a history in Rust with `Chain`

@@ -29,26 +29,33 @@ docolin:
 Stream large files window by window instead of holding `NEW` in RAM (defaults: 8 MiB segments, 2 GiB base window; files under 16 MiB encode in memory—all tunable in [Limits](../reference/limits.md)).
 
 === "CLI"
-    The CLI memory-maps `BASE` automatically. Encode with `--stream`:
+    On 64-bit Unix and Windows, the CLI memory-maps large regular `BASE` files automatically (small files, pipes, and 32-bit targets are read into memory). Generate a ~17.9 MiB log pair (above the 16 MiB default streaming threshold) and encode with `--stream`:
 
     ```bash
-    ndelta encode --stream hb-v1/runbooks.md hb-v2/runbooks.md -o runbooks-stream.nd
+    seq -f '2026-11-01T12:00:00Z INFO request=%07g status=200 latency_ms=14' 1 280000 \
+      > events-v1.log
+    sed '140000s/status=200 latency_ms=14/status=503 latency_ms=912/' \
+      events-v1.log > events-v2.log
+
+    ndelta encode --stream events-v1.log events-v2.log -o events-stream.nd
     ```
 
     !!! output
         ```text
-        wrote runbooks-stream.nd: 19,342 -> 166 bytes (0.86% of new) in 1.3 ms
+        wrote events-stream.nd: 35 B (0.00019% of 17.9 MiB) in 138 ms
         ```
 
     `ndelta decode` streams by default:
 
     ```bash
-    ndelta decode hb-v1/runbooks.md runbooks-stream.nd -o runbooks-stream-out.md
+    ndelta decode events-v1.log events-stream.nd -o events-rebuilt.log
+    cmp events-v2.log events-rebuilt.log && echo "identical"
     ```
 
     !!! output
         ```text
-        wrote runbooks-stream-out.md: 19,342 bytes from a 166-byte delta in 0.4 ms
+        wrote events-rebuilt.log: 17.9 MiB from 35 B delta in 14 ms
+        identical
         ```
 
     See [`--stream` in the CLI reference](../reference/cli.md#ndelta-encode) for constraints (file-only `NEW`, single `BASE`, disabled layers) and [Limits](../reference/limits.md) to tune segment and window sizes.
@@ -61,16 +68,16 @@ Stream large files window by window instead of holding `NEW` in RAM (defaults: 8
     use std::io::{BufReader, BufWriter, Write};
     use ndelta::{DecodeOptions, Options};
 
-    let base = std::fs::read("hb-v1/runbooks.md")?;
-    let new_file = File::open("hb-v2/runbooks.md")?;
+    let base = std::fs::read("events-v1.log")?;
+    let new_file = File::open("events-v2.log")?;
     let new_len = new_file.metadata()?.len();
 
-    let mut delta = BufWriter::new(File::create("runbooks-stream.nd")?);
+    let mut delta = BufWriter::new(File::create("events-stream.nd")?);
     ndelta::encode_stream(&base, BufReader::new(new_file), new_len, &mut delta, Options::level(3))?;
     delta.flush()?;
 
-    let delta_in = BufReader::new(File::open("runbooks-stream.nd")?);
-    let mut rebuilt = BufWriter::new(File::create("runbooks-stream-out.md")?);
+    let delta_in = BufReader::new(File::open("events-stream.nd")?);
+    let mut rebuilt = BufWriter::new(File::create("events-rebuilt.log")?);
     ndelta::decode_stream(&base, delta_in, &mut rebuilt, DecodeOptions::new())?;
     rebuilt.flush()?;
     ```

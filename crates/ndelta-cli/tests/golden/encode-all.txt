@@ -14,7 +14,7 @@ Examples:
 Levels (-0 to -6, or --level N):
   -0   fastest decode, largest deltas (uncompressed)
   -1   fastest compressed encode and decode
-  -2   faster decode than -3 on text
+  -2   faster decode than -3 (especially binaries and archives)
   -3   balanced size and speed (default)
   -4   smaller than -3; faster decode than -5 on fonts and images
   -5   smaller than -4, slower to encode
@@ -54,8 +54,8 @@ Tuning:
   --no-zstd-high        at -6, skip expanding zstd level 16-21 streams
   --words               enable word-dictionary text rewriting at levels -1 to
                         -4 (on at -5..-6)
-  --zstd-after          at -1, allow zstd-compressed trailing binary data (on
-                        at -2..-6)
+  --zstd-after          from -1, code mostly new binary data as one zstd frame
+                        after the base (default at -2)
   --big-streams         expand compressed streams up to 4 GiB each / 4 GiB
                         total (default: 256 MiB / 1 GiB; 32-bit stays 256 MiB)
   --max-slowdown PCT    only pick a smaller coding if decode stays within PCT%

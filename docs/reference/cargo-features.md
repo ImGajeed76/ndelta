@@ -37,13 +37,13 @@ Pure Rust (MSRV 1.92, edition 2024); zero third-party/C dependencies. Internal w
 | `std` | subcrate `std` | yes | — | Multi-threading, streaming (`encode_stream`/`decode_stream`/`decode_stream_mut`), runtime CPU detection | ~100 KB |
 | `containers` | `ndelta-deflate` | yes | `containers(false)` / `--no-containers` | Zlib-written gzip, zip, PNG, PDF stream expansion | ~386 KB (with `corrections`, `xz`, `zstd`) |
 | `corrections` | `containers` | yes | `corrections(false)` / `--no-corrections` | Non-zlib deflate rebuild via token corrections | ~67 KB |
-| `xz` | `containers`, `ndelta-xz` | yes | `xz(false)` / `--no-xz` | xz expansion (liblzma 5.8 rebuild) | ~81 KB |
-| `zstd` | `containers`, `ndelta-zstd` | yes | `zstd(false)` / `--no-zstd` | zstd tool frame expansion (levels 3–4, 16–21; libzstd 1.5.6–1.5.7) and standalone `--zstd-after` frames | ~122 KB |
+| `xz` | `containers`, `ndelta-xz` | yes | `xz(false)` / `--no-xz` | Recognized xz streams (rebuilt as liblzma 5.8 writes them) | ~81 KB |
+| `zstd` | `containers`, `ndelta-zstd` | yes | `zstd(false)` / `--no-zstd` | Pipe-written zstd tool frames (levels 3–4, 16–21; libzstd 1.5.6–1.5.7, e.g. `makepkg` / `tar --zstd`) and standalone `--zstd-after` frames | ~122 KB |
 | `jvm` | — | yes | `jvm(false)` / `--no-jvm` | DEX (Android) and Java class renumbering | ~42 KB |
 | `fonts` | — | yes | `fonts(false)` / `--no-fonts` | TrueType `glyf`/`loca` outline field splitting (WOFF2-style) | ~43 KB |
 | `base64` | — | yes | `base64(false)` / `--no-base64` | Pre-diff decoding of long base64 runs (notebooks, HTML, attachments) | ~8 KB |
 | `cm` | — | yes | `cm(false)` / `--no-cm` | Level 6 context-mixing literal coder (off: level 6 uses level 5's literal coder) | ~17 KB |
-| `words` | — | yes | `words(false)` / `--no-words` | Base-vocabulary text rewriting (default at levels 5–6; any level with `--words` / `Options::words(true)`) | ~9 KB |
+| `words` | — | yes | `words(false)` / `--no-words` | Base-vocabulary text rewriting (default at levels 5–6; levels 1–4 with `--words` / `Options::words(true)`) | ~9 KB |
 
 Core (always compiled): levels 0–6 (except `cm` and `words`) and executable filters.
 
@@ -57,7 +57,7 @@ Measured by `research/tools/sizecheck/check.sh` on native `x86_64` Linux (`opt-l
 | --- | --- | --- |
 | Core (`no_std` + `alloc`, native) | 0.42 MB | — |
 | Core + `std` (native) | 0.52 MB | — |
-| Defaults (native) | 1.01 MB | 2.06 MB |
+| Defaults (native) | 1.08 MB | 2.11 MB |
 | All format features (`wasm32`, `no_std`) | 0.87 MB (0.37 MB gzipped) | — |
 
 Missing decoder features return `Error::MissingFeature("<name>")` on deltas using that layer. Trimming recipes and `Cargo.toml` examples: [Build a smaller decoder](../how-to/trim-binary-size.md).

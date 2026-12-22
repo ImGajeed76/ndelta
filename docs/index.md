@@ -36,8 +36,8 @@ docolin:
 
     !!! output
         ```text
-        wrote v2.nd: 414 -> 16 bytes (3.9% of new) in 0.7 ms
-        wrote rebuilt.md: 414 bytes from a 16-byte delta in 0.1 ms
+        wrote v2.nd: 16 B (3.9% of 414 B) in 0.7 ms
+        wrote rebuilt.md: 414 B from 16 B delta in 0.1 ms
         ```
 
 === "Rust"
@@ -57,15 +57,17 @@ docolin:
 
 ## Where to start
 
-!!! cards { cols=2 }
-    - [Install ndelta](./install.md){ icon=download }
-      Build the CLI or add the crate.
+New to `ndelta`? Start with the [Quickstart](./quickstart.md) to encode and verify your first delta in five minutes, or jump straight to what you need:
 
+!!! cards { cols=2 }
     - [Quickstart](./quickstart.md){ icon=rocket }
       Encode, inspect, and decode your first delta.
+
+    - [Install ndelta](./install.md){ icon=download }
+      Build the CLI or add the crate.
 
     - [Embed ndelta in Rust](./tutorial/rust-library.md){ icon=code }
       Encode, decode, and handle errors in Rust.
 
     - [Benchmarks](./explanation/benchmarks.md){ icon=bar-chart-2 }
-      Size and speed against zstd, xdelta3, bsdiff, and gdelta.
+      Milestone 16 size and speed against zstd, xdelta3, bsdiff, and gdelta.

@@ -39,7 +39,7 @@ Every encoder limit in `ndelta` is a default that bounds **encoding memory** or 
 
 | Limit (`--limit` / Rust method) | Default | Range (`none`?) | Protects | When to raise or lower |
 | --- | --- | --- | --- | --- |
-| `suffix-array-max`<br>`suffix_array_max(usize)` | `256M` | `1M`–`1G` (`1G` stored as `1023M`; no `none`) | Memory & time (~10 B/B peak, ~2.5 GiB at default; seconds per 100 MiB) | Levels 4–6 build a suffix array over `base + new` up to this size to find long matches hashed indexes miss. Raise up to `1G` on large high-level inputs with plenty of RAM; lower (e.g. `64M`) to cap peak RAM. |
+| `suffix-array-max`<br>`suffix_array_max(usize)` | `256M` | `1M`–`1G` (`1G` stored as `1023M`; no `none`) | Memory & time (~10 B/B peak, ~2.5 GiB at default; seconds per 100 MiB) | Levels 4–6 (and levels 2–3 for text) build a suffix array over `base + new` up to this size to find long matches hashed indexes miss. Raise up to `1G` on large inputs with plenty of RAM; lower (e.g. `64M`) to cap peak RAM. |
 | `suffix-array-budget`<br>`suffix_array_budget(Option<usize>)` | `96M` | any, `none` | Memory inside expanded containers | Inside expanded layers, caps the suffix array at `input_size + budget` so a small file expanding to hundreds of MiB cannot spike RAM. Raise or set `none` (up to `suffix-array-max`) for smaller archive deltas; lower to keep container peak RAM tight. |
 | `index-bits`<br>`index_bits(u32)` | `26` | `16`–`30` (32-bit: `26`; no `none`) | Memory (`2^N × 4` B per table, up to 3 tables: base, long strings, new; 256 MiB each at `26`) | Each hashed index table holds `2^N` positions; inputs beyond `2 × 2^N` bytes are indexed more sparsely. Each `+1` doubles table RAM. Raise (`27`–`28`) for > 128 MiB files on big hosts; lower (e.g. `22`, 16 MiB/table) on memory-limited runners. |
 | `stream-window`<br>`stream_window(Option<usize>)` | `2G` | ≥ `1M`, `none` | Memory in stream encoder | Bases up to this size are indexed whole; larger bases use a sliding window around `NEW`, missing farther moves. Raise or set `none` to match across multi-GiB bases; lower to shrink streaming index RAM. |
@@ -61,7 +61,7 @@ These options control sibling caps outside `Limits` (see [CLI reference](./cli.m
 
 | Control (CLI / Rust) | Default | What it bounds |
 | --- | --- | --- |
-| `--max-slowdown PCT\|none`<br>`Options::max_slowdown(Option<u16>)` | `-1`–`-3`: `125`, `-4`: `150`, `-5`: `400`, `-6`: `1000` | Refuses slower codings whose modelled decode time exceeds `PCT`% of the fastest candidate (`100`–`65535`, or lowercase `none`). For size first regardless of decode speed, use `-5` or `-6` with `none`. |
+| `--max-slowdown PCT\|none`<br>`Options::max_slowdown(Option<u16>)` | `-1`–`-3`: `125`, `-4`: `150`, `-5`: `400`, `-6`: `1000` | Refuses slower codings whose modelled decode time exceeds `PCT`% of the fastest candidate (`100`–`65535`, or lowercase `none`). For size first regardless of decode speed, use `-5` or `-6` with `none`. Does not limit archive expansion, the font layer, or level 6 binary context mixing. |
 | `--big-streams`<br>`Options::big_streams(bool)` | off (`false`) | Raises container-layer compressed-stream cap from 256 MiB per stream / 1 GiB total to 4 GiB / 4 GiB total (32-bit stays 256 MiB), using a few× plain size in encode and decode RAM; bypasses `archive-stream-from`. |
 | `Options::search_depth(u8)` *(Rust only)* | `1` (range `1`–`16`) | Multiplies parser search effort (index ways, suffix-array candidates, match depth) for slightly smaller deltas on repetitive data at proportional encode time and index RAM; decode speed is unchanged. |
 | `--history-window`, `--history-bytes`, `--history-refs`<br>`Options::history_window`, `history_bytes`, `history_refs` | `all`, `1G`, `7` | Bounds earlier versions inspected, retained RAM (`Chain` too), and references named in multi-version histories. |
@@ -120,7 +120,7 @@ Encode with the lowered limits (`-vv` confirms the active overrides), then decod
     ndelta encode -5 -vv \
       --limit suffix-array-max=64M \
       --limit index-bits=22 \
-      handbook-v1.md handbook-v2.md -o v2.nd
+      handbook-v1.md handbook-v2.md -o v2-ci.nd
     ```
 
     !!! output
@@ -128,23 +128,24 @@ Encode with the lowered limits (`-vv` confirms the active overrides), then decod
         debug   0.000 s: encode at level 5, threads: default (8 cores), limits
                          suffix-array-max=64M, index-bits=22
         debug   0.000 s: BASE 'handbook-v1.md': 404 bytes, read
-        debug   0.000 s: output: 'v2.nd' through '.ndelta-383742-0.tmp', renamed into
-                         place when complete
+        debug   0.000 s: output: 'v2-ci.nd' via temp
+                         '.ndelta-242463-345d18f84bd09cb8.tmp' (atomic rename on
+                         completion)
         debug   0.000 s: NEW 'handbook-v2.md': 414 bytes, read
-        debug   0.001 s: encoded in 1.1 ms: 15 bytes; inline layout
-        debug   0.002 s: written and in place after 1.2 ms
-        wrote v2.nd: 414 -> 15 bytes (3.6% of new) in 1.2 ms
+        debug   0.001 s: encoded in 0.9 ms: 15 bytes; inline layout
+        debug   0.001 s: written and in place after 0.9 ms
+        wrote v2-ci.nd: 15 B (3.6% of 414 B) in 0.9 ms
         ```
 
     Decode normally—the delta is standard format version 1:
 
     ```bash
-    ndelta decode handbook-v1.md v2.nd -o rebuilt.md
+    ndelta decode handbook-v1.md v2-ci.nd -o rebuilt-ci.md
     ```
 
     !!! output
         ```text
-        wrote rebuilt.md: 414 bytes from a 15-byte delta in 0.2 ms
+        wrote rebuilt-ci.md: 414 B from 15 B delta in 0.3 ms
         ```
 
 === "Rust"

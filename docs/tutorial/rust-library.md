@@ -67,9 +67,9 @@ cargo run --quiet
     delta: 16 bytes (rebuilt 414 bytes, identical)
     ```
 
-## 3. Add options, check length, and cap output
+## 3. Add options, inspect metadata, and cap output and memory
 
-Replace `src/main.rs` to attach a 5-byte check, inspect `decoded_len`, and cap output at 1 MiB:
+Replace `src/main.rs` to attach a 5-byte check, inspect metadata with `inspect` (or `decoded_len`), and cap both output size and extra decode memory:
 
 ```rust
 use ndelta::{DecodeOptions, Options};
@@ -81,8 +81,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let enc_opts = Options::level(3).check(true);
     let checked = ndelta::encode_with(&base, &new, enc_opts);
 
-    let expected_len = ndelta::decoded_len(base.len(), &checked)?;
-    let dec_opts = DecodeOptions::new().max_output(1 << 20);
+    let info = ndelta::inspect(base.len(), &checked)?;
+    let expected_len = info.output_len.expect("single-base delta has known length");
+    let dec_opts = DecodeOptions::new()
+        .max_output(1 << 20)
+        .max_memory(Some(64 << 20));
     let rebuilt = ndelta::decode_with(&base, &checked, dec_opts)?;
     assert_eq!(rebuilt.len(), expected_len);
 
