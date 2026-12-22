@@ -1,11 +1,11 @@
 # The frozen corpus and the built-in data on the day of the freeze (src/frozen.rs,
 # frozen_corpus_only_grows; FORMAT.md, "Compatibility"), written by
-# research/tools/frozen/freeze.py. Pinned at: main b5fe7a67, before the freeze.
+# research/tools/frozen/freeze.py. Pinned at: the freeze commit (format-1-frozen).
 # Re-pinned once at the freeze commit (the tag checklist), never after.
 # Sections: `grows` (lines only appended) and `keeps` (kept sorted: lines only inserted), each
 # with its line count, the SHA-256 of those lines (each with a newline) and the first 16 hex
 # digits of each line's SHA-256; `data`, a file of research/format-data and its SHA-256.
-grows	MANIFEST	787	194b7ccc6093509b166811a1319afcaf6d34c6246ddbf5d409c63bda3dfb5a71
+grows	MANIFEST	799	e00ba13a2288d763551db4d91a4218a687f837446cdc2b65f661b5656bdd3282
 4f1aa34fffcb6225
 5abbf9b3067ba263
 7a8f2adc0965230e
@@ -793,6 +793,18 @@ fc672d935954524d
 ad2d36052fd4cb64
 8d194d04232b0c07
 43b8b691ff365bd8
+1738051d1512a4ca
+16028e60055c56dc
+26fe3c0f2f68b67c
+4d0541230adea62b
+32f1a20ec2bf531a
+674c42c8c1a75297
+b57afa1f6cad43c4
+287849ab3b5446a2
+77a37b9eb7e9ca35
+210c2438bcec9a15
+7838f72c90b2784a
+4a2ad1df269f1e87
 grows	CASES	349	b3b5504760ba2ef1906cef4169b5820ec1e4142925680a23068cd70abc1c56fc
 c1c02fa7ff50a2f1
 32e95eb6bbaec1a8
@@ -1143,7 +1155,7 @@ a79bcb66ae135f1d
 9fd6655410fd7ad6
 7c113c6f88dc52fb
 fd7d460c70994cbd
-grows	REFUSED	247	54f9fc3af91f2b48af1437ffefdcfb562a217ae6c659a5e4471436b724e9e434
+grows	REFUSED	259	3e1be0d2448bf9a45dd9d40b28a32ccc14f40dd801a692dfa1be4727a2a03d91
 daf4e7696b502290
 1f1e06846906de2f
 0796c92ee5e419b2
@@ -1391,6 +1403,18 @@ f79339cdab7b670c
 cb9020c996d3c1e9
 3e3b8ae7c2926c48
 386d861bea47a439
+f2cfe74d238532fe
+a55aa2267c1a3081
+b5490341e97e1b00
+6a6024bc30716549
+458109962a552574
+06633c195966cbfc
+d70dceae969f2195
+df10666fcffb580f
+fdadc1ed22acfa5f
+ad12206fd7ea6d5d
+c1eced4172c95548
+0b4f6eb4f18e9afd
 grows	VALUES	178	851df5cd18b82516e5068d6ef6467fa61bc92955c9afb189023b9286c8e99bdf
 636b0e8acb577b43
 6b0d2ba5083cb700
@@ -1570,7 +1594,7 @@ ca1295fc7efc165a
 26fd36defd8dd642
 59ea4d8da74a4dfb
 7ad78f049eff1ecb
-keeps	REFERENCE	136	767573b7ab0c4e47fcfa502d064283cfb7aa4a8f10340bb5b3646eeed372f25a
+keeps	REFERENCE	137	0a1d28f523f6920866ccd7546d95af24b0caaf08e909fc088759f0fe92c751a1
 b2adaf7fda29995b
 633b0d08da3b8a94
 da9d81cf656786d2
@@ -1646,6 +1670,7 @@ a09546c54eeaa00f
 8f3ead0ce07b2506
 baf314425daba777
 f1dbf9716fa70108
+32649424241fb00b
 3d430b27465cabbd
 f0cee1f9c49a6ba3
 fef7366c19fbbb89

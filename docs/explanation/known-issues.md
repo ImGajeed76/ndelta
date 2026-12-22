@@ -26,11 +26,11 @@ docolin:
 
 # Known issues and limits
 
-`ndelta` is pre-freeze (`0.1.0`) and has the following current limits.
+`ndelta` is `0.1.0` and has the following current limits.
 
 ## Format and release stability
 
-Format version 1 is still a draft: pre-freeze deltas may not decode on post-freeze releases, and installation is git-only (not crates.io) until freeze. Archiving pre-freeze deltas requires keeping the matching decoder build. The CLI and Rust library APIs are also `0.1.0` pre-release; fuzz targets and 146 stored golden deltas guard round-trip correctness. See [Delta format](../reference/format.md).
+Format version 1 is frozen: every delta the version 1 decoder accepts, every later decoder accepts and decodes to the same output (crashes and other bugs aside; error kinds may change in a release). Deltas from builds before the freeze may not decode on later releases; archiving them requires keeping the matching decoder build. Installation is git-only (not crates.io). The CLI and Rust library APIs are also `0.1.0` pre-release; fuzz targets and 146 stored golden deltas guard round-trip correctness. See [Delta format](../reference/format.md).
 
 ## Slow decodes on `xz` and high-level `zstd`
 

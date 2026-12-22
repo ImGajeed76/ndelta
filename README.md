@@ -812,8 +812,11 @@ of its own. Optional layers wrap an ordinary delta:
 - filters (ARM64 branches, PE exception tables, call-site tables, DEX and Java class
   renumbering).
 
-The range-coded body has no further framing and is trimmed to the bytes it needs. The format is
-not yet frozen.
+The range-coded body has no further framing and is trimmed to the bytes it needs. The format,
+version 1, is frozen (research/FORMAT.md, "Compatibility"). Every delta the version 1 decoder
+accepts on the day of the freeze, every later decoder accepts too and decodes to the same output;
+a stored corpus of deltas checks this. Crashes and other bugs are not covered, and the error a
+refused delta gets may change in a release.
 
 ## Safety
 

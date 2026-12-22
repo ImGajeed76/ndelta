@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # crate-hash.sh [--check] [commit] : the version and source-tree SHA-256 FORMAT.md ("Conformance")
 # lists for each reference crate at `commit` (default HEAD), read from git without a checkout; with
 # --check, compares them with FORMAT.md's table at that commit (exit 1 on a difference). Run at the

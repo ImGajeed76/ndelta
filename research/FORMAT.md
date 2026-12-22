@@ -1,4 +1,4 @@
-# ndelta delta format, version 1 (draft, not frozen)
+# ndelta delta format, version 1, frozen 2026-12-22
 
 A delta turns a *base* into a *new* byte string. The decoder knows the base. All integers
 called *varint* are unsigned LEB128 (7 bits per byte, least significant group first,
@@ -9,7 +9,8 @@ one is truncated, a longer one, one past 64 bits or one not in its shortest form
 as 32 bits: at most 5 bytes, a 5th byte of at most 15. The fast layout's 8-bit varint groups
 and a zlib recipe's piece size are shortest too.)
 
-**Errors.** Where a delta is refused, which error names it is part of the format: a value kept
+**Errors.** Where a delta is refused, this version's decoder names it so (the kinds are the
+library's API, outside the freeze's promise: "Compatibility"): a value kept
 for later versions or retired (below) is an *unsupported version*; a value the format allows but
 not where it stands (a layer the grammar of layers inside layers refuses, a varint past 64 bits
 or not in its shortest form, a byte after a delta's end) is *corrupt*; a delta the decoder reads
@@ -118,6 +119,48 @@ them, or because refusing the others would cost a recount or more decoder than i
 - a zlib recipe in pieces whose piece size equals its plain text;
 - zstd's choice between RLE and raw blocks.
 
+## Compatibility
+
+Version 1 is frozen, with one promise: every byte string the version 1 decoder accepts on the day
+of the freeze, every later decoder accepts too, and decodes to the same output. Accepted means
+what this document allows: the canonical forms ("Canonical forms", above) and the forms it lists
+as non-canonical by design. Two things are outside the promise:
+- **Crashes, hangs and other bugs.** A delta that crashes or hangs a decoder was never accepted,
+  and a delta a decoder takes or decodes as it does only because of a bug is not covered either.
+- **Error kinds.** Which error a refused delta gets (the Errors paragraph's kinds, and *missing
+  feature*) is the library's API, not the format: a normal release may change it. That the delta
+  is refused does not change.
+
+So a later decoder refuses nothing the version 1 decoder accepts, and accepts nothing
+differently: every delta decodes to the same output as before. A later decoder may:
+- fix a crash, a hang or another bug (a crash was never an acceptance);
+- give a refused delta another error kind.
+
+How the format may grow, within that promise:
+- **Growth** takes only values this document keeps for later versions (first bytes, filter
+  numbers, scan flags, manifest kinds, inline model values from 128, the others listed below at
+  their fields). The version 1 decoder refuses them (as an *unsupported version*, a newer
+  encoder), so nothing it accepts changes meaning.
+- **Retired values** (first bytes `0x10` and `0x30`; filters 2, 3, 4 and 9; filter 5's map
+  kinds 0 and 2; manifest kinds 0 and 2; font base value 1) stay refused and are never reused.
+- **Rebuilt compressed streams** are the reference crates' at this tag ("Conformance"): what they
+  write for a manifest kind and its parameters never changes; another output (a later libzstd
+  release, a later liblzma) takes a new value (the next libzstd release index, a new manifest
+  kind).
+- **Built-in data** (`research/format-data`, its SHA-256 under "Static dictionary") never
+  changes.
+
+The frozen corpus (`crates/ndelta/tests/data/frozen`, tested by `crates/ndelta/src/frozen.rs`)
+checks the promise on every build:
+- deltas that must decode to the stored bytes by every entry point;
+- deltas that must be refused, and every value the decoder accepts read by a stored delta;
+- `REFERENCE`, naming the cases that need a reference-crate layer.
+
+Its cases are never removed and their bytes never change; later versions append. Each refusal
+also pins today's error kind (and the `decoded_len` and `describe` answers), so that every entry
+point agrees. A release that changes an error kind updates those pins; an accepted case never
+changes.
+
 ## Conformance
 
 A conforming decoder decodes every delta this document allows to the bytes it defines, and
@@ -142,9 +185,9 @@ definition is the bytes those crates write, at the tag of this version:
 
 | crate | version | source tree SHA-256 |
 |---|---|---|
-| `ndelta-deflate` | (at the freeze tag) | (filled in at the freeze tag) |
-| `ndelta-xz` | (at the freeze tag) | (filled in at the freeze tag) |
-| `ndelta-zstd` | (at the freeze tag) | (filled in at the freeze tag) |
+| `ndelta-deflate` | 0.1.0 | `605dbfef4460929d0633499dbc3e91641ae1e8a5e2724d18be8987f2fdb57fa4` |
+| `ndelta-xz` | 0.1.0 | `813bb500b2f6a56b8d8ea2b79d0438634b6195e1cd7385c9997fbc4e50698470` |
+| `ndelta-zstd` | 0.1.0 | `8984f8c94befe7276a8f10f73ab61bcac638b8a96a038f44c8a07345ef0d4c68` |
 
 A crate's source tree SHA-256 is the SHA-256 of a listing of every file git tracks under
 `crates/<crate>/` at the tag: one line per file, the SHA-256 of its bytes in lower-case hex, two

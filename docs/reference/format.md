@@ -1,6 +1,6 @@
 ---
 title: Delta format
-description: Overview and pointer to the draft ndelta format version 1 wire specification and conformance rules.
+description: Overview of the frozen ndelta format version 1, its stability promise, and its wire specification and conformance rules.
 authors:
   - handle: imgajeed
   - name: Gemini
@@ -25,8 +25,8 @@ docolin:
 
 # Delta format
 
-!!! warning "Draft format — not yet frozen"
-    `ndelta` format version 1 is a draft and may change before freeze.
+!!! info "Format version 1 is frozen"
+    Every delta the version 1 decoder accepts on the day of the freeze, every later `ndelta` decoder accepts and decodes to the same output. See [Stability promise](#stability-promise).
 
 Authoritative wire specification: [`research/FORMAT.md`](../../research/FORMAT.md). Static trained tables live in `research/format-data` in the repository.
 
@@ -37,7 +37,7 @@ There is no separate magic header: the first byte identifies the delta kind (low
 - **Core and raw deltas:** bit-packed splices (`xxxxxxx1`), varint-header coded deltas (`xxxxxx10`, tANS or range-coded), and raw level-0 operations (`0x50`, `0x60`).
 - **Wrapper layers:** history (`xxxxx100`, `0x08`), executable/table filters (`0x20`), compressed containers including deflate and `xz` (`0x40`), base64 (`0x70`), TrueType fonts (`0x80`), standalone zstd frames (`0x90`), base-vocabulary words (`0xA0`), and trailing integrity checks (`0xB0`).
 
-Unknown or retired tags must be refused as an unsupported version (`Error::UnsupportedVersion` in the Rust crate).
+Unknown or retired tags are refused; the Rust crate reports them as `Error::UnsupportedVersion`.
 
 ## Conformance
 
@@ -52,3 +52,16 @@ The **archive/container, `xz`, and `zstd` layers are optional for conformance**.
 | `zstd` frames (inside `0x40` or `0x90`) | `zstd` | `ndelta-zstd` |
 
 A conforming decoder may omit any of these layers and must then refuse deltas requiring them as a missing feature naming the feature above (`Error::MissingFeature("<name>")` in Rust).
+
+## Stability promise
+
+Every byte string the version 1 decoder accepts on the day of the freeze, every later decoder accepts and decodes to the same output. "Accepted" means the forms [`research/FORMAT.md`](../../research/FORMAT.md) allows: its canonical forms and the forms it lists as non-canonical by design.
+
+A later decoder:
+
+- refuses no delta the version 1 decoder accepts;
+- accepts nothing differently: every accepted delta decodes to the same output;
+- may fix crashes, hangs and other bugs (a delta that crashed the decoder was never accepted);
+- may give a refused delta a different error kind (`Error::Corrupt`, `Error::Truncated` and the others are library API and can change in a normal release).
+
+The format grows only through values the specification keeps for later versions, which version 1 refuses. A stored corpus of frozen deltas checks the promise on every build. See "Compatibility" in [`research/FORMAT.md`](../../research/FORMAT.md).
