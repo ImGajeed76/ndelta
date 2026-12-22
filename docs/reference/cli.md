@@ -98,22 +98,43 @@ ndelta --version | -V
 
 ## Completions and man page
 
-Write shell completions or the `ndelta(1)` roff man page to stdout:
+`ndelta completions <shell>` and `ndelta manpage` write shell completion scripts and the `ndelta(1)` roff man page to stdout (`cargo install` installs only the binary).
 
-```bash
-ndelta completions bash   # or zsh, fish
-ndelta manpage
-```
+??? note "Install shell completions"
+    === "Bash"
+        ```bash
+        mkdir -p ~/.local/share/bash-completion/completions
+        ndelta completions bash > ~/.local/share/bash-completion/completions/ndelta
+        ```
 
-To preview the man page locally without installing it:
+        Open a new shell (or `source ~/.local/share/bash-completion/completions/ndelta`) to activate.
 
-```bash
-ndelta manpage | man -l -
-```
+    === "Zsh"
+        ```bash
+        mkdir -p ~/.zfunc
+        ndelta completions zsh > ~/.zfunc/_ndelta
+        ```
 
-To install it for your user so `man ndelta` works (since `cargo install` installs only the binary):
+        Make sure `fpath=(~/.zfunc $fpath)` appears before `autoload -Uz compinit && compinit` in `~/.zshrc`, then open a new shell.
 
-```bash
-mkdir -p ~/.local/share/man/man1
-ndelta manpage > ~/.local/share/man/man1/ndelta.1
-```
+    === "Fish"
+        ```fish
+        mkdir -p ~/.config/fish/completions
+        ndelta completions fish > ~/.config/fish/completions/ndelta.fish
+        ```
+
+        Fish loads files in `~/.config/fish/completions/` automatically on the next shell.
+
+??? note "Install or preview the man page"
+    Install for your user so `man ndelta` works:
+
+    ```bash
+    mkdir -p ~/.local/share/man/man1
+    ndelta manpage > ~/.local/share/man/man1/ndelta.1
+    ```
+
+    Or preview it directly without installing:
+
+    ```bash
+    ndelta manpage | man -l -
+    ```
