@@ -364,7 +364,7 @@ Create a small Rust project inside `history-demo` and copy `v1.md` through `v4.m
 
 ```bash
 cargo new history-rust && cd history-rust
-cargo add --git https://github.com/ImGajeed76/ndelta ndelta
+cargo add ndelta
 cp ../v1.md ../v2.md ../v3.md ../v4.md .
 ```
 

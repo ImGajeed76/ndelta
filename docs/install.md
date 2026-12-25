@@ -1,6 +1,6 @@
 ---
 title: Install ndelta
-description: Install the ndelta CLI from Git, add the Rust crate, or build the C and C++ library.
+description: Install the ndelta CLI from crates.io, add the Rust crate, or build the C and C++ library.
 authors:
   - handle: imgajeed
   - name: Gemini
@@ -26,11 +26,11 @@ docolin:
 
 # Install ndelta
 
-Requires Rust 1.94+ (`rustc --version`). Source install from Git only (not on crates.io yet).
+Requires Rust 1.94+ (`rustc --version`).
 
 === "CLI"
     ```bash
-    cargo install --git https://github.com/ImGajeed76/ndelta ndelta-cli
+    cargo install ndelta-cli
     ```
 
     Verify:
@@ -43,7 +43,7 @@ Requires Rust 1.94+ (`rustc --version`). Source install from Git only (not on cr
         ![Terminal output of ndelta --version showing ndelta 0.1.0 with commit hash and date](./assets/terminal/install-version-light.png){ .light-only }
         ![Terminal output of ndelta --version showing ndelta 0.1.0 with commit hash and date](./assets/terminal/install-version-dark.png){ .dark-only }
 
-    The short commit hash and date vary per Git checkout; builds from a source archive without Git metadata print `ndelta 0.1.0`.
+    Builds installed from crates.io (or a source archive without Git metadata) print `ndelta 0.1.0`; builds from a Git checkout append the short commit hash and date.
 
     For a smaller binary, see [Build a static release binary](./how-to/build-dist-binary.md). For completions and the man page, see [CLI reference](./reference/cli.md#completions-and-man-page).
 
@@ -52,13 +52,13 @@ Requires Rust 1.94+ (`rustc --version`). Source install from Git only (not on cr
 
     ```toml title="Cargo.toml"
     [dependencies]
-    ndelta = { git = "https://github.com/ImGajeed76/ndelta" }
+    ndelta = "0.1"
     ```
 
     Or:
 
     ```bash
-    cargo add --git https://github.com/ImGajeed76/ndelta ndelta
+    cargo add ndelta
     ```
 
     Verify:

@@ -7,6 +7,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
+  <a href="https://crates.io/crates/ndelta"><img src="https://img.shields.io/crates/v/ndelta.svg" alt="crates.io"></a>
   <a href="https://docolin.com/imgajeed/ndelta"><img src="https://img.shields.io/badge/docs-docolin-6d4aff.svg" alt="Documentation"></a>
 </p>
 
@@ -36,17 +37,17 @@ Delta compression built for text, usable for anything. Pure Rust, zero external 
 
 ## Install
 
-Requires Rust 1.94+. Source install from Git (not on crates.io yet):
+Requires Rust 1.94+:
 
 ```bash
-cargo install --git https://github.com/ImGajeed76/ndelta ndelta-cli
+cargo install ndelta-cli
 ```
 
 Or add the library crate in `Cargo.toml`:
 
 ```toml
 [dependencies]
-ndelta = { git = "https://github.com/ImGajeed76/ndelta" }
+ndelta = "0.1"
 ```
 
 Or build the C/C++ shared and static library (`libndelta`) from [`bindings/c`](bindings/c):

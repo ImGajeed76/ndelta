@@ -33,7 +33,7 @@ Build `handbook-sync` with the `handbook` files from [Quickstart](../quickstart.
 
 ```bash
 cargo new handbook-sync && cd handbook-sync
-cargo add --git https://github.com/ImGajeed76/ndelta ndelta
+cargo add ndelta
 ```
 
 Copy `handbook-v1.md` and `handbook-v2.md` into the project root (or create them right here):

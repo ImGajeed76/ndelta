@@ -35,7 +35,7 @@ Set `default-features = false` and enable only the layers you decode. Executable
 
 ```toml title="Cargo.toml"
 [dependencies]
-ndelta = { git = "https://github.com/ImGajeed76/ndelta", default-features = false, features = ["std"] } # (1)!
+ndelta = { version = "0.1", default-features = false, features = ["std"] } # (1)!
 ```
 
 1. Drops all optional format layers (containers, xz, zstd, jvm, fonts, base64, cm, words) while keeping core levels 0-6, executable filters, threading, and streaming.
@@ -44,7 +44,7 @@ For `wasm32-unknown-unknown` or `no_std` (`alloc` is always required; single-thr
 
 ```toml title="Cargo.toml"
 [dependencies]
-ndelta = { git = "https://github.com/ImGajeed76/ndelta", default-features = false }
+ndelta = { version = "0.1", default-features = false }
 ```
 
 See [Cargo features and platforms](../reference/cargo-features.md) for each feature's size and dependency chain.

@@ -26,7 +26,7 @@ docolin:
 
 # Known issues and limits
 
-`ndelta` is currently `0.1.0` pre-release: installation is git-only (not on crates.io yet), and CLI flags or Rust library APIs may still change between minor versions (the version 1 wire format itself is frozen; see [Delta format](../reference/format.md)).
+`ndelta` is currently `0.1.0`: CLI flags or Rust library APIs may still change between `0.x` minor versions, while the version 1 wire format itself is frozen (see [Delta format](../reference/format.md)).
 
 ## `zstd` and `xz` framing limits
 
