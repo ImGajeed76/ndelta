@@ -15,7 +15,7 @@ docolin:
   language: en
   difficulty: intermediate
   time_estimate: 5m
-  status: published
+  status: stable
   aliases:
     - cargo features
     - no_std

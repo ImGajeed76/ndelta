@@ -14,7 +14,7 @@ docolin:
   language: en
   difficulty: intermediate
   time_estimate: 5m
-  status: published
+  status: stable
   aliases:
     - stream large files
     - encode_stream

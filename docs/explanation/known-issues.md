@@ -14,7 +14,7 @@ docolin:
   language: en
   difficulty: intermediate
   time_estimate: 3m
-  status: published
+  status: stable
   aliases:
     - known issues
     - platform limits

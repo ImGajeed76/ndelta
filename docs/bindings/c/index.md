@@ -17,7 +17,7 @@ docolin:
   language: en
   difficulty: beginner
   time_estimate: 5m
-  status: published
+  status: stable
   aliases:
     - c bindings
     - cpp bindings

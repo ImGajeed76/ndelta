@@ -14,7 +14,7 @@ docolin:
   language: en
   difficulty: intermediate
   time_estimate: 6m
-  status: published
+  status: stable
   aliases:
     - how ndelta works
     - ndelta architecture

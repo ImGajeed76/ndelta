@@ -15,7 +15,7 @@ docolin:
   language: en
   difficulty: intermediate
   time_estimate: 4m
-  status: published
+  status: stable
   aliases:
     - ndelta base trait
     - ndelta version

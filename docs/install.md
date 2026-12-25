@@ -15,7 +15,7 @@ docolin:
   language: en
   difficulty: beginner
   time_estimate: 3m
-  status: published
+  status: stable
   aliases:
     - install ndelta
     - cargo install ndelta

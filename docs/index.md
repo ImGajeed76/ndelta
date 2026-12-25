@@ -15,7 +15,7 @@ docolin:
   language: en
   difficulty: beginner
   time_estimate: 2m
-  status: published
+  status: stable
   aliases:
     - ndelta
     - delta compression

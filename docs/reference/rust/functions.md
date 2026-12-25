@@ -15,7 +15,7 @@ docolin:
   language: en
   difficulty: intermediate
   time_estimate: 6m
-  status: published
+  status: stable
   aliases:
     - ndelta encode_with
     - ndelta decode_with

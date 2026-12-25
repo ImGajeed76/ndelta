@@ -14,7 +14,7 @@ docolin:
   language: en
   difficulty: beginner
   time_estimate: 4m
-  status: published
+  status: stable
   aliases:
     - compression levels
     - ndelta levels
