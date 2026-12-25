@@ -1,7 +1,7 @@
 # Default sidebar at the docs root (cascading per-folder pattern).
 # Start here is expanded for the root pages; each category folder
-# (tutorial/, how-to/, explanation/, reference/) has its own doco_sitemap.yaml
-# in the same fixed top-level order that expands only its own subtree.
+# (tutorial/, how-to/, explanation/, reference/, bindings/c/) has its own
+# doco_sitemap.yaml in the same fixed top-level order that expands only its own subtree.
 sitemap:
   - title: Start here
     children:
@@ -19,3 +19,5 @@ sitemap:
     url: ./explanation/how-ndelta-works.md
   - title: Reference
     url: ./reference/cli.md
+  - title: "Bindings: C & C++"
+    url: ./bindings/c/index.md

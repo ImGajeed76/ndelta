@@ -21,6 +21,7 @@ docolin:
     - format spec
     - conformance
   prev: ./cargo-features.md
+  next: ../bindings/c/index.md
 ---
 
 # Delta format

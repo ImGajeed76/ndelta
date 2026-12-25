@@ -1,6 +1,6 @@
 ---
 title: Install ndelta
-description: Install the ndelta CLI from Git with Cargo or add the ndelta crate to a Rust project.
+description: Install the ndelta CLI from Git, add the Rust crate, or build the C and C++ library.
 authors:
   - handle: imgajeed
   - name: Gemini
@@ -68,3 +68,14 @@ Requires Rust 1.92+ (`rustc --version`). Source install from Git only (not on cr
     ```
 
     See [Embed ndelta in Rust](./tutorial/rust-library.md) and [Cargo features](./reference/cargo-features.md).
+
+=== "C / C++"
+    Build the shared and static libraries (`libndelta`) from `bindings/c/`:
+
+    ```bash
+    git clone https://github.com/ImGajeed76/ndelta
+    cd ndelta/bindings/c
+    cargo build --release
+    ```
+
+    Headers are in `bindings/c/include/` (`ndelta.h` for C11 and `ndelta.hpp` for C++17). See [C and C++ bindings](./bindings/c/index.md) for linking, `pkg-config`, and examples.

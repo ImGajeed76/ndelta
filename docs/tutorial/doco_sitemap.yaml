@@ -16,3 +16,5 @@ sitemap:
     url: ../explanation/how-ndelta-works.md
   - title: Reference
     url: ../reference/cli.md
+  - title: "Bindings: C & C++"
+    url: ../bindings/c/index.md

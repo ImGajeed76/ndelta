@@ -1,0 +1,24 @@
+# Sidebar for Bindings: C & C++ (cascading per-folder pattern). The top-level
+# order is fixed and identical across every category's sitemap; only this
+# binding's subtree is expanded here.
+sitemap:
+  - title: Start here
+    url: ../../index.md
+  - title: Tutorials
+    url: ../../tutorial/rust-library.md
+  - title: How-to guides
+    url: ../../how-to/choose-a-level.md
+  - title: Explanations
+    url: ../../explanation/how-ndelta-works.md
+  - title: Reference
+    url: ../../reference/cli.md
+  - title: "Bindings: C & C++"
+    children:
+      - title: Overview and build
+        url: ./index.md
+      - title: C11 API
+        url: ./c-api.md
+      - title: C++17 wrapper
+        url: ./cpp-wrapper.md
+      - title: Memory, errors, and safety
+        url: ./safety-and-errors.md

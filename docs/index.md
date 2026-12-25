@@ -49,6 +49,7 @@ docolin:
 - **Seven [compression levels](./how-to/choose-a-level.md).** Decoders do not need to know the level.
 - **[Multi-version histories](./tutorial/histories.md).** A delta can copy from any earlier version given.
 - **Reproducible output.** Same inputs and options produce the same bytes across platforms and thread counts.
+- **C11 ABI and C++17 wrapper.** Build `libndelta` for C, C++, or any C FFI language in [C and C++ bindings](./bindings/c/index.md).
 
 ## Where to start
 
@@ -59,7 +60,7 @@ New to `ndelta`? Start with the [Quickstart](./quickstart.md) to encode and veri
       Encode, inspect, and decode your first delta.
 
     - [Install ndelta](./install.md){ icon=download }
-      Build the CLI or add the crate.
+      Build the CLI, add the Rust crate, or build `libndelta` for C/C++.
 
     - [Embed ndelta in Rust](./tutorial/rust-library.md){ icon=code }
       Encode, decode, and handle errors in Rust.

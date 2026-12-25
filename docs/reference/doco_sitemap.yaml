@@ -44,3 +44,5 @@ sitemap:
         url: ./cargo-features.md
       - title: Delta format
         url: ./format.md
+  - title: "Bindings: C & C++"
+    url: ../bindings/c/index.md
