@@ -10,9 +10,9 @@
   <a href="https://docolin.com/imgajeed/ndelta"><img src="https://img.shields.io/badge/docs-docolin-6d4aff.svg" alt="Documentation"></a>
 </p>
 
-Delta compression built for text, usable for anything. Pure Rust, zero external dependencies, with a CLI and library.
+Delta compression built for text, usable for anything. Pure Rust, zero external dependencies, with a CLI, Rust crate, and C/C++ bindings.
 
-**[Quickstart](https://docolin.com/imgajeed/ndelta/quickstart)** gets you from install to your first verified delta in a few minutes. Everything else (tutorials, how-to guides, architecture, CLI and Rust references, and limits) lives in the **[documentation](https://docolin.com/imgajeed/ndelta)**.
+**[Quickstart](https://docolin.com/imgajeed/ndelta/quickstart)** gets you from install to your first verified delta in a few minutes. Everything else (tutorials, how-to guides, architecture, CLI, Rust, and C/C++ references, and limits) lives in the **[documentation](https://docolin.com/imgajeed/ndelta)**.
 
 > **Written by AI.** All of ndelta, the code, the benchmarks and this README, was written by AI
 > (Claude 5.5/5.6, GPT 6.3 Astra, and Gemini 4 Neon), with a person directing the work. Everything
@@ -32,6 +32,7 @@ Delta compression built for text, usable for anything. Pure Rust, zero external 
 - **Multi-version histories.** Deltas can copy from any earlier version in a history for reverts, restores, and merges.
 - **Format-aware layers.** Losslessly expands gzip, zip, PNG, PDF, recognized `.xz`, and pipe-written `zstd` streams, and normalizes x86-64, ARM64, DEX/Java `.class`, TrueType fonts, and base64.
 - **Frozen wire format (version 1).** Every delta the version 1 decoder accepts, every later decoder implementing those layers decodes to the same bytes.
+- **C11 ABI and C++17 wrapper.** Build `libndelta` (`ndelta.h` / `ndelta.hpp`) from [`bindings/c`](bindings/c) for C, C++, or any language with C FFI.
 
 ## Install
 
@@ -46,6 +47,12 @@ Or add the library crate in `Cargo.toml`:
 ```toml
 [dependencies]
 ndelta = { git = "https://github.com/ImGajeed76/ndelta" }
+```
+
+Or build the C/C++ shared and static library (`libndelta`) from [`bindings/c`](bindings/c):
+
+```bash
+cd bindings/c && cargo build --release
 ```
 
 ## Quick start
@@ -65,7 +72,7 @@ let delta = ndelta::encode(&base, &new);
 assert_eq!(ndelta::decode(&base, &delta)?, new);
 ```
 
-See [Quickstart](https://docolin.com/imgajeed/ndelta/quickstart), [CLI reference](https://docolin.com/imgajeed/ndelta/reference/cli), and [Rust API reference](https://docolin.com/imgajeed/ndelta/reference/rust-api).
+See [Quickstart](https://docolin.com/imgajeed/ndelta/quickstart), [CLI reference](https://docolin.com/imgajeed/ndelta/reference/cli), [Rust API reference](https://docolin.com/imgajeed/ndelta/reference/rust-api), and [C and C++ bindings](https://docolin.com/imgajeed/ndelta/bindings/c).
 
 ## Results
 

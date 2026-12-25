@@ -1,6 +1,6 @@
 ---
 title: ndelta
-description: Delta compression in pure Rust for text, binaries, and compressed archives, with a CLI and library.
+description: Delta compression in pure Rust for text, binaries, and compressed archives, with a CLI, Rust crate, and C/C++ bindings.
 authors:
   - handle: imgajeed
   - name: Gemini
@@ -41,6 +41,13 @@ docolin:
     let new = std::fs::read("handbook-v2.md")?;
     let delta = ndelta::encode(&base, &new);
     assert_eq!(ndelta::decode(&base, &delta)?, new);
+    ```
+
+=== "C++"
+    ```cpp
+    auto opts = ndelta::Options::level(3).check(true);
+    auto delta = ndelta::encode(base, newer, opts);
+    auto rebuilt = ndelta::decode(base, delta);
     ```
 
 ## Features

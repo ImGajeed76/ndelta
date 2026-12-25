@@ -157,4 +157,4 @@ cmp handbook-v2.md rebuilt.md && echo "identical"
     ![Terminal output: wrote rebuilt.md: 414 B from 16 B delta, followed by identical from cmp](./assets/terminal/quickstart-decode-light.png){ .light-only }
     ![Terminal output: wrote rebuilt.md: 414 B from 16 B delta, followed by identical from cmp](./assets/terminal/quickstart-decode-dark.png){ .dark-only }
 
-From here, try [Embed ndelta in Rust](./tutorial/rust-library.md), [Delta-compress a version history](./tutorial/histories.md), or [Choose a compression level](./how-to/choose-a-level.md).
+From here, try [Embed ndelta in Rust](./tutorial/rust-library.md), [C and C++ bindings](./bindings/c/index.md), [Delta-compress a version history](./tutorial/histories.md), or [Choose a compression level](./how-to/choose-a-level.md).
