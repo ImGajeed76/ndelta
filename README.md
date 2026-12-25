@@ -76,7 +76,7 @@ See [Quickstart](https://docolin.com/imgajeed/ndelta/quickstart), [CLI reference
 
 ## Results
 
-Measured on `b58a7246` across **1,256 held-out file pairs** (10 file types) and **50 multi-version histories** (~1.1 million verified runs) against `zstd`, `hdiffz`, `xdelta3`, `brotli`, `bsdiff`, and `zucchini`. `ndelta` produces the smallest patches across all 10 file types (12-18% smaller on text and binaries, up to 4-5x smaller on ZIP/deb/tar archives), trading encode/decode CPU for smaller deltas at higher levels.
+Measured on `b58a7246` across **1,256 held-out file pairs** (10 file types) and **50 multi-version histories** (~1.1 million measurements) against `zstd`, `hdiffz`, `xdelta3`, `brotli`, `bsdiff`, and `zucchini`. `ndelta` produces the smallest patches across all 10 file types (14-23% smaller on text and binaries, up to 4-5x smaller on ZIP/deb/tar archives), trading encode/decode CPU for smaller deltas at higher levels.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ImGajeed76/ndelta/main/docs/assets/charts/overview-dark.svg">

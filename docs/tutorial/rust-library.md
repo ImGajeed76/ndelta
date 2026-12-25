@@ -15,7 +15,7 @@ docolin:
   language: en
   difficulty: beginner
   time_estimate: 10m
-  status: draft
+  status: published
   aliases:
     - rust tutorial
     - embed ndelta

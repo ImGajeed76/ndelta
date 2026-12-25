@@ -14,7 +14,7 @@ docolin:
   language: en
   difficulty: intermediate
   time_estimate: 5m
-  status: draft
+  status: published
   aliases:
     - untrusted deltas
     - max-output

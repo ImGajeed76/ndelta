@@ -14,7 +14,7 @@ docolin:
   language: en
   difficulty: beginner
   time_estimate: 5m
-  status: draft
+  status: published
   aliases:
     - benchmarks
     - ndelta performance
@@ -94,8 +94,8 @@ The transfer grids below estimate total update time from patch size, tool CPU ti
     ![Fastest tool for sending one update, 1 core (light)](../assets/charts/send-once-light.svg){ .light-only }
     ![Fastest tool for sending one update, 1 core (dark)](../assets/charts/send-once-dark.svg){ .dark-only }
 
-- **Encode once, download many (8 cores):** `ndelta` wins **21** cells, ties **18**, and loses **11** of 50. Losses happen on fast links (100 Mbit/s to 10 Gbit/s) where CPU decode time outweighs transfer time and `brotli` or whole-file `zstd -3` finish sooner.
-- **Encode once, send once:** On slow links (1 to 10 Mbit/s), `ndelta` wins or ties most file types; on fast links (100 Mbit/s to 10 Gbit/s), `zstd -3` or whole-file compression finishes sooner because encode CPU dominates wall time.
+- **Encode once, download many (8 cores):** `ndelta` wins **20** cells, ties **19**, and loses **11** of 50. Losses happen on fast links (100 Mbit/s to 10 Gbit/s) where CPU decode time outweighs transfer time and `brotli` or sending the uncompressed whole file finishes sooner.
+- **Encode once, send once:** On slow links (1 to 10 Mbit/s), `ndelta` wins or ties most file types; on fast links (100 Mbit/s to 10 Gbit/s), `zstd -3` or sending the uncompressed whole file finishes sooner because encode CPU dominates wall time.
 
 ## Limits and caveats
 

@@ -15,7 +15,7 @@ docolin:
   language: en
   difficulty: beginner
   time_estimate: 2m
-  status: draft
+  status: published
   aliases:
     - ndelta
     - delta compression
@@ -73,4 +73,4 @@ New to `ndelta`? Start with the [Quickstart](./quickstart.md) to encode and veri
       Encode, decode, and handle errors in Rust.
 
     - [Benchmarks](./explanation/benchmarks.md){ icon=bar-chart-2 }
-      Size and speed against zstd, xdelta3, bsdiff, and gdelta.
+      Size and speed against zstd, hdiffz, xdelta3, brotli, bsdiff, and zucchini.

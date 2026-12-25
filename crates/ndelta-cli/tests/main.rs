@@ -2495,7 +2495,7 @@ mod docs {
         let readme = fs::read_to_string(readme_path()).unwrap();
         let help: String = SCREENS.iter().map(|(_, args)| screen(args)).collect();
         // cargo's, tar's, the zstd and gzip tools', the linker's, and the README's `--name=value` pattern.
-        let others = ["--bin", "--git", "--path", "--profile", "--target", "--zstd", "--patch-from", "--ultra", "--rsyncable", "--symbol-ordering-file", "--name"];
+        let others = ["--bin", "--git", "--path", "--profile", "--release", "--target", "--zstd", "--patch-from", "--ultra", "--rsyncable", "--symbol-ordering-file", "--name"];
         let word = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
         let mut named = std::collections::BTreeSet::new();
         for (at, _) in readme.match_indices("--") {

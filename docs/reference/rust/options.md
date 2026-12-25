@@ -15,7 +15,7 @@ docolin:
   language: en
   difficulty: intermediate
   time_estimate: 6m
-  status: draft
+  status: published
   aliases:
     - ndelta options
     - decodeoptions

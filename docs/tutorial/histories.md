@@ -15,7 +15,7 @@ docolin:
   language: en
   difficulty: intermediate
   time_estimate: 10m
-  status: draft
+  status: published
   aliases:
     - version histories
     - history delta

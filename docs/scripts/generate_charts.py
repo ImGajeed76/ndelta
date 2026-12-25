@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate reproducible light and dark chart PNGs for ndelta's docs.
 
-All 4 charts in docs/ (8 PNGs total: 4 light/dark pairs) are rendered
+All 3 charts in docs/ (6 PNGs total: 3 light/dark pairs) are rendered
 deterministically with crisp axes, direct bar value labels, reference lines
 (1.0 = default / 1.0 = tie), and compact file sizes.
 

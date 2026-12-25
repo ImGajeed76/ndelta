@@ -14,7 +14,7 @@ docolin:
   language: en
   difficulty: advanced
   time_estimate: 2m
-  status: draft
+  status: published
   aliases:
     - delta format
     - wire format
