@@ -1313,9 +1313,8 @@ mod tests {
     #[allow(clippy::cast_possible_truncation)]
     fn word_tables_cover_the_scale() {
         for (set, tables) in SETS.iter().enumerate() {
-            for ctx in 0..LITERAL_CONTEXTS {
+            for (ctx, (&trained, words)) in tables.literals.iter().zip(&crate::fast_words::WORDS[set]).enumerate() {
                 // The compile-time scales make what scaling the trained table at run time made.
-                let (trained, words) = (tables.literals[ctx], &crate::fast_words::WORDS[set][ctx]);
                 let left = SCALE - u32::from(ESC_FREQ) - words.iter().map(|&w| u32::from(w)).sum::<u32>();
                 let factor = (left << 16) / (SCALE - u32::from(ESC_FREQ));
                 let mut made: Vec<(u16, u16)> =

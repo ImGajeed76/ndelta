@@ -939,7 +939,6 @@ impl Mix {
     /// What followed the bytes three before (lowest of `older`), `earlier` and `before` in
     /// the sample, into `out`.
     #[allow(clippy::cast_possible_truncation)]
-    #[allow(clippy::cast_possible_truncation)]
     fn order3_followers(&self, (before, earlier, older): (u8, u8, u64), out: &mut Vec<u8>) {
         let ctx = u32::from(older as u8) << 16 | u32::from(before) << 8 | u32::from(earlier);
         let b = Self::bucket3(ctx);

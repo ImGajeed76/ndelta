@@ -1,0 +1,219 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag name for dry-run artifacts (no GitHub Release created on dispatch)"
+        required: false
+        default: "dev"
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: CI gate
+    uses: ./.github/workflows/ci.yml
+
+  verify-tag:
+    name: Verify tag matches crate versions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Validate tag format and crate versions
+        env:
+          IS_TAG_PUSH: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+          RAW_TAG: ${{ github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name || inputs.tag || 'dev' }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RAW_TAG" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "$RAW_TAG" == *..* ]]; then
+            echo "Invalid release tag for filenames: $RAW_TAG" >&2
+            exit 1
+          fi
+          if [ "$IS_TAG_PUSH" = "true" ]; then
+            if [[ ! "$RAW_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+              echo "Tag is not valid SemVer (expected vX.Y.Z or vX.Y.Z-pre): $RAW_TAG" >&2
+              exit 1
+            fi
+            ver="${RAW_TAG#v}"
+            ver_base="${ver%%-*}"
+            lib_ver=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/ndelta/Cargo.toml | head -1)
+            cli_ver=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/ndelta-cli/Cargo.toml | head -1)
+            c_ver=$(sed -n 's/^version = "\(.*\)"/\1/p' bindings/c/Cargo.toml | head -1)
+            if [ -z "$lib_ver" ] || [ -z "$cli_ver" ] || [ -z "$c_ver" ]; then
+              echo "Failed to read crate versions from Cargo.toml" >&2
+              exit 1
+            fi
+            for cur in "$lib_ver" "$cli_ver" "$c_ver"; do
+              if [ "$cur" != "$ver" ] && [ "$cur" != "$ver_base" ]; then
+                echo "Tag $RAW_TAG does not match crate versions (ndelta=$lib_ver, cli=$cli_ver, bindings/c=$c_ver)" >&2
+                exit 1
+              fi
+            done
+          fi
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: verify-tag
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            cli_rustflags: "-C target-feature=+crt-static -C link-arg=-Wl,-z,pack-relative-relocs"
+            shared_lib: libndelta.so
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+            cli_rustflags: "-C target-feature=+crt-static"
+            shared_lib: libndelta.so
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            cli_rustflags: ""
+            shared_lib: libndelta.dylib
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            cli_rustflags: ""
+            shared_lib: ndelta.dll
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build CLI (dist profile)
+        env:
+          RUSTFLAGS: ${{ matrix.cli_rustflags }}
+        run: cargo build --locked --profile dist --bin ndelta --target ${{ matrix.target }}
+
+      - name: Build libndelta C/C++ library
+        run: cargo build --locked --release --manifest-path bindings/c/Cargo.toml --target ${{ matrix.target }}
+
+      - name: Package Unix archives
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        env:
+          TAG: ${{ github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name || inputs.tag || 'dev' }}
+          TARGET: ${{ matrix.target }}
+          SHARED_LIB: ${{ matrix.shared_lib }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          # 1. CLI archive
+          CLI_DIR="ndelta-${TAG}-${TARGET}"
+          mkdir -p "$CLI_DIR/completions"
+          cp "target/${TARGET}/dist/ndelta" "$CLI_DIR/"
+          cp LICENSE README.md "$CLI_DIR/"
+          "$CLI_DIR/ndelta" --version
+          "$CLI_DIR/ndelta" manpage > "$CLI_DIR/ndelta.1"
+          "$CLI_DIR/ndelta" completions bash > "$CLI_DIR/completions/ndelta.bash"
+          "$CLI_DIR/ndelta" completions zsh > "$CLI_DIR/completions/_ndelta"
+          "$CLI_DIR/ndelta" completions fish > "$CLI_DIR/completions/ndelta.fish"
+          tar -czf "dist/${CLI_DIR}.tar.gz" "$CLI_DIR"
+
+          # 2. C/C++ library archive
+          LIB_DIR="libndelta-${TAG}-${TARGET}"
+          mkdir -p "$LIB_DIR/include" "$LIB_DIR/lib"
+          cp bindings/c/include/ndelta.h bindings/c/include/ndelta.hpp "$LIB_DIR/include/"
+          cp bindings/c/ndelta.pc.in bindings/c/README.md LICENSE "$LIB_DIR/"
+          cp "bindings/c/target/${TARGET}/release/libndelta.a" "$LIB_DIR/lib/"
+          if [ ! -f "bindings/c/target/${TARGET}/release/${SHARED_LIB}" ]; then
+            echo "Missing expected shared library: ${SHARED_LIB}" >&2
+            exit 1
+          fi
+          cp "bindings/c/target/${TARGET}/release/${SHARED_LIB}" "$LIB_DIR/lib/"
+          tar -czf "dist/${LIB_DIR}.tar.gz" "$LIB_DIR"
+
+      - name: Package Windows archives
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        env:
+          TAG: ${{ github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name || inputs.tag || 'dev' }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          $cliDir = "ndelta-$($env:TAG)-$($env:TARGET)"
+          New-Item -ItemType Directory -Force -Path $cliDir | Out-Null
+          Copy-Item "target/$($env:TARGET)/dist/ndelta.exe" "$cliDir/"
+          Copy-Item LICENSE, README.md "$cliDir/"
+          & "$cliDir/ndelta.exe" --version
+          Compress-Archive -Path $cliDir -DestinationPath "dist/$cliDir.zip"
+
+          $libDir = "libndelta-$($env:TAG)-$($env:TARGET)"
+          New-Item -ItemType Directory -Force -Path "$libDir/include", "$libDir/lib" | Out-Null
+          Copy-Item bindings/c/include/ndelta.h, bindings/c/include/ndelta.hpp "$libDir/include/"
+          Copy-Item bindings/c/README.md, LICENSE "$libDir/"
+          Copy-Item "bindings/c/target/$($env:TARGET)/release/ndelta.dll", `
+                    "bindings/c/target/$($env:TARGET)/release/ndelta.dll.lib", `
+                    "bindings/c/target/$($env:TARGET)/release/ndelta.lib" "$libDir/lib/"
+          Compress-Archive -Path $libDir -DestinationPath "dist/$libDir.zip"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+
+  publish:
+    name: Publish GitHub Release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [ci, build]
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          shopt -s nullglob
+          files=(*.tar.gz *.zip)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No release archives found in dist/" >&2
+            exit 1
+          fi
+          sha256sum "${files[@]}" > ../SHA256SUMS.txt
+          mv ../SHA256SUMS.txt ./SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          extra=()
+          if [[ "$TAG" == *-* ]]; then
+            extra+=(--prerelease)
+          fi
+          gh release create "$TAG" dist/* \
+            --verify-tag \
+            --title "ndelta $TAG" \
+            --generate-notes \
+            "${extra[@]}"

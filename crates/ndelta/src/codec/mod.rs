@@ -1804,8 +1804,8 @@ mod tests {
                             row.len_rows[coder][value] = price;
                         }
                         let mut expected = row.len_rows[coder][..from].to_vec();
-                        for value in from..count {
-                            let (price, e) = scalar.len_cache[coder][value].get();
+                        for (value, cell) in scalar.len_cache[coder].iter().enumerate().take(count).skip(from) {
+                            let (price, e) = cell.get();
                             expected.push(if e == epoch { price } else { row.len_coder_ref(coder).price(value as u64) });
                         }
                         assert_eq!(row.len_prices(coder, count), expected, "{epoch} {coder} {from} {count}");

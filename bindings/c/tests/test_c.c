@@ -1,6 +1,12 @@
 #undef NDEBUG
 #include <assert.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <process.h>
+#include <windows.h>
+#else
 #include <pthread.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -79,7 +85,7 @@ static void test_roundtrip_all_levels(void) {
         /* Flipping a byte in base must fail check (Mismatch or Corrupt) */
         char bad_v1[256];
         memcpy(bad_v1, v1, v1_len);
-        bad_v1[10] ^= 0x55;
+        bad_v1[10] = (char)(bad_v1[10] ^ 0x55);
         ndelta_buf_t bad_out;
         memset(&bad_out, 0xAA, sizeof(bad_out));
         ndelta_error_t bad_err = ndelta_decode((const uint8_t *)bad_v1, v1_len,
@@ -358,7 +364,7 @@ static void test_reusable_and_history_and_chain(void) {
     assert(ndelta_chain_push(writer, NULL, 0, &empty_delta) == NDELTA_OK);
     assert(ndelta_chain_latest(writer, &latest_ptr, &latest_len));
     assert(latest_ptr == NULL && latest_len == 0);
-    const uint8_t *empty_ref = (const uint8_t *)0x1;
+    const uint8_t *empty_ref = (const uint8_t *)(uintptr_t)1;
     size_t empty_ref_len = 99;
     assert(ndelta_chain_read_ref(reader_ref, empty_delta.data, empty_delta.len, NULL, &empty_ref, &empty_ref_len) == NDELTA_OK);
     assert(empty_ref == NULL && empty_ref_len == 0);
@@ -490,8 +496,7 @@ static void test_chain_aliasing_regression(void) {
     }
 }
 
-static void *thread_worker(void *arg) {
-    int id = *(int *)arg;
+static void run_thread_worker(int id) {
     char a[128], b[128];
     snprintf(a, sizeof(a), "thread-%d base payload with repeatable text 0123456789\n", id);
     snprintf(b, sizeof(b), "thread-%d updated payload with repeatable text 0123456789!\n", id);
@@ -519,6 +524,30 @@ static void *thread_worker(void *arg) {
     }
     ndelta_encoder_free(enc);
     ndelta_decoder_free(dec);
+}
+
+#ifdef _WIN32
+static unsigned __stdcall thread_worker_win(void *arg) {
+    run_thread_worker(*(int *)arg);
+    return 0;
+}
+
+static void test_multithreaded_handles(void) {
+    HANDLE threads[4];
+    int ids[4] = { 0, 1, 2, 3 };
+    for (int i = 0; i < 4; ++i) {
+        uintptr_t h = _beginthreadex(NULL, 0, thread_worker_win, &ids[i], 0, NULL);
+        assert(h != 0);
+        threads[i] = (HANDLE)h;
+    }
+    assert(WaitForMultipleObjects(4, threads, TRUE, INFINITE) == WAIT_OBJECT_0);
+    for (int i = 0; i < 4; ++i) {
+        assert(CloseHandle(threads[i]) != 0);
+    }
+}
+#else
+static void *thread_worker_posix(void *arg) {
+    run_thread_worker(*(int *)arg);
     return NULL;
 }
 
@@ -526,12 +555,13 @@ static void test_multithreaded_handles(void) {
     pthread_t threads[4];
     int ids[4] = { 0, 1, 2, 3 };
     for (int i = 0; i < 4; ++i) {
-        assert(pthread_create(&threads[i], NULL, thread_worker, &ids[i]) == 0);
+        assert(pthread_create(&threads[i], NULL, thread_worker_posix, &ids[i]) == 0);
     }
     for (int i = 0; i < 4; ++i) {
         assert(pthread_join(threads[i], NULL) == 0);
     }
 }
+#endif
 
 int main(void) {
     test_version_and_errors();

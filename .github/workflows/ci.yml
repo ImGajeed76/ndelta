@@ -1,0 +1,251 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref_type != 'tag' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  hygiene:
+    name: Clippy, reference hashes, and docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@1.101.0
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            bindings/c
+
+      - name: Verify reference crate hashes
+        run: research/tools/reference-crates/crate-hash.sh --check HEAD
+
+      - name: Clippy (workspace)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Clippy (bindings/c, default and std-only)
+        run: |
+          cargo clippy --manifest-path bindings/c/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --manifest-path bindings/c/Cargo.toml --no-default-features --features std --all-targets -- -D warnings
+
+      - name: Verify docs links, sitemaps, and dashes
+        run: |
+          python3 - << 'PY'
+          import pathlib, re
+
+          docs = pathlib.Path("docs")
+          md_files = sorted(docs.rglob("*.md"))
+          for p in [pathlib.Path("README.md"), *md_files]:
+              txt = p.read_text(encoding="utf-8")
+              assert "\u2014" not in txt and "\u2013" not in txt, f"em/en dash in {p}"
+
+          for sm in sorted(docs.rglob("doco_sitemap.yaml")):
+              for m in re.finditer(r"^\s*url:\s*(\S+)", sm.read_text(encoding="utf-8"), re.M):
+                  target = (sm.parent / m.group(1)).resolve()
+                  assert target.is_file(), f"{sm}: broken url {m.group(1)}"
+
+          link_rx = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+          for p in [pathlib.Path("README.md"), *md_files]:
+              in_code = False
+              for ln, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+                  if re.match(r"^\s*```", line):
+                      in_code = not in_code
+                      continue
+                  if in_code:
+                      continue
+                  for m in link_rx.finditer(line):
+                      href = m.group(1).strip()
+                      if href.startswith(("http://", "https://", "mailto:")):
+                          continue
+                      file_part = href.split("#", 1)[0]
+                      target = (p.parent / file_part).resolve() if file_part else p.resolve()
+                      assert target.exists(), f"{p}:{ln}: broken link {href}"
+          print(f"Docs check passed ({len(md_files)} pages)")
+          PY
+
+  rust:
+    name: Rust tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.os == 'ubuntu-latest' && 'wasm32-unknown-unknown' || '' }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests (gate profile)
+        run: cargo test --profile gate -- --test-threads=4
+
+      - name: Check no_std and wasm32 builds
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          cargo check -p ndelta --no-default-features
+          cargo check -p ndelta --target wasm32-unknown-unknown --no-default-features
+
+  msrv:
+    name: MSRV (Rust 1.92)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@1.92.0
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            bindings/c
+
+      - name: Check workspace and bindings/c on MSRV
+        run: |
+          cargo check --locked
+          cargo check --locked --manifest-path bindings/c/Cargo.toml
+
+  bindings-c:
+    name: C/C++ bindings (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bindings/c
+
+      - name: Build libndelta (release)
+        run: cargo build --release --locked --manifest-path bindings/c/Cargo.toml
+
+      - name: Test C11 and C++17 bindings (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: bindings/c
+        run: |
+          set -euo pipefail
+          OUT="target/release"
+          mkdir -p target/test-bins
+
+          readelf -d "$OUT/libndelta.so" | grep -F "Library soname: [libndelta.so]"
+
+          gcc -std=c11 -Wall -Wextra -Wpedantic -Wshadow -Werror -Iinclude tests/test_c.c \
+            -L"$OUT" -Wl,-rpath,"$PWD/$OUT" -lndelta -lpthread -ldl -lm -o target/test-bins/test_c_shared
+          ./target/test-bins/test_c_shared
+
+          gcc -std=c11 -fshort-enums -Wall -Wextra -Wpedantic -Wshadow -Werror -Iinclude tests/test_c.c \
+            -L"$OUT" -Wl,-rpath,"$PWD/$OUT" -lndelta -lpthread -ldl -lm -o target/test-bins/test_c_short_enums
+          ./target/test-bins/test_c_short_enums
+
+          gcc -std=c11 -O1 -g -fsanitize=address,undefined -Wall -Wextra -Wpedantic -Wshadow -Werror -Iinclude tests/test_c.c \
+            -L"$OUT" -Wl,-rpath,"$PWD/$OUT" -lndelta -lpthread -ldl -lm -o target/test-bins/test_c_asan
+          ./target/test-bins/test_c_asan
+
+          clang -std=c11 -Wall -Wextra -Wpedantic -Wshadow -Werror -Iinclude tests/test_c.c \
+            "$OUT/libndelta.a" -lpthread -ldl -lm -o target/test-bins/test_c_static
+          ./target/test-bins/test_c_static
+
+          g++ -std=c++17 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Werror -Iinclude tests/test_cpp.cpp \
+            -L"$OUT" -Wl,-rpath,"$PWD/$OUT" -lndelta -lpthread -ldl -lm -o target/test-bins/test_cpp_shared
+          ./target/test-bins/test_cpp_shared
+
+          clang++ -std=c++17 -Wall -Wextra -Wpedantic -Wshadow -Werror -Iinclude tests/test_cpp.cpp \
+            "$OUT/libndelta.a" -lpthread -ldl -lm -o target/test-bins/test_cpp_static
+          ./target/test-bins/test_cpp_static
+
+          sed -e "s|@PREFIX@|/usr/local|g" -e "s|@LIBDIR@|/usr/local/lib|g" -e "s|@VERSION@|0.1.0|g" \
+            ndelta.pc.in > target/test-bins/ndelta.pc
+          PKG_CONFIG_PATH="$PWD/target/test-bins" pkg-config --validate ndelta
+
+      - name: Test C11 and C++17 bindings (macOS)
+        if: matrix.os == 'macos-latest'
+        working-directory: bindings/c
+        run: |
+          set -euo pipefail
+          OUT="target/release"
+          mkdir -p target/test-bins
+
+          otool -D "$OUT/libndelta.dylib" | grep -F "@rpath/libndelta.dylib"
+
+          clang -std=c11 -Wall -Wextra -Wpedantic -Wshadow -Werror -Iinclude tests/test_c.c \
+            -L"$OUT" -Wl,-rpath,"$PWD/$OUT" -lndelta -lpthread -o target/test-bins/test_c_shared
+          ./target/test-bins/test_c_shared
+
+          clang -std=c11 -Wall -Wextra -Wpedantic -Wshadow -Werror -Iinclude tests/test_c.c \
+            "$OUT/libndelta.a" -lpthread -o target/test-bins/test_c_static
+          ./target/test-bins/test_c_static
+
+          clang++ -std=c++17 -Wall -Wextra -Wpedantic -Wshadow -Werror -Iinclude tests/test_cpp.cpp \
+            -L"$OUT" -Wl,-rpath,"$PWD/$OUT" -lndelta -lpthread -o target/test-bins/test_cpp_shared
+          ./target/test-bins/test_cpp_shared
+
+          clang++ -std=c++17 -Wall -Wextra -Wpedantic -Wshadow -Werror -Iinclude tests/test_cpp.cpp \
+            "$OUT/libndelta.a" -lpthread -o target/test-bins/test_cpp_static
+          ./target/test-bins/test_cpp_static
+
+      - name: Test C11 and C++17 bindings (Windows MSVC)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        working-directory: bindings/c
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $vsPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" `
+            -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            -property installationPath
+          if ($LASTEXITCODE -ne 0 -or -not $vsPath) { throw "Visual Studio C++ tools not found" }
+          Import-Module "$vsPath\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vsPath -SkipAutomaticLocation -DevCmdArguments "-arch=x64 -host_arch=x64"
+
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force -Path target\test-bins | Out-Null
+          Copy-Item -Force target\release\ndelta.dll target\test-bins\ndelta.dll
+
+          $cFlags = @("/nologo", "/std:c11", "/MD", "/W4", "/WX", "/external:anglebrackets", "/external:W0", "/wd4204", "/wd4221", "/D_CRT_SECURE_NO_WARNINGS", "/Iinclude")
+          $cppFlags = @("/nologo", "/std:c++17", "/EHsc", "/MD", "/W4", "/WX", "/external:anglebrackets", "/external:W0", "/D_CRT_SECURE_NO_WARNINGS", "/Iinclude")
+          $staticLibs = @("target\release\ndelta.lib", "kernel32.lib", "ntdll.lib", "userenv.lib", "ws2_32.lib", "dbghelp.lib", "synchronization.lib")
+
+          & cl @cFlags /Fo:target\test-bins\test_c_shared.obj tests\test_c.c /Fe:target\test-bins\test_c_shared.exe /link target\release\ndelta.dll.lib
+          & target\test-bins\test_c_shared.exe
+
+          & cl @cFlags /Fo:target\test-bins\test_c_static.obj tests\test_c.c /Fe:target\test-bins\test_c_static.exe /link @staticLibs
+          & target\test-bins\test_c_static.exe
+
+          & cl @cppFlags /Fo:target\test-bins\test_cpp_shared.obj tests\test_cpp.cpp /Fe:target\test-bins\test_cpp_shared.exe /link target\release\ndelta.dll.lib
+          & target\test-bins\test_cpp_shared.exe
+
+          & cl @cppFlags /Fo:target\test-bins\test_cpp_static.obj tests\test_cpp.cpp /Fe:target\test-bins\test_cpp_static.exe /link @staticLibs
+          & target\test-bins\test_cpp_static.exe
