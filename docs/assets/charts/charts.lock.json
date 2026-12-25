@@ -1,10 +1,8 @@
 {
-  "benchmarks-ratios-dark.png": "5266e130eb7befe37f8166e5ab84b980477e1b6b78d4ae848ffbdfe5ff25fc68",
-  "benchmarks-ratios-light.png": "ffcfc67e207d7bedb5babf5b11665561beefbe1cfd8540aefa644384e521c783",
   "decoder-size-dark.png": "8be066f9adf488c860a3206ee02131ae178d36f42b305776795c017a320cab3e",
   "decoder-size-light.png": "b0bc7ff5620495767d6aa735c43ec7bd317784e2c2afb5afbca5baae8cf3cb46",
-  "levels-exec-dark.png": "e36eb05e8b5f692fad280bf97ae9a259205463c00598ab79fe4b8be9dc15f747",
-  "levels-exec-light.png": "8449932301b213e565e9226fab75d8c5ad3ef3529fddbdee299e49f446a7f96b",
-  "levels-source-dark.png": "045efa51537c68b5e3ac746518703a3253ffdfa0aa23dbf15a297c5aa1f34239",
-  "levels-source-light.png": "ce6848e124eeadd87d938779e22c382dc268674dbf7dd922bd5bad5c533e3c57"
+  "levels-exec-dark.png": "d542dad245d4615794d1173c85fa950d0ba5e18e24fa78a5e6d3062f68bb462c",
+  "levels-exec-light.png": "95dc519bb438edbc889d96ab909ba452f7e7a73b1286532b34fc029691e54b06",
+  "levels-source-dark.png": "b5be1d5a0fea5b25e6b668d813f2f8bc4306f8a200c18ae107bbd1ff455ed5ca",
+  "levels-source-light.png": "fe828fad29abe536f13b84f3194f144477470c03d39a864080575599e156e814"
 }

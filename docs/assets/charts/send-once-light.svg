@@ -1,0 +1,176 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 512" width="920" height="512" role="img" aria-label="Which tool is fastest for sending one update?" font-family="system-ui, -apple-system, &#x27;Segoe UI&#x27;, Roboto, &#x27;Helvetica Neue&#x27;, Arial, sans-serif"><title>Which tool is fastest for sending one update?</title><desc>The numbers are in RESULTS.md.</desc><rect width="920" height="512" fill="#ffffff"/>
+<text x="24.0" y="30.0" font-size="18" fill="#191919" text-anchor="start" font-weight="600">Which tool is fastest for sending one update?</text>
+<text x="24.0" y="50.0" font-size="12" fill="#5c5c5c" text-anchor="start" font-weight="400">Time to make the patch, send it and apply it, for all files of that kind together. One core.</text>
+<rect x="24.0" y="65.0" width="14.0" height="14.0" rx="3" fill="#6aabf1"/>
+<text x="44.0" y="77.0" font-size="12" fill="#191919" text-anchor="start" font-weight="400">ndelta is faster</text>
+<rect x="165.6" y="65.0" width="14.0" height="14.0" rx="3" fill="#efefef"/>
+<text x="185.6" y="77.0" font-size="12" fill="#191919" text-anchor="start" font-weight="400">tie, less than 10% apart</text>
+<rect x="360.0" y="65.0" width="14.0" height="14.0" rx="3" fill="#f09a9a"/>
+<text x="380.0" y="77.0" font-size="12" fill="#191919" text-anchor="start" font-weight="400">another tool is faster</text>
+<text x="24.0" y="98.0" font-size="11" fill="#5c5c5c" text-anchor="start" font-weight="400">Bold is the fastest tool. Below it is ndelta&#x27;s time as a multiple of the best other tool&#x27;s: 0.8x means 20% less time. A stronger color is a bigger lead.</text>
+<text x="282.5" y="125.0" font-size="12" fill="#5c5c5c" text-anchor="middle" font-weight="400">1 Mbit/s</text>
+<text x="419.5" y="125.0" font-size="12" fill="#5c5c5c" text-anchor="middle" font-weight="400">10 Mbit/s</text>
+<text x="556.5" y="125.0" font-size="12" fill="#5c5c5c" text-anchor="middle" font-weight="400">100 Mbit/s</text>
+<text x="693.5" y="125.0" font-size="12" fill="#5c5c5c" text-anchor="middle" font-weight="400">1 Gbit/s</text>
+<text x="830.5" y="125.0" font-size="12" fill="#5c5c5c" text-anchor="middle" font-weight="400">10 Gbit/s</text>
+<text x="204.0" y="156.0" font-size="12.5" fill="#191919" text-anchor="end" font-weight="400">Source code</text>
+<rect x="215.0" y="135.0" width="135.0" height="34.0" rx="3" fill="#efefef"/>
+<text x="282.5" y="150.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">tie</text>
+<text x="282.5" y="164.0" font-size="10.5" fill="#191919" text-anchor="middle" font-weight="400">ndelta 1.07x</text>
+<rect x="352.0" y="135.0" width="135.0" height="34.0" rx="3" fill="#f9cfcf"/>
+<text x="419.5" y="150.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">zstd -3</text>
+<text x="419.5" y="164.0" font-size="10.5" fill="#191919" text-anchor="middle" font-weight="400">ndelta 1.21x</text>
+<rect x="489.0" y="135.0" width="135.0" height="34.0" rx="3" fill="#f09a9a"/>
+<text x="556.5" y="150.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">zstd -3</text>
+<text x="556.5" y="164.0" font-size="10.5" fill="#191919" text-anchor="middle" font-weight="400">ndelta 1.81x</text>
+<rect x="626.0" y="135.0" width="135.0" height="34.0" rx="3" fill="#c93637"/>
+<text x="693.5" y="150.0" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="600">zstd -3</text>
+<text x="693.5" y="164.0" font-size="10.5" fill="#ffffff" text-anchor="middle" font-weight="400">ndelta 2.11x</text>
+<rect x="763.0" y="135.0" width="135.0" height="34.0" rx="3" fill="#c93637"/>
+<text x="830.5" y="150.0" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="600">whole file</text>
+<text x="830.5" y="164.0" font-size="10.5" fill="#ffffff" text-anchor="middle" font-weight="400">ndelta 18x</text>
+<text x="204.0" y="192.0" font-size="12.5" fill="#191919" text-anchor="end" font-weight="400">Documents</text>
+<rect x="215.0" y="171.0" width="135.0" height="34.0" rx="3" fill="#efefef"/>
+<text x="282.5" y="186.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">tie</text>
+<text x="282.5" y="200.0" font-size="10.5" fill="#191919" text-anchor="middle" font-weight="400">ndelta 1.04x</text>
+<rect x="352.0" y="171.0" width="135.0" height="34.0" rx="3" fill="#f9cfcf"/>
+<text x="419.5" y="186.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">zstd -3</text>
+<text x="419.5" y="200.0" font-size="10.5" fill="#191919" text-anchor="middle" font-weight="400">ndelta 1.17x</text>
+<rect x="489.0" y="171.0" width="135.0" height="34.0" rx="3" fill="#f09a9a"/>
+<text x="556.5" y="186.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">zstd -3</text>
+<text x="556.5" y="200.0" font-size="10.5" fill="#191919" text-anchor="middle" font-weight="400">ndelta 1.60x</text>
+<rect x="626.0" y="171.0" width="135.0" height="34.0" rx="3" fill="#f09a9a"/>
+<text x="693.5" y="186.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">whole file</text>
+<text x="693.5" y="200.0" font-size="10.5" fill="#191919" text-anchor="middle" font-weight="400">ndelta 1.98x</text>
+<rect x="763.0" y="171.0" width="135.0" height="34.0" rx="3" fill="#c93637"/>
+<text x="830.5" y="186.0" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="600">whole file</text>
+<text x="830.5" y="200.0" font-size="10.5" fill="#ffffff" text-anchor="middle" font-weight="400">ndelta 19x</text>
+<text x="204.0" y="228.0" font-size="12.5" fill="#191919" text-anchor="end" font-weight="400">Data files</text>
+<rect x="215.0" y="207.0" width="135.0" height="34.0" rx="3" fill="#efefef"/>
+<text x="282.5" y="222.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">tie</text>
+<text x="282.5" y="236.0" font-size="10.5" fill="#191919" text-anchor="middle" font-weight="400">ndelta 0.99x</text>
+<rect x="352.0" y="207.0" width="135.0" height="34.0" rx="3" fill="#efefef"/>
+<text x="419.5" y="222.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">tie</text>
+<text x="419.5" y="236.0" font-size="10.5" fill="#191919" text-anchor="middle" font-weight="400">ndelta 1.07x</text>
+<rect x="489.0" y="207.0" width="135.0" height="34.0" rx="3" fill="#f09a9a"/>
+<text x="556.5" y="222.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">zstd -3</text>
+<text x="556.5" y="236.0" font-size="10.5" fill="#191919" text-anchor="middle" font-weight="400">ndelta 1.40x</text>
+<rect x="626.0" y="207.0" width="135.0" height="34.0" rx="3" fill="#f09a9a"/>
+<text x="693.5" y="222.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">zstd -3</text>
+<text x="693.5" y="236.0" font-size="10.5" fill="#191919" text-anchor="middle" font-weight="400">ndelta 1.48x</text>
+<rect x="763.0" y="207.0" width="135.0" height="34.0" rx="3" fill="#c93637"/>
+<text x="830.5" y="222.0" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="600">whole file</text>
+<text x="830.5" y="236.0" font-size="10.5" fill="#ffffff" text-anchor="middle" font-weight="400">ndelta 10x</text>
+<text x="204.0" y="264.0" font-size="12.5" fill="#191919" text-anchor="end" font-weight="400">Linux programs</text>
+<rect x="215.0" y="243.0" width="135.0" height="34.0" rx="3" fill="#b6d5f8"/>
+<text x="282.5" y="258.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">ndelta -1</text>
+<text x="282.5" y="272.0" font-size="10.5" fill="#191919" text-anchor="middle" font-weight="400">ndelta 0.80x</text>
+<rect x="352.0" y="243.0" width="135.0" height="34.0" rx="3" fill="#6aabf1"/>
+<text x="419.5" y="258.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">ndelta -1</text>
+<text x="419.5" y="272.0" font-size="10.5" fill="#191919" text-anchor="middle" font-weight="400">ndelta 0.68x</text>
+<rect x="489.0" y="243.0" width="135.0" height="34.0" rx="3" fill="#f9cfcf"/>
+<text x="556.5" y="258.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">zstd -3</text>
+<text x="556.5" y="272.0" font-size="10.5" fill="#191919" text-anchor="middle" font-weight="400">ndelta 1.25x</text>
+<rect x="626.0" y="243.0" width="135.0" height="34.0" rx="3" fill="#f09a9a"/>
+<text x="693.5" y="258.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">zstd -3</text>
+<text x="693.5" y="272.0" font-size="10.5" fill="#191919" text-anchor="middle" font-weight="400">ndelta 1.75x</text>
+<rect x="763.0" y="243.0" width="135.0" height="34.0" rx="3" fill="#c93637"/>
+<text x="830.5" y="258.0" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="600">whole file</text>
+<text x="830.5" y="272.0" font-size="10.5" fill="#ffffff" text-anchor="middle" font-weight="400">ndelta 15x</text>
+<text x="204.0" y="300.0" font-size="12.5" fill="#191919" text-anchor="end" font-weight="400">Windows programs (Go)</text>
+<rect x="215.0" y="279.0" width="135.0" height="34.0" rx="3" fill="#6aabf1"/>
+<text x="282.5" y="294.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">ndelta -1</text>
+<text x="282.5" y="308.0" font-size="10.5" fill="#191919" text-anchor="middle" font-weight="400">ndelta 0.75x</text>
+<rect x="352.0" y="279.0" width="135.0" height="34.0" rx="3" fill="#6aabf1"/>
+<text x="419.5" y="294.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">ndelta -1</text>
+<text x="419.5" y="308.0" font-size="10.5" fill="#191919" text-anchor="middle" font-weight="400">ndelta 0.59x</text>
+<rect x="489.0" y="279.0" width="135.0" height="34.0" rx="3" fill="#efefef"/>
+<text x="556.5" y="294.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">tie</text>
+<text x="556.5" y="308.0" font-size="10.5" fill="#191919" text-anchor="middle" font-weight="400">ndelta 1.02x</text>
+<rect x="626.0" y="279.0" width="135.0" height="34.0" rx="3" fill="#f09a9a"/>
+<text x="693.5" y="294.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">zstd -3</text>
+<text x="693.5" y="308.0" font-size="10.5" fill="#191919" text-anchor="middle" font-weight="400">ndelta 1.63x</text>
+<rect x="763.0" y="279.0" width="135.0" height="34.0" rx="3" fill="#c93637"/>
+<text x="830.5" y="294.0" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="600">whole file</text>
+<text x="830.5" y="308.0" font-size="10.5" fill="#ffffff" text-anchor="middle" font-weight="400">ndelta 14x</text>
+<text x="204.0" y="336.0" font-size="12.5" fill="#191919" text-anchor="end" font-weight="400">ARM programs (Go)</text>
+<rect x="215.0" y="315.0" width="135.0" height="34.0" rx="3" fill="#b6d5f8"/>
+<text x="282.5" y="330.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">ndelta -1</text>
+<text x="282.5" y="344.0" font-size="10.5" fill="#191919" text-anchor="middle" font-weight="400">ndelta 0.82x</text>
+<rect x="352.0" y="315.0" width="135.0" height="34.0" rx="3" fill="#6aabf1"/>
+<text x="419.5" y="330.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">ndelta -1</text>
+<text x="419.5" y="344.0" font-size="10.5" fill="#191919" text-anchor="middle" font-weight="400">ndelta 0.59x</text>
+<rect x="489.0" y="315.0" width="135.0" height="34.0" rx="3" fill="#efefef"/>
+<text x="556.5" y="330.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">tie</text>
+<text x="556.5" y="344.0" font-size="10.5" fill="#191919" text-anchor="middle" font-weight="400">ndelta 0.96x</text>
+<rect x="626.0" y="315.0" width="135.0" height="34.0" rx="3" fill="#f09a9a"/>
+<text x="693.5" y="330.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">whole file</text>
+<text x="693.5" y="344.0" font-size="10.5" fill="#191919" text-anchor="middle" font-weight="400">ndelta 1.58x</text>
+<rect x="763.0" y="315.0" width="135.0" height="34.0" rx="3" fill="#c93637"/>
+<text x="830.5" y="330.0" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="600">whole file</text>
+<text x="830.5" y="344.0" font-size="10.5" fill="#ffffff" text-anchor="middle" font-weight="400">ndelta 13x</text>
+<text x="204.0" y="372.0" font-size="12.5" fill="#191919" text-anchor="end" font-weight="400">PDFs, fonts, images</text>
+<rect x="215.0" y="351.0" width="135.0" height="34.0" rx="3" fill="#efefef"/>
+<text x="282.5" y="366.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">tie</text>
+<text x="282.5" y="380.0" font-size="10.5" fill="#191919" text-anchor="middle" font-weight="400">ndelta 1.00x</text>
+<rect x="352.0" y="351.0" width="135.0" height="34.0" rx="3" fill="#efefef"/>
+<text x="419.5" y="366.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">tie</text>
+<text x="419.5" y="380.0" font-size="10.5" fill="#191919" text-anchor="middle" font-weight="400">ndelta 1.00x</text>
+<rect x="489.0" y="351.0" width="135.0" height="34.0" rx="3" fill="#efefef"/>
+<text x="556.5" y="366.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">tie</text>
+<text x="556.5" y="380.0" font-size="10.5" fill="#191919" text-anchor="middle" font-weight="400">ndelta 1.00x</text>
+<rect x="626.0" y="351.0" width="135.0" height="34.0" rx="3" fill="#f09a9a"/>
+<text x="693.5" y="366.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">whole file</text>
+<text x="693.5" y="380.0" font-size="10.5" fill="#191919" text-anchor="middle" font-weight="400">ndelta 1.50x</text>
+<rect x="763.0" y="351.0" width="135.0" height="34.0" rx="3" fill="#c93637"/>
+<text x="830.5" y="366.0" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="600">whole file</text>
+<text x="830.5" y="380.0" font-size="10.5" fill="#ffffff" text-anchor="middle" font-weight="400">ndelta 7.92x</text>
+<text x="204.0" y="408.0" font-size="12.5" fill="#191919" text-anchor="end" font-weight="400">Apps and ZIP files</text>
+<rect x="215.0" y="387.0" width="135.0" height="34.0" rx="3" fill="#1b64be"/>
+<text x="282.5" y="402.0" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="600">ndelta -3</text>
+<text x="282.5" y="416.0" font-size="10.5" fill="#ffffff" text-anchor="middle" font-weight="400">ndelta 0.43x</text>
+<rect x="352.0" y="387.0" width="135.0" height="34.0" rx="3" fill="#efefef"/>
+<text x="419.5" y="402.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">tie</text>
+<text x="419.5" y="416.0" font-size="10.5" fill="#191919" text-anchor="middle" font-weight="400">ndelta 0.99x</text>
+<rect x="489.0" y="387.0" width="135.0" height="34.0" rx="3" fill="#efefef"/>
+<text x="556.5" y="402.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">tie</text>
+<text x="556.5" y="416.0" font-size="10.5" fill="#191919" text-anchor="middle" font-weight="400">ndelta 1.04x</text>
+<rect x="626.0" y="387.0" width="135.0" height="34.0" rx="3" fill="#f9cfcf"/>
+<text x="693.5" y="402.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">zstd -3</text>
+<text x="693.5" y="416.0" font-size="10.5" fill="#191919" text-anchor="middle" font-weight="400">ndelta 1.13x</text>
+<rect x="763.0" y="387.0" width="135.0" height="34.0" rx="3" fill="#c93637"/>
+<text x="830.5" y="402.0" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="600">whole file</text>
+<text x="830.5" y="416.0" font-size="10.5" fill="#ffffff" text-anchor="middle" font-weight="400">ndelta 6.22x</text>
+<text x="204.0" y="444.0" font-size="12.5" fill="#191919" text-anchor="end" font-weight="400">zstd packages</text>
+<rect x="215.0" y="423.0" width="135.0" height="34.0" rx="3" fill="#efefef"/>
+<text x="282.5" y="438.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">tie</text>
+<text x="282.5" y="452.0" font-size="10.5" fill="#191919" text-anchor="middle" font-weight="400">ndelta 0.95x</text>
+<rect x="352.0" y="423.0" width="135.0" height="34.0" rx="3" fill="#efefef"/>
+<text x="419.5" y="438.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">tie</text>
+<text x="419.5" y="452.0" font-size="10.5" fill="#191919" text-anchor="middle" font-weight="400">ndelta 0.99x</text>
+<rect x="489.0" y="423.0" width="135.0" height="34.0" rx="3" fill="#efefef"/>
+<text x="556.5" y="438.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">tie</text>
+<text x="556.5" y="452.0" font-size="10.5" fill="#191919" text-anchor="middle" font-weight="400">ndelta 0.97x</text>
+<rect x="626.0" y="423.0" width="135.0" height="34.0" rx="3" fill="#f09a9a"/>
+<text x="693.5" y="438.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">whole file</text>
+<text x="693.5" y="452.0" font-size="10.5" fill="#191919" text-anchor="middle" font-weight="400">ndelta 1.33x</text>
+<rect x="763.0" y="423.0" width="135.0" height="34.0" rx="3" fill="#c93637"/>
+<text x="830.5" y="438.0" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="600">whole file</text>
+<text x="830.5" y="452.0" font-size="10.5" fill="#ffffff" text-anchor="middle" font-weight="400">ndelta 5.91x</text>
+<text x="204.0" y="480.0" font-size="12.5" fill="#191919" text-anchor="end" font-weight="400">Debian packages and tarballs</text>
+<rect x="215.0" y="459.0" width="135.0" height="34.0" rx="3" fill="#b6d5f8"/>
+<text x="282.5" y="474.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">ndelta -3</text>
+<text x="282.5" y="488.0" font-size="10.5" fill="#191919" text-anchor="middle" font-weight="400">ndelta 0.86x</text>
+<rect x="352.0" y="459.0" width="135.0" height="34.0" rx="3" fill="#efefef"/>
+<text x="419.5" y="474.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">tie</text>
+<text x="419.5" y="488.0" font-size="10.5" fill="#191919" text-anchor="middle" font-weight="400">ndelta 1.00x</text>
+<rect x="489.0" y="459.0" width="135.0" height="34.0" rx="3" fill="#efefef"/>
+<text x="556.5" y="474.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">tie</text>
+<text x="556.5" y="488.0" font-size="10.5" fill="#191919" text-anchor="middle" font-weight="400">ndelta 0.99x</text>
+<rect x="626.0" y="459.0" width="135.0" height="34.0" rx="3" fill="#f09a9a"/>
+<text x="693.5" y="474.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">whole file</text>
+<text x="693.5" y="488.0" font-size="10.5" fill="#191919" text-anchor="middle" font-weight="400">ndelta 1.36x</text>
+<rect x="763.0" y="459.0" width="135.0" height="34.0" rx="3" fill="#c93637"/>
+<text x="830.5" y="474.0" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="600">whole file</text>
+<text x="830.5" y="488.0" font-size="10.5" fill="#ffffff" text-anchor="middle" font-weight="400">ndelta 5.53x</text>
+</svg>

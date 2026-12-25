@@ -1,6 +1,6 @@
 ---
 title: Benchmarks and comparisons
-description: Milestone 16 benchmark results and methodology comparing ndelta against zstd, xdelta3, brotli, bsdiff, HDiffPatch, gdelta, xpatch, and Zucchini + xz.
+description: Held-out benchmark results and methodology comparing ndelta against zstd, hdiffz, xdelta3, brotli, bsdiff, and zucchini across 10 file types and 50 histories.
 authors:
   - handle: imgajeed
   - name: Gemini
@@ -26,56 +26,86 @@ docolin:
 
 # Benchmarks and comparisons
 
-The tables and figures below report **Milestone 16** (2026-11-09, `ndelta` commit `91e848fc`, `dist` profile), measured on held-out corpora never used during tuning.
+The results below are measured on `ndelta 0.1.0` (commit `b58a7246`) across **1,256 held-out file pairs** spanning 10 file types and **50 multi-version histories** (1,092,031 measurements total). All test files were collected after `b58a7246` was finished, so `ndelta` was never tuned on them.
 
-!!! note "Dated snapshot"
-    These numbers are from Milestone 16 (`91e848fc`, 2026-11-09). Later encoder tuning and CLI polish postdate this run and will be refreshed in the next full benchmark milestone; see [`research/RESULTS.md`](https://github.com/ImGajeed76/ndelta/blob/main/research/RESULTS.md) for every historical milestone.
+All raw measurement CSVs, file lists with source URLs and SHA-256 checksums, exact commands, and harness code live in [ndelta-bench](https://github.com/ImGajeed76/ndelta-bench).
+
+## Overview
+
+![Patch size against time to make and apply patches across all 10 file types (light)](../assets/charts/overview-light.svg){ .light-only }
+![Patch size against time to make and apply patches across all 10 file types (dark)](../assets/charts/overview-dark.svg){ .dark-only }
+
+Across all 10 file types, higher `ndelta` levels shrink patch size at the cost of encode time, decode time, and memory.
 
 ## Methodology
 
-- **Held-out corpora (2,541 pairs across 8 groups):** Source code (1,068), documents (320), structured data (368), fonts (148), images (364), Linux x64 executables (66), Windows x64 executables (63), and Arch Linux packages (144), all excluded from tuning.
-- **Verified round-trips:** Every decoded output (34,049 held-out rows) matched the target byte for byte.
-- **Compared tools and threading:** `gdelta`, `xpatch`, `xdelta3`, `zstd --patch-from`, `bsdiff`, `HDiffPatch`, `brotli -D`, and `Zucchini + xz`, at fast and slow presets on the same machine (8 cores) and files. Timings measure wall-clock time on all available cores (with multi-threading enabled where a tool supports it; single-threaded tools run on one core). A tool finishing fewer than 90% of a group's pairs within the timeout (such as `ndelta -6` on the largest executables) is omitted from that group's frontier.
-- **Metrics:**
-  - `c` = `ndelta` total size ÷ smallest other tool's total size (below `1.0`: `ndelta` smaller).
-  - `s` = fastest other tool's encode or decode time ÷ `ndelta`'s time (above `1.0`: `ndelta` faster).
-  - In the frontier plots, each point is one tool's **median per-pair ratio** (size ÷ smallest, time ÷ fastest). Lower-left is better; `1.0` on an axis means best on at least half the pairs.
+- **Machine:** HP ZBook Ultra G1a (AMD Ryzen AI MAX+ PRO 395, 16 cores, 128 GB RAM, Linux 7.3.8), fixed at 2.8 GHz with boost and hyper-threading disabled. All inputs and outputs stayed in RAM.
+- **Compared tools:** `zstd` 1.6.0 (`-3`, `-9`, `-19`, `-22` with `--patch-from`), `hdiffz`/`hpatchz` 5.1.3 (`fast`, `default`, `max`, `window`), `xdelta3` 3.2.2 (`fast`, `default`, `max`), `brotli` 1.2.1 (`-q5`, `-q9`, `-q11` with `-D`), `bsdiff` 4.3, `zucchini` (packed with `xz`), standalone whole-file `zstd`/`xz`, and an "unpack, diff, repack" baseline for compressed archives.
+- **Verification and fairness:** `ndelta` ran with `--check` enabled (matching `zstd`'s default checksum). Every decoded output matched the target file by SHA-256. Every job ran on 1 core (plus 8 cores for multithreaded tools), in randomized order per group. When a tool skipped or could not handle a file (for example, `brotli` over 48 MB), that file counted as standalone `zstd -19` so totals stayed comparable.
+- **Timing threshold:** Re-timing 4,764 random jobs the next day shifted most runtimes by up to 10% (patch sizes were identical). Timing differences under 10% therefore count as ties.
 
-## Per-file-type results (Milestone 16)
+## By file type
 
-![Chart of Milestone 16 delta size ratio c vs smallest competitor across 8 file groups for levels 1, 3, and 5](../assets/charts/benchmarks-ratios-light.png){ .light-only }
-![Chart of Milestone 16 delta size ratio c vs smallest competitor across 8 file groups for levels 1, 3, and 5](../assets/charts/benchmarks-ratios-dark.png){ .dark-only }
+![Patch size of ndelta compared with the best other tool across all 10 file types (light)](../assets/charts/by-kind-light.svg){ .light-only }
+![Patch size of ndelta compared with the best other tool across all 10 file types (dark)](../assets/charts/by-kind-dark.svg){ .dark-only }
 
-Full `c` (size ratio) / `s` encode / `s` decode table:
+Total patch size as a share of total new-file bytes (and best competing tool on that group):
 
-| Group (pairs) | Level 1 | Level 3 | Level 5 |
-| --- | --- | --- | --- |
-| Data (368) | 1.18 / 1.07 / 1.24 | 0.91 / 0.34 / 1.19 | 0.79 / 0.04 / 0.70 |
-| Documents (320) | 1.18 / 1.03 / 1.15 | 1.00 / 0.36 / 1.09 | 0.90 / 0.14 / 0.67 |
-| Source code (1,068) | 1.18 / 1.20 / 1.20 | 1.00 / 0.49 / 1.14 | 0.87 / 0.15 / 0.74 |
-| Fonts (148) | 1.32 / 1.03 / 1.07 | 0.94 / 0.12 / 0.62 | 0.79 / 0.02 / 0.40 |
-| Images (364) | 1.05 / 1.05 / 1.18 | 0.80 / 0.04 / 0.74 | 0.47 / 0.01 / 0.23 |
-| Linux x64 executables (66) | 0.99 / 0.73 / 1.01 | 0.81 / 0.07 / 0.56 | 0.80 / 0.01 / 0.40 |
-| Windows x64 executables (63) | 1.14 / 0.71 / 0.96 | 0.92 / 0.07 / 0.53 | 0.92 / 0.01 / 0.41 |
-| Arch packages (144) | 1.00 / 0.86 / 1.11 | 1.00 / 0.04 / 1.02 | 1.00 / 0.01 / 1.01 |
+| File type (pairs) | Best other | `-1` | `-3` | `-5` | `-6` |
+| --- | --- | --- | --- | --- | --- |
+| Source code (320) | 3.20% (`brotli -q11`) | 4.28% | 3.18% | 2.72% | **2.65%** |
+| Documents (320) | 3.41% (`brotli -q11`) | 4.17% | 3.36% | 2.91% | **2.81%** |
+| Data files (320) | 1.91% (`brotli -q11`) | 2.36% | 1.86% | 1.62% | **1.59%** |
+| Linux programs (60) | 10.36% (`zucchini`) | 10.30% | 8.39% | 8.05% | **7.97%** |
+| Windows programs, Go (36) | 9.74% (`zucchini`) | 10.15% | 8.75% | 8.47% | **8.41%** |
+| ARM programs, Go (40) | 11.89% (`hdiffz window`) | 11.84% | 9.62% | 9.21% | **9.12%** |
+| PDFs, fonts, images (60) | 75.88% (`brotli -q11`) | 77.72% | 67.99% | 66.44% | **65.42%** |
+| Apps and ZIP files (30) | 35.70% (`hdiffz window`) | 36.33% | 7.78% | **6.74%** | 7.07% |
+| zstd packages (40) | 29.26% (unpack/repack) | 82.05% | 81.83% | 81.64%* | **26.83%** |
+| Debian pkgs and tarballs (30) | 65.58% (unpack/repack) | 89.79% | 71.17% | 70.91% | **17.77%** |
 
-- **Speed:** Level 1 encodes source files faster than `zstd -3 --patch-from`, and levels 1-3 decode text faster than every other tested tool.
-- **Arch packages:** Levels 0-5 leave high-level zstd frames compressed; the smallest deltas come from tools that unpack zstd frames (`ndelta -6` or `zstd -19` on unpacked files and repacked). Everything else sits near 2.6× their size.
-- **Frontier plots:** Light and dark SVGs for the overall and per-group decode/encode frontiers are published in the repository (`research/plots/overall-light.svg`, `groups-decode-light.svg`, `groups-encode-light.svg`) and rendered in [`README.md`](https://github.com/ImGajeed76/ndelta#results).
+\* With `--zstd-high`, `ndelta -5` drops zstd packages from 81.64% to **27.04%**. On Apps and ZIP files with `--no-containers`, `ndelta -3` is 35.80%, matching `hdiffz`.
 
-## Transfer scenarios
-
-The scenario matrix tests all 8 file groups across link speeds and update modes (1:1 live encode + transfer + decode, 1:many encode-once / download-many, storage, and chains), 96 cells total:
-
-- `ndelta` wins **92 of 96 cells** using its best level per cell.
-- All 4 losses are against `zstd --patch-from` on executables for live 1:1 updates over 1 Gbit/s and 10 Gbit/s links (Linux `1.005` and `1.050`; Windows `1.019` and `1.073`), where encode and decode CPU time dominate transfer time.
+Full 1-core and 8-core timings and peak memory tables for every tool and preset are in [`ndelta-bench/RESULTS.md`](https://github.com/ImGajeed76/ndelta-bench/blob/main/RESULTS.md).
 
 ## Multi-version histories
 
-- **16-version chains (120 real git histories, 20-50 versions each):** Given 16 earlier versions natively, `ndelta` level 5 stores the chains in **0.62-0.78×** the total bytes of the best competing tool given the same versions concatenated, and level 3 in **0.78-0.97×**.
-- **Per-file git histories at level 3 (vs. previous version alone):** `lix` 0.86×, `rust-analyzer` 0.92×, `rails` 0.98×, `tokio` 0.99× (never larger).
-- **Two-parent merge commits (vs. first parent alone):** **0.21×** total size (**0.38×** median per file).
+![Average patch size in multi-version histories (light)](../assets/charts/histories-light.svg){ .light-only }
+![Average patch size in multi-version histories (dark)](../assets/charts/histories-dark.svg){ .dark-only }
+
+- **45 text histories (30 versions each):** Referencing up to 16 earlier versions shrinks `ndelta -5` patches by **8%** compared with using only the previous version (252 B vs. 273 B; `ndelta -6` reaches 242 B) and leaves them **24% smaller** than `brotli -q11` given the same 16 versions concatenated (330 B).
+- **5 binary and archive histories (10 versions each, previous version only):** `ndelta -5` averages 825 KB and `-3` averages 887 KB, compared with `hdiffz max` at 1.62 MB and `zstd -19` at 2.1 MB.
+
+## Sending updates
+
+The transfer grids below estimate total update time from patch size, tool CPU time, and link speed (without network latency or protocol overhead). Differences under 10% count as ties.
+
+=== "8 cores"
+    ![Fastest tool when many people download, 8 cores (light)](../assets/charts/send-many-8-cores-light.svg){ .light-only }
+    ![Fastest tool when many people download, 8 cores (dark)](../assets/charts/send-many-8-cores-dark.svg){ .dark-only }
+
+    ![Fastest tool for sending one update, 8 cores (light)](../assets/charts/send-once-8-cores-light.svg){ .light-only }
+    ![Fastest tool for sending one update, 8 cores (dark)](../assets/charts/send-once-8-cores-dark.svg){ .dark-only }
+
+=== "1 core"
+    ![Fastest tool when many people download, 1 core (light)](../assets/charts/send-many-light.svg){ .light-only }
+    ![Fastest tool when many people download, 1 core (dark)](../assets/charts/send-many-dark.svg){ .dark-only }
+
+    ![Fastest tool for sending one update, 1 core (light)](../assets/charts/send-once-light.svg){ .light-only }
+    ![Fastest tool for sending one update, 1 core (dark)](../assets/charts/send-once-dark.svg){ .dark-only }
+
+- **Encode once, download many (8 cores):** `ndelta` wins **21** cells, ties **18**, and loses **11** of 50. Losses happen on fast links (100 Mbit/s to 10 Gbit/s) where CPU decode time outweighs transfer time and `brotli` or whole-file `zstd -3` finish sooner.
+- **Encode once, send once:** On slow links (1 to 10 Mbit/s), `ndelta` wins or ties most file types; on fast links (100 Mbit/s to 10 Gbit/s), `zstd -3` or whole-file compression finishes sooner because encode CPU dominates wall time.
+
+## Limits and caveats
+
+These limits came up during the benchmark and affect how broadly the numbers generalize:
+
+- **Go-heavy executable sets:** All Windows and ARM executables tested are Go binaries, along with half of the Linux ones (10 of 20). On the 10 Linux C/C++ binaries alone, `ndelta -3` is 9% smaller than the best other tool, while `ndelta -1` is 34% larger.
+- **No other ZIP-unpacking tool tested:** The Apps and ZIP group shows the benefit of lossless container expansion against non-unpacking delta tools, not against other ZIP-aware patchers.
+- **Cross-day timing drift:** Re-running 4,764 jobs the next day shifted apply times by up to 10% (mostly Linux kernel time on programs); patch sizes were byte-identical.
+- **Single machine and file sizes:** Everything ran on one laptop fixed at 2.8 GHz, and the largest file in the dataset is 79 MB.
 
 ## Reproducing results
 
-Full per-group tables, exact tool command lines, and plotting code live in [`research/RESULTS.md`](https://github.com/ImGajeed76/ndelta/blob/main/research/RESULTS.md) and `research/tools/plots/` in the repository.
+The complete dataset (`data/main.csv.zst`, `data/second-timing.csv.zst`, `data/library.csv`), file manifests (`files/`), harness (`harness/`), and chart/report scripts (`report/make_report.py`) are published in [ndelta-bench](https://github.com/ImGajeed76/ndelta-bench).

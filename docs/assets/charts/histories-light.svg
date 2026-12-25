@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 570" width="920" height="570" role="img" aria-label="Average patch size in long histories" font-family="system-ui, -apple-system, &#x27;Segoe UI&#x27;, Roboto, &#x27;Helvetica Neue&#x27;, Arial, sans-serif"><title>Average patch size in long histories</title><desc>The numbers are in RESULTS.md.</desc><rect width="920" height="570" fill="#ffffff"/>
+<text x="24.0" y="30.0" font-size="18" fill="#191919" text-anchor="start" font-weight="600">How much space do the patches of a long history take?</text>
+<text x="24.0" y="50.0" font-size="12" fill="#5c5c5c" text-anchor="start" font-weight="400">Every version is stored as a patch against the version before it, or against up to 16 of them where noted. Other tools are shown the way that suits them better.</text>
+<text x="24.0" y="84.0" font-size="14" fill="#191919" text-anchor="start" font-weight="600">45 text files, 30 versions each: average patch</text>
+<text x="204.0" y="110.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">ndelta -5, 16 versions</text>
+<rect x="214.0" y="99.0" width="258.7" height="15.0" rx="3" fill="#257de0"/>
+<rect x="214.0" y="99.0" width="3.0" height="15.0" rx="0" fill="#257de0"/>
+<text x="480.7" y="111.0" font-size="11.5" fill="#191919" text-anchor="start" font-weight="400">252 bytes</text>
+<text x="204.0" y="133.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">ndelta -5</text>
+<rect x="214.0" y="122.0" width="279.8" height="15.0" rx="3" fill="#257de0"/>
+<rect x="214.0" y="122.0" width="3.0" height="15.0" rx="0" fill="#257de0"/>
+<text x="501.8" y="134.0" font-size="11.5" fill="#191919" text-anchor="start" font-weight="400">273 bytes</text>
+<text x="204.0" y="156.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">ndelta -3, 16 versions</text>
+<rect x="214.0" y="145.0" width="292.3" height="15.0" rx="3" fill="#257de0"/>
+<rect x="214.0" y="145.0" width="3.0" height="15.0" rx="0" fill="#257de0"/>
+<text x="514.3" y="157.0" font-size="11.5" fill="#191919" text-anchor="start" font-weight="400">285 bytes</text>
+<text x="204.0" y="179.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">ndelta -3</text>
+<rect x="214.0" y="168.0" width="316.2" height="15.0" rx="3" fill="#257de0"/>
+<rect x="214.0" y="168.0" width="3.0" height="15.0" rx="0" fill="#257de0"/>
+<text x="538.2" y="180.0" font-size="11.5" fill="#191919" text-anchor="start" font-weight="400">308 bytes</text>
+<text x="204.0" y="202.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">brotli -q11, 16 versions</text>
+<rect x="214.0" y="191.0" width="338.3" height="15.0" rx="3" fill="#8a8a8a"/>
+<rect x="214.0" y="191.0" width="3.0" height="15.0" rx="0" fill="#8a8a8a"/>
+<text x="560.3" y="203.0" font-size="11.5" fill="#191919" text-anchor="start" font-weight="400">330 bytes</text>
+<text x="204.0" y="225.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">zstd -19</text>
+<rect x="214.0" y="214.0" width="393.6" height="15.0" rx="3" fill="#8a8a8a"/>
+<rect x="214.0" y="214.0" width="3.0" height="15.0" rx="0" fill="#8a8a8a"/>
+<text x="615.6" y="226.0" font-size="11.5" fill="#191919" text-anchor="start" font-weight="400">383 bytes</text>
+<text x="204.0" y="248.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">ndelta -1</text>
+<rect x="214.0" y="237.0" width="394.2" height="15.0" rx="3" fill="#257de0"/>
+<rect x="214.0" y="237.0" width="3.0" height="15.0" rx="0" fill="#257de0"/>
+<text x="616.2" y="249.0" font-size="11.5" fill="#191919" text-anchor="start" font-weight="400">384 bytes</text>
+<text x="204.0" y="271.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">zstd -3, 16 versions</text>
+<rect x="214.0" y="260.0" width="493.0" height="15.0" rx="3" fill="#8a8a8a"/>
+<rect x="214.0" y="260.0" width="3.0" height="15.0" rx="0" fill="#8a8a8a"/>
+<text x="715.0" y="272.0" font-size="11.5" fill="#191919" text-anchor="start" font-weight="400">480 bytes</text>
+<text x="204.0" y="294.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">hdiffz max, 16 versions</text>
+<rect x="214.0" y="283.0" width="531.7" height="15.0" rx="3" fill="#8a8a8a"/>
+<rect x="214.0" y="283.0" width="3.0" height="15.0" rx="0" fill="#8a8a8a"/>
+<text x="753.7" y="295.0" font-size="11.5" fill="#191919" text-anchor="start" font-weight="400">518 bytes</text>
+<text x="204.0" y="317.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">xdelta3 default</text>
+<rect x="214.0" y="306.0" width="600.0" height="15.0" rx="3" fill="#8a8a8a"/>
+<rect x="214.0" y="306.0" width="3.0" height="15.0" rx="0" fill="#8a8a8a"/>
+<text x="822.0" y="318.0" font-size="11.5" fill="#191919" text-anchor="start" font-weight="400">585 bytes</text>
+<text x="24.0" y="360.0" font-size="14" fill="#191919" text-anchor="start" font-weight="600">2 Go programs, 2 JAR files and 1 Arch package, 10 versions each: average patch</text>
+<text x="204.0" y="386.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">ndelta -5</text>
+<rect x="214.0" y="375.0" width="148.7" height="15.0" rx="3" fill="#257de0"/>
+<rect x="214.0" y="375.0" width="3.0" height="15.0" rx="0" fill="#257de0"/>
+<text x="370.7" y="387.0" font-size="11.5" fill="#191919" text-anchor="start" font-weight="400">825 KB</text>
+<text x="204.0" y="409.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">ndelta -3</text>
+<rect x="214.0" y="398.0" width="159.8" height="15.0" rx="3" fill="#257de0"/>
+<rect x="214.0" y="398.0" width="3.0" height="15.0" rx="0" fill="#257de0"/>
+<text x="381.8" y="410.0" font-size="11.5" fill="#191919" text-anchor="start" font-weight="400">887 KB</text>
+<text x="204.0" y="432.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">ndelta -1</text>
+<rect x="214.0" y="421.0" width="265.8" height="15.0" rx="3" fill="#257de0"/>
+<rect x="214.0" y="421.0" width="3.0" height="15.0" rx="0" fill="#257de0"/>
+<text x="487.8" y="433.0" font-size="11.5" fill="#191919" text-anchor="start" font-weight="400">1,475 KB</text>
+<text x="204.0" y="455.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">hdiffz max</text>
+<rect x="214.0" y="444.0" width="291.2" height="15.0" rx="3" fill="#8a8a8a"/>
+<rect x="214.0" y="444.0" width="3.0" height="15.0" rx="0" fill="#8a8a8a"/>
+<text x="513.2" y="456.0" font-size="11.5" fill="#191919" text-anchor="start" font-weight="400">1,616 KB</text>
+<text x="204.0" y="478.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">zstd -19</text>
+<rect x="214.0" y="467.0" width="378.7" height="15.0" rx="3" fill="#8a8a8a"/>
+<rect x="214.0" y="467.0" width="3.0" height="15.0" rx="0" fill="#8a8a8a"/>
+<text x="600.7" y="479.0" font-size="11.5" fill="#191919" text-anchor="start" font-weight="400">2,102 KB</text>
+<text x="204.0" y="501.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">zstd -3</text>
+<rect x="214.0" y="490.0" width="524.6" height="15.0" rx="3" fill="#8a8a8a"/>
+<rect x="214.0" y="490.0" width="3.0" height="15.0" rx="0" fill="#8a8a8a"/>
+<text x="746.6" y="502.0" font-size="11.5" fill="#191919" text-anchor="start" font-weight="400">2,911 KB</text>
+<text x="204.0" y="524.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">xdelta3 default</text>
+<rect x="214.0" y="513.0" width="540.4" height="15.0" rx="3" fill="#8a8a8a"/>
+<rect x="214.0" y="513.0" width="3.0" height="15.0" rx="0" fill="#8a8a8a"/>
+<text x="762.4" y="525.0" font-size="11.5" fill="#191919" text-anchor="start" font-weight="400">2,999 KB</text>
+<text x="204.0" y="547.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">hdiffz fast</text>
+<rect x="214.0" y="536.0" width="600.0" height="15.0" rx="3" fill="#8a8a8a"/>
+<rect x="214.0" y="536.0" width="3.0" height="15.0" rx="0" fill="#8a8a8a"/>
+<text x="822.0" y="548.0" font-size="11.5" fill="#191919" text-anchor="start" font-weight="400">3,330 KB</text>
+</svg>

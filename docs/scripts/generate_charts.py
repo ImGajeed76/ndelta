@@ -210,102 +210,6 @@ def render_level_chart(
     return fig_to_optimized_png(fig)
 
 
-def render_benchmarks_chart(theme: str) -> bytes:
-    t = THEMES[theme]
-    groups = [
-        "Data (368)",
-        "Documents (320)",
-        "Source code (1,068)",
-        "Fonts (148)",
-        "Images (364)",
-        "Linux x64 exec (66)",
-        "Windows x64 exec (63)",
-        "Arch packages (144)",
-    ]
-    l1 = [1.18, 1.18, 1.18, 1.32, 1.05, 0.99, 1.14, 1.00]
-    l3 = [0.91, 1.00, 1.00, 0.94, 0.80, 0.81, 0.92, 1.00]
-    l5 = [0.79, 0.90, 0.87, 0.79, 0.47, 0.80, 0.92, 1.00]
-
-    # Top-to-bottom order
-    groups = groups[::-1]
-    l1, l3, l5 = l1[::-1], l3[::-1], l5[::-1]
-
-    fig, ax = plt.subplots(figsize=(6.4, 4.95), facecolor=t["bg"])
-    fig.subplots_adjust(left=0.285, right=0.955, top=0.825, bottom=0.105)
-    style_axes(ax, t, horizontal_grid=False)
-
-    y = np.arange(len(groups))
-    h = 0.25
-
-    b1 = ax.barh(y + h, l1, height=h, color=t["bar_slate"], label="Level 1", zorder=3)
-    b3 = ax.barh(y, l3, height=h, color=t["bar_blue"], label="Level 3", zorder=3)
-    b5 = ax.barh(y - h, l5, height=h, color=t["bar_orange"], label="Level 5", zorder=3)
-
-    ax.axvline(1.0, color=t["ref_line"], linestyle="--", linewidth=1.15, zorder=2)
-    ax.text(
-        1.015,
-        len(groups) - 0.48,
-        "1.00 = tie",
-        color=t["muted"],
-        fontsize=8.2,
-        ha="left",
-        va="bottom",
-        zorder=5,
-    )
-
-    for bars, vals, bold in ((b1, l1, False), (b3, l3, False), (b5, l5, True)):
-        for bar, val in zip(bars, vals):
-            ax.text(
-                val + 0.018,
-                bar.get_y() + bar.get_height() / 2,
-                f"{val:.2f}",
-                va="center",
-                ha="left",
-                fontsize=7.4,
-                fontweight="semibold" if bold else "normal",
-                color=t["text"] if bold else t["muted"],
-                bbox={"facecolor": t["panel"], "edgecolor": "none", "pad": 0.4},
-                zorder=5,
-            )
-
-    ax.set_yticks(y)
-    ax.set_yticklabels(groups, fontsize=8.8, color=t["text"])
-    ax.set_xlim(0, 1.50)
-    xticks = [0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5]
-    ax.set_xticks(xticks)
-    ax.set_xticklabels([f"{v:.2f}" for v in xticks], fontsize=8.5, color=t["muted"])
-
-    fig.text(
-        0.03,
-        0.945,
-        "Delta size ratio vs. smallest competitor (Milestone 16)",
-        fontsize=11.0,
-        fontweight="bold",
-        color=t["text"],
-    )
-    fig.text(
-        0.03,
-        0.895,
-        "Total delta size ratio c per group (lower is better; < 1.00 beats every tested competitor)",
-        fontsize=8.2,
-        color=t["muted"],
-    )
-
-    leg = ax.legend(
-        loc="upper right",
-        bbox_to_anchor=(1.0, 1.105),
-        ncol=3,
-        frameon=False,
-        fontsize=8.5,
-        handlelength=1.1,
-        columnspacing=1.2,
-    )
-    for txt in leg.get_texts():
-        txt.set_color(t["text"])
-
-    return fig_to_optimized_png(fig)
-
-
 def render_decoder_size_chart(theme: str) -> bytes:
     t = THEMES[theme]
     configs = [
@@ -371,18 +275,18 @@ def build_all() -> dict[str, bytes]:
         out[f"levels-source-{theme}.png"] = render_level_chart(
             theme=theme,
             title="Source code: size vs. decode time across levels",
-            subtitle="Median ratios across 209 held-out pairs relative to -3 (lower-left is better)",
+            subtitle="Totals across 320 held-out pairs (1 core) relative to -3 (lower-left is better)",
             levels=levels,
-            sizes=[1.62, 1.17, 1.01, 1.00, 0.96, 0.94, 0.90],
-            decodes=[0.72, 0.94, 0.96, 1.00, 1.27, 1.90, 3.93],
-            xlim=(0.45, 4.25),
-            ylim=(0.76, 1.76),
-            xticks=[0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0],
-            yticks=[0.8, 1.0, 1.2, 1.4, 1.6],
+            sizes=[1.90, 1.35, 1.04, 1.00, 0.88, 0.86, 0.83],
+            decodes=[0.47, 0.77, 0.78, 1.00, 1.53, 3.23, 7.09],
+            xlim=(0.0, 7.70),
+            ylim=(0.68, 2.08),
+            xticks=[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0],
+            yticks=[0.8, 1.0, 1.2, 1.4, 1.6, 1.8, 2.0],
             offsets=[
                 (10, 0, "left", "center", False),      # -0
                 (10, 4, "left", "bottom", False),      # -1
-                (-22, 6, "right", "center", True),     # -2
+                (-16, -2, "right", "center", True),    # -2
                 (18, 16, "left", "bottom", True),      # -3
                 (0, -14, "center", "top", False),      # -4
                 (0, 10, "center", "bottom", False),    # -5
@@ -391,26 +295,25 @@ def build_all() -> dict[str, bytes]:
         )
         out[f"levels-exec-{theme}.png"] = render_level_chart(
             theme=theme,
-            title="Executables: size vs. decode time across levels",
-            subtitle="Median ratios across 33 held-out pairs relative to -3 (lower-left is better)",
+            title="Linux x64 executables: size vs. decode time across levels",
+            subtitle="Totals across 60 held-out pairs (1 core) relative to -3 (lower-left is better)",
             levels=levels,
-            sizes=[2.59, 1.39, 1.22, 1.00, 0.94, 0.92, 0.92],
-            decodes=[0.15, 0.26, 0.31, 1.00, 1.02, 1.37, 2.31],
-            xlim=(0.0, 2.60),
-            ylim=(0.66, 2.82),
-            xticks=[0.0, 0.5, 1.0, 1.5, 2.0, 2.5],
+            sizes=[2.55, 1.23, 1.14, 1.00, 0.98, 0.96, 0.95],
+            decodes=[0.13, 0.24, 0.26, 1.00, 1.27, 1.64, 4.44],
+            xlim=(0.0, 4.90),
+            ylim=(0.68, 2.78),
+            xticks=[0.0, 1.0, 2.0, 3.0, 4.0],
             yticks=[1.0, 1.5, 2.0, 2.5],
             offsets=[
                 (10, 0, "left", "center", False),      # -0
-                (10, 6, "left", "bottom", False),      # -1
-                (10, -10, "left", "top", False),       # -2
-                (0, 16, "center", "bottom", True),     # -3
-                (-12, -16, "right", "top", True),      # -4
-                (0, 11, "center", "bottom", False),    # -5
-                (0, 11, "center", "bottom", False),    # -6
+                (12, 8, "left", "bottom", False),      # -1
+                (12, -12, "left", "top", True),        # -2
+                (-4, 16, "center", "bottom", True),    # -3
+                (0, -16, "center", "top", True),       # -4
+                (10, 10, "left", "bottom", False),     # -5
+                (0, 10, "center", "bottom", False),    # -6
             ],
         )
-        out[f"benchmarks-ratios-{theme}.png"] = render_benchmarks_chart(theme)
         out[f"decoder-size-{theme}.png"] = render_decoder_size_chart(theme)
     return out
 

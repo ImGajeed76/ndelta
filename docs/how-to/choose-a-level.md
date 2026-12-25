@@ -38,17 +38,17 @@ Pass `-0` to `-6` (`--level N`) to `ndelta encode`, or `Options::level(n)` in Ru
     ![Chart of executable delta size and decode time by compression level (-0 to -6) relative to -3](../assets/charts/levels-exec-light.png){ .light-only }
     ![Chart of executable delta size and decode time by compression level (-0 to -6) relative to -3](../assets/charts/levels-exec-dark.png){ .dark-only }
 
-Medians from the single-threaded CLI level-frontier run across 209 held-out source-code pairs (`-3`: 1.68 KiB, 0.67 ms) and 33 held-out executable pairs (`-3`: 550 KiB, 54.4 ms), normalized to `-3`; see [Benchmarks](../explanation/benchmarks.md).
+Totals from the single-threaded CLI benchmark (`b58a7246`) across 320 held-out source-code pairs (`-3`: 14.8 KB average patch, 1.6 ms apply) and 60 held-out Linux x64 executable pairs (`-3`: 2.41 MB average patch, 265 ms apply), normalized to `-3`; see [Benchmarks](../explanation/benchmarks.md).
 
 | Lvl | Source (size / dec) | Execs (size / dec) | Use when & what changes |
 | --- | --- | --- | --- |
-| `-0` | `1.62×` / `0.72×` | `2.59×` / `0.15×` | Decode speed first (caches, IPC). Raw copies and literals; largest delta. |
-| `-1` | `1.17×` / `0.94×` | `1.39×` / `0.26×` | Fast encode and decode. Fastest compressed level; leaves archives compressed. |
-| `-2` | `1.01×` / `0.96×` | `1.22×` / `0.31×` | Faster decode than `-3` (~3× faster on executables, ~1.2× larger); expands archives only when fast enough to pay. |
+| `-0` | `1.90×` / `0.47×` | `2.55×` / `0.13×` | Decode speed first (caches, IPC). Raw copies and literals; largest delta. |
+| `-1` | `1.35×` / `0.77×` | `1.23×` / `0.24×` | Fast encode and decode. Fastest compressed level; leaves archives compressed. |
+| `-2` | `1.04×` / `0.78×` | `1.14×` / `0.26×` | Faster decode than `-3` (~4× faster on executables, ~1.14× larger); expands archives only when fast enough to pay. |
 | `-3` | `1.00×` / `1.00×` | `1.00×` / `1.00×` | **Default.** Balanced; expands gzip, zip, PNG/PDF, and pipe-written default zstd (`3`-`4`). |
-| `-4` | `0.96×` / `1.27×` | `0.94×` / `1.02×` | Smaller than `-3`, faster than `-5`. Deeper matching with `-3` literal coding. |
-| `-5` | `0.94×` / `1.90×` | `0.92×` / `1.37×` | Small releases and downloads. Slower encode; adds text and ARM64 rewriting. |
-| `-6` | `0.90×` / `3.93×` | `0.92×` / `2.31×` | Minimum size. Text context mixing (slower decode); expands recognized xz and pipe-written high zstd (`16`-`21`). |
+| `-4` | `0.88×` / `1.53×` | `0.98×` / `1.27×` | Smaller than `-3`, faster than `-5`. Deeper matching with `-3` literal coding. |
+| `-5` | `0.86×` / `3.23×` | `0.96×` / `1.64×` | Small releases and downloads. Slower encode; adds text and ARM64 rewriting. |
+| `-6` | `0.83×` / `7.09×` | `0.95×` / `4.44×` | Minimum size. Text context mixing (slower decode); expands recognized xz and pipe-written high zstd (`16`-`21`). |
 
 ## Compare levels on your files
 

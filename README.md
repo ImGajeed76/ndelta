@@ -69,14 +69,14 @@ See [Quickstart](https://docolin.com/imgajeed/ndelta/quickstart), [CLI reference
 
 ## Results
 
-Across 2,541 held-out file pairs (Milestone 16, `dist` profile), `ndelta` wins **92 of 96** transfer scenarios against `zstd`, `xdelta3`, `brotli`, `bsdiff`, `HDiffPatch`, `gdelta`, `xpatch`, and `Zucchini + xz`.
+Measured on `b58a7246` across **1,256 held-out file pairs** (10 file types) and **50 multi-version histories** (~1.1 million verified runs) against `zstd`, `hdiffz`, `xdelta3`, `brotli`, `bsdiff`, and `zucchini`. `ndelta` produces the smallest patches across all 10 file types (12-18% smaller on text and binaries, up to 4-5x smaller on ZIP/deb/tar archives), trading encode/decode CPU for smaller deltas at higher levels.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ImGajeed76/ndelta/main/research/plots/overall-dark.svg">
-  <img alt="Delta size against decode time and encode time for ndelta levels and other tools (Milestone 16)" src="https://raw.githubusercontent.com/ImGajeed76/ndelta/main/research/plots/overall-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ImGajeed76/ndelta/main/docs/assets/charts/overview-dark.svg">
+  <img alt="Patch size against time to make and apply patches across all 10 file types" src="https://raw.githubusercontent.com/ImGajeed76/ndelta/main/docs/assets/charts/overview-light.svg">
 </picture>
 
-Full per-group tables, methodology, and transfer scenarios are in [Benchmarks and comparisons](https://docolin.com/imgajeed/ndelta/explanation/benchmarks) and [`research/RESULTS.md`](research/RESULTS.md) (per-group plots live in [`research/plots/`](research/plots)).
+Full per-type charts, tables, methodology, limits, and raw data live in [Benchmarks and comparisons](https://docolin.com/imgajeed/ndelta/explanation/benchmarks) and the standalone reproducible benchmark repository [ndelta-bench](https://github.com/ImGajeed76/ndelta-bench).
 
 ## License
 
