@@ -11,7 +11,7 @@ docolin:
   type: how-to
   applies_to:
     - ndelta >= 0.1
-    - rust >= 1.92
+    - rust >= 1.94
   language: en
   difficulty: beginner
   time_estimate: 3m
@@ -26,7 +26,7 @@ docolin:
 
 # Install ndelta
 
-Requires Rust 1.92+ (`rustc --version`). Source install from Git only (not on crates.io yet).
+Requires Rust 1.94+ (`rustc --version`). Source install from Git only (not on crates.io yet).
 
 === "CLI"
     ```bash

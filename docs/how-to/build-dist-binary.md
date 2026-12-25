@@ -11,7 +11,7 @@ docolin:
   type: how-to
   applies_to:
     - ndelta >= 0.1
-    - rust >= 1.92
+    - rust >= 1.94
   language: en
   difficulty: intermediate
   time_estimate: 4m
@@ -31,7 +31,7 @@ Build a stripped, statically linked `ndelta` CLI binary with the workspace `dist
 
 ## x86-64 Linux
 
-Requires Rust 1.92+ (whose default linker on `x86_64-unknown-linux-gnu` is `rust-lld` 15+) and static glibc libraries (`libc6-dev` / `glibc-static`). The repository defines no `.cargo/config.toml` `rustflags`, so setting `RUSTFLAGS` will not drop repo flags. From a checkout of `ndelta`:
+Requires Rust 1.94+ (whose default linker on `x86_64-unknown-linux-gnu` is `rust-lld` 15+) and static glibc libraries (`libc6-dev` / `glibc-static`). The repository defines no `.cargo/config.toml` `rustflags`, so setting `RUSTFLAGS` will not drop repo flags. From a checkout of `ndelta`:
 
 ```bash
 # Static x86-64 Linux release build

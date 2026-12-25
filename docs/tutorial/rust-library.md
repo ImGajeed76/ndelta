@@ -11,7 +11,7 @@ docolin:
   type: tutorial
   applies_to:
     - ndelta >= 0.1
-    - rust >= 1.92
+    - rust >= 1.94
   language: en
   difficulty: beginner
   time_estimate: 10m
@@ -27,7 +27,7 @@ docolin:
 
 # Embed ndelta in a Rust program
 
-Build `handbook-sync` with the `handbook` files from [Quickstart](../quickstart.md). Requires Rust 1.92+.
+Build `handbook-sync` with the `handbook` files from [Quickstart](../quickstart.md). Requires Rust 1.94+.
 
 ## 1. Create the project
 

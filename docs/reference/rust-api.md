@@ -11,7 +11,7 @@ docolin:
   type: reference
   applies_to:
     - ndelta >= 0.1
-    - rust >= 1.92
+    - rust >= 1.94
   language: en
   difficulty: intermediate
   time_estimate: 4m
@@ -26,7 +26,7 @@ docolin:
 
 # Rust API reference
 
-All public items are exported at the crate root (`ndelta::*`). `ndelta` is pure Rust (MSRV **1.92**, edition **2024**, zero external dependencies) and supports `no_std` with `alloc` everywhere except the streaming APIs marked **`std`**.
+All public items are exported at the crate root (`ndelta::*`). `ndelta` is pure Rust (MSRV **1.94**, edition **2024**, zero external dependencies) and supports `no_std` with `alloc` everywhere except the streaming APIs marked **`std`**.
 
 ## Reference pages
 

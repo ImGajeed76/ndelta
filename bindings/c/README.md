@@ -6,7 +6,7 @@ Any language with C FFI (C, C++, Go `cgo`, Python `ctypes`/`cffi`, Zig, Swift, C
 
 ## Build
 
-Requires Rust 1.92+. Build from `bindings/c/` (zero external Rust dependencies):
+Requires Rust 1.94+. Build from `bindings/c/` (zero external Rust dependencies):
 
 ```bash
 cd bindings/c

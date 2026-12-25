@@ -7,7 +7,7 @@ authors = ["Oliver Seifert <github.staging362@passmail.net>"]
 description = "C and C++ bindings for ndelta delta compression"
 repository = "https://github.com/ImGajeed76/ndelta"
 homepage = "https://docolin.com/imgajeed/ndelta"
-rust-version = "1.92"
+rust-version = "1.94"
 publish = false
 
 [workspace]

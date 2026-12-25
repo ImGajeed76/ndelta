@@ -11,7 +11,7 @@ docolin:
   type: explanation
   applies_to:
     - ndelta >= 0.1
-    - rust >= 1.92
+    - rust >= 1.94
   language: en
   difficulty: beginner
   time_estimate: 2m

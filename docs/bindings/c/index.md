@@ -11,7 +11,7 @@ docolin:
   type: how-to
   applies_to:
     - ndelta >= 0.1
-    - rust >= 1.92
+    - rust >= 1.94
     - c >= 11
     - cpp >= 17
   language: en
@@ -48,7 +48,7 @@ docolin:
 
 ## Build `libndelta`
 
-Requires Rust 1.92+. Build from `bindings/c/` in the repository:
+Requires Rust 1.94+. Build from `bindings/c/` in the repository:
 
 ```bash
 git clone https://github.com/ImGajeed76/ndelta

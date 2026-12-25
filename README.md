@@ -36,7 +36,7 @@ Delta compression built for text, usable for anything. Pure Rust, zero external 
 
 ## Install
 
-Requires Rust 1.92+. Source install from Git (not on crates.io yet):
+Requires Rust 1.94+. Source install from Git (not on crates.io yet):
 
 ```bash
 cargo install --git https://github.com/ImGajeed76/ndelta ndelta-cli

@@ -11,7 +11,7 @@ docolin:
   type: reference
   applies_to:
     - ndelta >= 0.1
-    - rust >= 1.92
+    - rust >= 1.94
   language: en
   difficulty: intermediate
   time_estimate: 5m
@@ -28,7 +28,7 @@ docolin:
 
 # Cargo features and platforms
 
-Pure Rust (MSRV 1.92, edition 2024); zero third-party/C dependencies. Internal workspace crates: `ndelta-sais` (suffix arrays), `ndelta-memmem` (substring search), `ndelta-sha256`, `ndelta-deflate`, `ndelta-xz`, `ndelta-zstd`.
+Pure Rust (MSRV 1.94, edition 2024); zero third-party/C dependencies. Internal workspace crates: `ndelta-sais` (suffix arrays), `ndelta-memmem` (substring search), `ndelta-sha256`, `ndelta-deflate`, `ndelta-xz`, `ndelta-zstd`.
 
 ## Feature flags
 

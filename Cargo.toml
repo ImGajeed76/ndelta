@@ -12,7 +12,7 @@ license = "MIT"
 authors = ["Oliver Seifert <github.staging362@passmail.net>"]
 repository = "https://github.com/ImGajeed76/ndelta"
 homepage = "https://docolin.com/imgajeed/ndelta"
-rust-version = "1.92"
+rust-version = "1.94"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
