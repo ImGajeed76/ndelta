@@ -1,0 +1,39 @@
+[package]
+name = "ndelta-c"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Oliver Seifert <github.staging362@passmail.net>"]
+description = "C and C++ bindings for ndelta delta compression"
+repository = "https://github.com/ImGajeed76/ndelta"
+homepage = "https://docolin.com/imgajeed/ndelta"
+rust-version = "1.92"
+publish = false
+
+[workspace]
+
+[lib]
+name = "ndelta"
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+ndelta = { path = "../../crates/ndelta", default-features = false }
+
+[features]
+default = ["std", "cm", "containers", "corrections", "xz", "zstd", "base64", "jvm", "fonts", "words"]
+std = ["ndelta/std"]
+cm = ["ndelta/cm"]
+containers = ["ndelta/containers"]
+corrections = ["containers", "ndelta/corrections"]
+xz = ["containers", "ndelta/xz"]
+zstd = ["containers", "ndelta/zstd"]
+jvm = ["ndelta/jvm"]
+fonts = ["ndelta/fonts"]
+base64 = ["ndelta/base64"]
+words = ["ndelta/words"]
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+panic = "unwind"
+strip = true

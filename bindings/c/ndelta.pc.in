@@ -1,0 +1,12 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=@LIBDIR@
+includedir=${prefix}/include
+
+Name: ndelta
+Description: Delta compression built for text, usable for anything (C/C++ ABI)
+Version: @VERSION@
+URL: https://docolin.com/imgajeed/ndelta
+Libs: -L${libdir} -lndelta
+Libs.private: -lgcc_s -lutil -lrt -lpthread -lm -ldl -lc
+Cflags: -I${includedir}
