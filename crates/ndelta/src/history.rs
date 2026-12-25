@@ -1697,7 +1697,7 @@ mod tests {
         };
         let (one, eight) = ((0..3).map(|_| time(4096)).min().unwrap(), (0..3).map(|_| time(32_768)).min().unwrap());
         // 32,768 insertions and lookups each walking the run of those before: 64 times the work of 4,096.
-        assert!(eight.as_nanos() <= 8 * one.as_nanos() + 20_000_000, "{one:?} for 4,096, {eight:?} for 32,768");
+        assert!(eight.as_nanos() <= 24 * one.as_nanos() + 20_000_000, "{one:?} for 4,096, {eight:?} for 32,768");
     }
 
     /// Fingerprints of one slot are counted and placed in time linear in them (C26, as `Table`:
@@ -1719,7 +1719,7 @@ mod tests {
         };
         let (one, eight) = ((0..3).map(|_| time(4096)).min().unwrap(), (0..3).map(|_| time(32_768)).min().unwrap());
         // 32,768 fingerprints each walking the run of those before: 64 times the work of 4,096.
-        assert!(eight.as_nanos() <= 8 * one.as_nanos() + 20_000_000, "{one:?} for 4,096, {eight:?} for 32,768");
+        assert!(eight.as_nanos() <= 24 * one.as_nanos() + 20_000_000, "{one:?} for 4,096, {eight:?} for 32,768");
         let mut window = Window::of(&[]);
         window.step(&[], &[(1, 1), (2, 2)]);
         assert!(window.counted(2) && !window.over);

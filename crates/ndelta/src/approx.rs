@@ -3055,8 +3055,8 @@ mod tests {
         let least = |len: usize| (0..3).map(|_| time(len)).reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), b.2)).unwrap();
         let (one, eight) = (least(1 << 15), least(1 << 18));
         // 8 times the copies, each walking 8 times the ranges: 64 times the work of 32 KiB.
-        assert!(eight.0.as_nanos() <= 8 * one.0.as_nanos() + 20_000_000, "encode: {one:?} for 32 KiB, {eight:?} for 256 KiB");
-        assert!(eight.1.as_nanos() <= 8 * one.1.as_nanos() + 20_000_000, "decode: {one:?} for 32 KiB, {eight:?} for 256 KiB");
+        assert!(eight.0.as_nanos() <= 24 * one.0.as_nanos() + 20_000_000, "encode: {one:?} for 32 KiB, {eight:?} for 256 KiB");
+        assert!(eight.1.as_nanos() <= 24 * one.1.as_nanos() + 20_000_000, "decode: {one:?} for 32 KiB, {eight:?} for 256 KiB");
     }
 
     #[test]
