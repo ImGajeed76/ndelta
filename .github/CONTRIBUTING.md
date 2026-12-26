@@ -16,7 +16,7 @@ cargo build --release
 
 ## Check your change
 
-CI runs these on Linux, macOS, and Windows:
+CI runs the tests on Linux, macOS, and Windows, and Clippy on Linux:
 
 ```bash
 cargo test --profile gate --locked
@@ -30,8 +30,6 @@ If you touch `bindings/c`, run Clippy there too:
 ```bash
 cargo clippy --manifest-path bindings/c/Cargo.toml --all-targets -- -D warnings
 ```
-
-Please do not run `cargo fmt` over existing files. The code is not formatted with rustfmt, and the diff would hide your change.
 
 ## Rules that matter here
 
