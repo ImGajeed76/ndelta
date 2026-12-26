@@ -1,0 +1,48 @@
+name: Bug report
+description: Something crashes, fails, or gives a wrong result
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        If a delta can crash or hang a decoder, please [report it privately](https://github.com/ImGajeed76/ndelta/security/advisories/new) instead.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: Include the full error message, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How can it be reproduced?
+      description: The exact command or a short piece of code. Attach or link the files if you can share them.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `ndelta --version`, or the crate version
+      placeholder: ndelta 0.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: interface
+    attributes:
+      label: Which part?
+      options:
+        - CLI
+        - Rust crate
+        - C or C++ bindings
+        - Documentation
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      placeholder: Linux x86-64, macOS arm64, Windows x86-64, ...
+    validations:
+      required: true

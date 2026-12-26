@@ -6,6 +6,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/ImGajeed76/ndelta/actions/workflows/ci.yml"><img src="https://github.com/ImGajeed76/ndelta/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
   <a href="https://crates.io/crates/ndelta"><img src="https://img.shields.io/crates/v/ndelta.svg" alt="crates.io"></a>
   <a href="https://docolin.com/imgajeed/ndelta"><img src="https://img.shields.io/badge/docs-docolin-6d4aff.svg" alt="Documentation"></a>
@@ -37,7 +38,9 @@ Delta compression built for text, usable for anything. Pure Rust, zero external 
 
 ## Install
 
-Requires Rust 1.94+:
+Download a prebuilt CLI or `libndelta` for Linux (x86-64, ARM64), macOS (ARM64), or Windows (x86-64) from the [latest release](https://github.com/ImGajeed76/ndelta/releases/latest).
+
+Or install the CLI with Cargo (Rust 1.94+):
 
 ```bash
 cargo install ndelta-cli
@@ -85,6 +88,10 @@ Measured on `b58a7246` across **1,256 held-out file pairs** (10 file types) and 
 </picture>
 
 Full per-type charts, tables, methodology, limits, and raw data live in [Benchmarks and comparisons](https://docolin.com/imgajeed/ndelta/explanation/benchmarks) and the standalone reproducible benchmark repository [ndelta-bench](https://github.com/ImGajeed76/ndelta-bench).
+
+## Contributing
+
+Bug reports, files that compress badly, and pull requests are welcome. See [CONTRIBUTING.md](https://github.com/ImGajeed76/ndelta/blob/main/.github/CONTRIBUTING.md). Report security problems [privately](https://github.com/ImGajeed76/ndelta/security/advisories/new).
 
 ## License
 

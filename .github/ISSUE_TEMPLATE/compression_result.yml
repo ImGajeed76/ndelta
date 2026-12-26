@@ -1,0 +1,28 @@
+name: Poor size or speed
+description: ndelta makes a larger patch or takes longer than it should on your files
+labels: [compression]
+body:
+  - type: textarea
+    id: files
+    attributes:
+      label: What are the files?
+      description: File type, sizes, and what changed between the versions. Links to public files help the most.
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: What did you measure?
+      description: The commands, patch sizes, and times. Include the other tool's command if you compared one.
+      placeholder: |
+        ndelta encode -3 old new -o patch.nd     1.20 MB, 0.8 s
+        zstd -19 --patch-from=old new -o p.zst   0.95 MB, 2.1 s
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version and platform
+      placeholder: ndelta 0.1.0, Linux x86-64
+    validations:
+      required: true

@@ -26,6 +26,12 @@ docolin:
 
 # Install ndelta
 
+## Prebuilt binaries
+
+Every [release](https://github.com/ImGajeed76/ndelta/releases/latest) has the CLI (`ndelta-*`) and the C/C++ library (`libndelta-*`) for Linux (x86-64, ARM64), macOS (ARM64), and Windows (x86-64). They need no Rust toolchain. `SHA256SUMS.txt` lists the checksum of each archive.
+
+## Build with Cargo
+
 Requires Rust 1.94+ (`rustc --version`).
 
 === "CLI"
